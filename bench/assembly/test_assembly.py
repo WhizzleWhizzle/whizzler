@@ -1,6 +1,8 @@
 """Unit tests for the assembly reader and comparison checks. No backend required."""
 from pathlib import Path
 import runpy
+from types import SimpleNamespace
+from unittest.mock import patch
 import unittest
 
 import disasm
@@ -98,6 +100,33 @@ Binary Images:
 
 
 class MeasurementTest(unittest.TestCase):
+    def test_native_warmup_and_min(self):
+        args = SimpleNamespace(size=64, hw_runs=2, hw_warmup=1, hw_backend="native", hw_agg="min")
+        run = bench["measure_counters"]
+        outputs = [SimpleNamespace(stdout=f"wz_sum\t1\t42\t{n}\t6\t1024\tpmu\n".encode())
+                   for n in (1, 80, 60)]
+        with patch.dict(run.__globals__, invoke=lambda cmd, env: outputs.pop(0)):
+            samples = run(args, Path("."), {}, ["whizzler"], ["wz_sum"], 2, {"wz_sum": "42"})
+        result = bench["counter_summary"](args, samples["wz_sum"]["whizzler"], 2)
+        self.assertEqual(result["hw_instructions"], 30)
+        self.assertEqual(result["hw_runs"], 2)
+        self.assertEqual(result["hw_scope"], "in_process")
+
+    def test_callgrind_counts_initial_call_and_checks_answer(self):
+        args = SimpleNamespace(size=64, hw_runs=1, hw_warmup=0, hw_backend="callgrind", hw_agg="median")
+        hw = bench["hw_metrics"]
+        run = bench["measure_counters"]
+        out = hw.SubprocessOutcome(0, b"wz_sum\t1\t42\n", b"", hw.HwSample(instructions=90))
+        with patch.object(hw, "measure_callgrind", return_value=out) as capture:
+            samples = run(args, Path("."), {}, ["whizzler"], ["wz_sum"], 2, {"wz_sum": "42"})
+            self.assertEqual(capture.call_args.kwargs["toggle_collect"], "wz_sum")
+            self.assertEqual(capture.call_args.args[0][1:], ["run", "64", "2", "wz_sum"])
+            with self.assertRaises(ValueError):
+                run(args, Path("."), {}, ["whizzler"], ["wz_sum"], 2, {"wz_sum": "43"})
+        result = bench["counter_summary"](args, samples["wz_sum"]["whizzler"], 2)
+        self.assertEqual(result["hw_instructions"], 30)
+        self.assertEqual((result["hw_repeats"], result["hw_scope"]), (2, "kernel_symbol"))
+
     def test_paired_order(self):
         for names in [["llvm", "whizzler"], ["llvm", "before", "whizzler"]]:
             cycle = [tuple(bench["order"](names, i)) for i in range(6)]

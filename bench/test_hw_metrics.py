@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 BENCH_DIR = Path(__file__).resolve().parent
 if str(BENCH_DIR) not in sys.path:
@@ -38,6 +39,86 @@ SAMPLE_MACOS_TIME_L = (
     b"           106636572  cycles elapsed\n"
     b"             6406552  peak memory footprint\n"
 )
+
+
+class CallgrindTests(unittest.TestCase):
+    def test_min_uses_independent_minima_and_median_rss(self):
+        samples = [hw_metrics.HwSample(100, 80, 4096), hw_metrics.HwSample(140, 50, 2048)]
+        result = hw_metrics.summarize_hw_samples(samples, agg="min", divisor=2)
+        self.assertEqual(result["hw_agg"], "min")
+        self.assertEqual(result["hw_instructions"], 50)
+        self.assertEqual(result["hw_cycles"], 25)
+        self.assertEqual(result["hw_ipc"], 2.0)
+        self.assertEqual(result["peak_rss_bytes"], 3072)
+        self.assertEqual(hw_metrics.summarize_hw_samples(samples)["hw_agg"], "median")
+        with self.assertRaises(ValueError):
+            hw_metrics.summarize_hw_samples([], agg="mean")
+
+    def test_ir_column(self):
+        self.assertEqual(hw_metrics.parse_callgrind_ir("events: Ir\nsummary: 123"), 123)
+        text = "events: Irefs Dr Ir Dw\nsummary: 10 0 456 2\ntotals: 9 8 7 6\n"
+        self.assertEqual(hw_metrics.parse_callgrind_ir(text), 456)
+        for bad in ("summary: 1", "events: Ir", "events: Irmiss\nsummary: 2",
+                    "events: Dr Ir\nsummary: 1", "events: Ir Ir\nsummary: 1 2",
+                    "events: Ir\nsummary: -1", "events: Ir\nsummary: 0", "events: Ir\nsummary: oops"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                hw_metrics.parse_callgrind_ir(bad)
+
+    def test_rust_main_and_nm_fallback(self):
+        v0 = "_RNvCs123abc_4main4main"
+        legacy = "_ZN4main4main17h1234567890abcdefE"
+        noise = "_RNvCs123abc_4main5main0 t 0 1\n_RNvCs123abc_4main14driftsort_main t 1 1\n"
+        binary = Path("prog")
+        with patch.object(subprocess, "run") as run:
+            run.return_value = subprocess.CompletedProcess([], 0, noise + f"{v0} t 10 3\n")
+            self.assertEqual(hw_metrics.resolve_elf_symbol(binary, hw_metrics.RUST_MAIN), v0)
+            run.return_value = subprocess.CompletedProcess([], 0, noise)
+            with self.assertRaisesRegex(ValueError, "prog"):
+                hw_metrics.resolve_elf_symbol(binary, hw_metrics.RUST_MAIN)
+            run.side_effect = [subprocess.CompletedProcess([], 1),
+                               subprocess.CompletedProcess([], 0, f"0010 t {legacy}\n")]
+            self.assertEqual(hw_metrics.resolve_elf_symbol(binary, hw_metrics.RUST_MAIN), legacy)
+            self.assertEqual(run.call_args.args[0], ["nm", "--defined-only", "prog"])
+
+    def test_probe_and_auto(self):
+        hw_metrics.callgrind_available.cache_clear()
+        self.addCleanup(hw_metrics.callgrind_available.cache_clear)
+        with patch.object(sys, "platform", "linux"), patch.object(shutil, "which", return_value="valgrind"), \
+                patch.object(hw_metrics, "_linux_perf_available") as perf, patch.object(subprocess, "run") as run:
+            run.return_value.returncode = 0
+            perf.return_value = True
+            self.assertEqual(hw_metrics.resolve_hw_backend("auto"), "native")
+            run.assert_not_called()
+            perf.return_value = False
+            self.assertEqual(hw_metrics.resolve_hw_backend("auto"), "callgrind")
+            self.assertTrue(hw_metrics.callgrind_available())
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(run.call_args.args[0], ["valgrind", "--tool=callgrind", "--version"])
+
+    def test_callgrind_output_and_cleanup(self):
+        paths = []
+
+        def run(cmd, **kwargs):
+            path = Path(next(x.split("=", 1)[1] for x in cmd if x.startswith("--callgrind-out-file=")))
+            paths.append(path)
+            self.assertTrue(path.exists())
+            path.write_text("events: Ir\nsummary: 81\n")
+            return subprocess.CompletedProcess(cmd, int(cmd[-1] == "fail"), b"42 123\n", b"diagnostic")
+
+        with patch.object(subprocess, "run", side_effect=run) as mock_run:
+            out = hw_metrics.measure_callgrind(["prog", "17"], toggle_collect="kernel")
+            cmd = mock_run.call_args.args[0]
+            self.assertEqual(cmd[-4:], ["--collect-atstart=no", "--toggle-collect=kernel", "prog", "17"])
+            self.assertIn("--demangle=no", cmd)
+            self.assertEqual(out.stdout, b"42 123\n")
+            self.assertEqual((out.hw.instructions, out.hw.source), (81, "callgrind"))
+            self.assertIsNone(out.hw.cycles)
+            self.assertIsNone(out.hw.peak_rss_bytes)
+            with self.assertRaisesRegex(RuntimeError, "diagnostic"):
+                hw_metrics.measure_callgrind(["fail"])
+            self.assertNotIn("--collect-atstart=no", mock_run.call_args.args[0])
+        self.assertEqual(len(set(paths)), 2)
+        self.assertFalse(any(p.exists() for p in paths))
 
 
 class HwMetricsParserTests(unittest.TestCase):

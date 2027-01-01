@@ -17,6 +17,8 @@ Provides:
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
+import math
 import os
 from pathlib import Path
 import re
@@ -202,6 +204,137 @@ def _linux_perf_available() -> bool:
     except (OSError, subprocess.SubprocessError):
         _LINUX_PERF_OK = False
     return _LINUX_PERF_OK
+
+
+@lru_cache(maxsize=1)
+def callgrind_available() -> bool:
+    if not sys.platform.startswith("linux") or not shutil.which("valgrind"):
+        return False
+    try:
+        probe = subprocess.run(
+            ["valgrind", "--tool=callgrind", "--version"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10,
+        )
+        return probe.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def add_hw_options(parser):
+    parser.add_argument("--hw-backend", choices=("auto", "native", "callgrind"), default="native")
+    parser.add_argument("--hw-agg", choices=("median", "min"), default="median")
+    parser.add_argument("--hw-warmup", type=int, default=0, help="Discard this many counter passes")
+    parser.add_argument("--hw-repeats", type=int, default=0, help="Inner counter repeats (0 uses backend default)")
+
+
+def resolve_hw_backend(backend: str) -> str:
+    if backend != "auto":
+        return backend
+    if sys.platform.startswith("linux") and not _linux_perf_available() and callgrind_available():
+        return "callgrind"
+    return "native"
+
+
+def hw_meta(args, repeats, whizzler_rows):
+    rows = list(whizzler_rows)
+    counts = [row.get("hw_instructions") for row in rows]
+    return {
+        "backend": args.hw_backend, "agg": args.hw_agg, "warmup": args.hw_warmup,
+        "repeats": repeats,
+        "source": next((r["hw_source"] for r in rows if r.get("hw_source")), "unavailable"),
+        "instructions_supported": bool(rows) and all(
+            type(n) in (int, float) and math.isfinite(n) and n > 0 for n in counts
+        ),
+    }
+
+
+def parse_callgrind_ir(text: str) -> int:
+    """Read the Ir column of a single Callgrind profile."""
+    fields = {}
+    for line in text.splitlines():
+        key, sep, value = line.strip().partition(":")
+        if sep and key in ("events", "summary"):
+            if key in fields:
+                raise ValueError(f"duplicate Callgrind {key}")
+            fields[key] = value.split()
+            if len(fields) == 2:
+                break
+    events = fields.get("events", [])
+    values = fields.get("summary", [])
+    if events.count("Ir") != 1:
+        raise ValueError("missing or malformed Callgrind events: expected one Ir column")
+    if len(values) != len(events) or not all(v.isdecimal() for v in values):
+        raise ValueError(f"missing or malformed Callgrind summary: {values}")
+    ir = int(values[events.index("Ir")])
+    if ir <= 0:
+        raise ValueError("Callgrind Ir must be positive, check the collection symbol")
+    return ir
+
+
+# Rust v0 root crate (optional disambiguator) and legacy main::main.
+RUST_MAIN = r"^_{1,2}(?:RNvC(?:s[0-9A-Za-z]*_)?4main4main|ZN4main4main17h[0-9a-f]+E)(?:\.llvm\.[0-9A-Fa-f]+)?$"
+
+
+def resolve_elf_symbol(binary: Path, pattern: str) -> str:
+    regex = re.compile(pattern)
+    for flags in (["-P"], []):
+        proc = subprocess.run(
+            ["nm", "--defined-only", *flags, str(binary)], capture_output=True, text=True, timeout=30,
+        )
+        if proc.returncode == 0:
+            break
+    else:
+        raise ValueError(f"nm failed for {binary}: {proc.stderr[-1000:]}")
+    matches = set()
+    for line in proc.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 3:
+            symbol = parts[0] if flags else parts[-1]
+            if regex.search(symbol):
+                matches.add(symbol)
+    if len(matches) == 1:
+        return matches.pop()
+    mains = sorted((s for s in matches if re.fullmatch(RUST_MAIN, s)), key=len)
+    if mains and (len(mains) == 1 or len(mains[0]) < len(mains[1])):
+        return mains[0]
+    raise ValueError(f"{binary}: {len(matches)} symbols matching {pattern!r}: {sorted(matches)[:5]}")
+
+
+def measure_callgrind(
+    cmd: list[str],
+    *,
+    toggle_collect: str | None = None,
+    cwd: Path | str | None = None,
+    env: dict[str, str] | None = None,
+    timeout: float = 300.0,
+    capture_stdout: bool = True,
+    check: bool = True,
+) -> SubprocessOutcome:
+    with tempfile.NamedTemporaryFile(prefix="wz-callgrind-", delete=False) as tmp:
+        path = Path(tmp.name)
+    try:
+        options = [
+            "valgrind", "--tool=callgrind", "--cache-sim=no", "--branch-sim=no",
+            "--collect-jumps=no", "--dump-instr=no", "--demangle=no",
+            f"--callgrind-out-file={path}",
+        ]
+        if toggle_collect is not None:
+            options.extend(["--collect-atstart=no", f"--toggle-collect={toggle_collect}"])
+        start = time.perf_counter_ns()
+        proc = subprocess.run(
+            [*options, *cmd], cwd=cwd, env=env, timeout=timeout,
+            stdout=subprocess.PIPE if capture_stdout else subprocess.DEVNULL, stderr=subprocess.PIPE,
+        )
+        elapsed = time.perf_counter_ns() - start
+        stderr = proc.stderr or b""
+        if check and proc.returncode:
+            tail = stderr.decode(errors="replace")[-2000:]
+            raise RuntimeError(f"Callgrind {cmd} exited {proc.returncode}:\n{tail}")
+        ir = parse_callgrind_ir(path.read_text(encoding="utf-8", errors="replace"))
+        sample = HwSample(instructions=ir, elapsed_ns=elapsed, source="callgrind")
+        return SubprocessOutcome(proc.returncode, proc.stdout or b"", stderr, sample)
+    finally:
+        path.unlink(missing_ok=True)
 
 
 def _wait4_subprocess(
@@ -494,12 +627,15 @@ def summarize_hw_samples(
     samples: list[HwSample],
     *,
     divisor: float = 1.0,
+    agg: str = "median",
 ) -> dict[str, Any]:
-    """Aggregate hardware-counter samples into additive JSON-ready median fields.
+    """Aggregate additive counters by median or minimum, keeping median peak RSS.
 
     `divisor` normalizes additive counters (`instructions`, `cycles`) per call or per seed.
     `peak_rss_bytes` / `peak_rss_kb` is a memory watermark and is never divided by `divisor`.
     """
+    if agg not in ("median", "min"):
+        raise ValueError(f"invalid hardware aggregation: {agg!r}")
     if divisor <= 0:
         raise ValueError(f"divisor must be positive, got {divisor}")
     insns_vals = [s.instructions for s in samples if s.instructions is not None]
@@ -507,29 +643,19 @@ def summarize_hw_samples(
     rss_vals = [s.peak_rss_bytes for s in samples if s.peak_rss_bytes is not None]
     sources = [s.source for s in samples if s.source]
 
-    med_insns_raw = statistics.median(insns_vals) if insns_vals else None
-    med_cycles_raw = statistics.median(cycles_vals) if cycles_vals else None
+    aggregate = min if agg == "min" else statistics.median
+    insns = aggregate(insns_vals) if insns_vals else None
+    cycles = aggregate(cycles_vals) if cycles_vals else None
     med_rss_raw = statistics.median(rss_vals) if rss_vals else None
 
-    if med_insns_raw is not None:
-        hw_insns: int | float | None = (
-            int(round(med_insns_raw)) if divisor == 1.0 else round(med_insns_raw / divisor, 1)
-        )
-    else:
-        hw_insns = None
+    def normalize(value):
+        if value is None:
+            return None
+        return int(round(value)) if divisor == 1.0 else round(value / divisor, 1)
 
-    if med_cycles_raw is not None:
-        hw_cycles: int | float | None = (
-            int(round(med_cycles_raw)) if divisor == 1.0 else round(med_cycles_raw / divisor, 1)
-        )
-    else:
-        hw_cycles = None
-
-    hw_ipc: float | None = (
-        round(med_insns_raw / med_cycles_raw, 3)
-        if (med_insns_raw is not None and med_cycles_raw is not None and med_cycles_raw > 0)
-        else None
-    )
+    hw_insns = normalize(insns)
+    hw_cycles = normalize(cycles)
+    hw_ipc = round(insns / cycles, 3) if insns is not None and cycles and cycles > 0 else None
     peak_rss_bytes = int(round(med_rss_raw)) if med_rss_raw is not None else None
     peak_rss_kb = round(med_rss_raw / 1024.0, 1) if med_rss_raw is not None else None
 
@@ -540,6 +666,7 @@ def summarize_hw_samples(
         "peak_rss_kb": peak_rss_kb,
         "peak_rss_bytes": peak_rss_bytes,
         "hw_source": sources[-1] if sources else "unavailable",
+        "hw_agg": agg,
         "hw_runs": len(samples),
     }
 
@@ -567,6 +694,32 @@ def attach_hw_vs_llvm(
         cr = entry.get("peak_rss_kb")
         if isinstance(cr, (int, float)) and isinstance(base_rss, (int, float)) and base_rss > 0:
             entry["peak_rss_vs_llvm"] = round(cr / base_rss, 3)
+
+
+def compare_hw_runs(engines, measure, expected, *, runs, warmup, repeats, agg, scope):
+    """Rotate engines, checking every pass, including discarded warmups."""
+    order = list(engines)
+    samples = {engine: [] for engine in order}
+    for trial in range(-warmup, runs):
+        if trial == 0:
+            order = list(engines)
+        for engine in order:
+            checksum, sample = measure(engine)
+            if expected is None:
+                expected = checksum
+            if checksum != expected:
+                raise ValueError(f"{engine} counter pass {trial}: got {checksum}, expected {expected}")
+            if trial >= 0:
+                samples[engine].append(sample)
+        order = order[1:] + order[:1]
+    summary = {}
+    for engine, values in samples.items():
+        metrics = summarize_hw_samples(values, divisor=float(repeats), agg=agg)
+        metrics.update(hw_scope=scope, hw_repeats=repeats)
+        summary[engine] = metrics
+    if "llvm" in summary:
+        attach_hw_vs_llvm(summary, baseline_key="llvm")
+    return summary
 
 
 def format_count_compact(val: int | float | None) -> str:

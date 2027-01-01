@@ -44,15 +44,53 @@ fn measure_counters<T>(
     (checksum, ns, acc.finish())
 }
 
-// One registration supplies both the executable and a separately runnable Rust test.
+#[unsafe(no_mangle)]
+#[inline(never)]
+extern "C" fn wz_s100_work_trampoline(ctx: *const u8, f: extern "C" fn(*const u8) -> u64) -> u64 {
+    let result = f(ctx);
+    black_box(result)
+}
+
+fn measure_callgrind<T>(
+    seed: u32,
+    repeat: u32,
+    prepare: fn(u32) -> T,
+    work: fn(&T) -> u64,
+) -> (u64, u128) {
+    struct Context<'a, T> {
+        input: &'a T,
+        work: fn(&T) -> u64,
+    }
+
+    extern "C" fn invoke<T>(ctx: *const u8) -> u64 {
+        // SAFETY: the matching Context<T> lives through the synchronous call below.
+        let ctx = unsafe { &*ctx.cast::<Context<'_, T>>() };
+        (ctx.work)(black_box(ctx.input))
+    }
+
+    let mut checksum = 0u64;
+    let mut ns = 0;
+    for offset in 0..repeat {
+        let input = prepare(seed.wrapping_add(offset));
+        let ctx = Context { input: &input, work };
+        let start = Instant::now();
+        let result = black_box(wz_s100_work_trampoline(std::ptr::from_ref(&ctx).cast(), invoke::<T>));
+        ns += start.elapsed().as_nanos();
+        checksum = checksum.wrapping_mul(1_000_003) ^ result;
+    }
+    (checksum, ns)
+}
+
+// One registration supplies the three modes and a separately runnable Rust test.
 macro_rules! suite {
     ($($group:ident { $($case:ident),+ $(,)? })+) => {
         $(mod $group;)+
-        const CASES: &[(&str, Runner, CounterRunner)] = &[
+        const CASES: &[(&str, Runner, CounterRunner, Runner)] = &[
             $($((
                 concat!(stringify!($group), "_", stringify!($case)),
                 |seed, repeat| measure(seed, repeat, $group::prepare, $group::$case),
                 |seed, repeat| measure_counters(seed, repeat, $group::prepare, $group::$case),
+                |seed, repeat| measure_callgrind(seed, repeat, $group::prepare, $group::$case),
             ),)+)+
         ];
 
@@ -115,21 +153,22 @@ suite! {
 
 fn main() {
     let mut args = std::env::args().skip(1);
-    let first = args.next().expect("expected --list, --counters, or a case name");
+    let first = args.next().expect("expected --list, --counters, --callgrind, or a case name");
     if first == "--list" {
-        for (name, _, _) in CASES {
+        for (name, _, _, _) in CASES {
             println!("{name}");
         }
         return;
     }
-    let (counters_mode, name) = if first == "--counters" {
-        (true, args.next().expect("expected a case name after --counters"))
+    let callgrind_mode = first == "--callgrind";
+    let (counters_mode, name) = if first == "--counters" || callgrind_mode {
+        (!callgrind_mode, args.next().expect("expected a case name after mode"))
     } else {
         (false, first)
     };
-    let (_, run, run_counters) = CASES
+    let (_, run, run_counters, run_callgrind) = CASES
         .iter()
-        .find(|(n, _, _)| *n == name)
+        .find(|(n, _, _, _)| *n == name)
         .expect("unknown case");
     let seed = args.next().map_or(17, |s| s.parse().unwrap());
     let repeat = args.next().map_or(1, |s| s.parse().unwrap());
@@ -144,6 +183,7 @@ fn main() {
             snap.source
         );
     } else {
+        let run = if callgrind_mode { run_callgrind } else { run };
         let (checksum, ns) = run(seed, repeat);
         println!("{checksum} {ns}");
     }

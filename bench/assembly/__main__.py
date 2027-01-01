@@ -194,12 +194,38 @@ def time_drivers(args, dest, env, names, kernels):
     return repeats, expected, results
 
 
+SIMD_KERNELS = (
+    "wz_bit_distance", "wz_sum", "wz_count", "wz_digits", "wz_find", "wz_delimiters", "wz_min_plus",
+)
+
+
+def counter_summary(args, samples, repeats):
+    # driver.rs calls the symbol once to compute the answer before starting native counters.
+    callgrind = args.hw_backend == "callgrind"
+    divisor = float(repeats + 1 if callgrind else repeats)
+    metrics = hw_metrics.summarize_hw_samples(samples, divisor=divisor, agg=args.hw_agg)
+    metrics.update(hw_scope="kernel_symbol" if callgrind else "in_process", hw_repeats=repeats)
+    return metrics
+
+
 def measure_counters(args, dest, env, names, kernels, repeats, expected):
     samples = {k: {name: [] for name in names} for k in kernels}
     if args.hw_runs == 0:
         return samples
-    for i in range(args.hw_runs):
+    for i in range(-args.hw_warmup, args.hw_runs):
         for name in order(names, i):
+            if args.hw_backend == "callgrind":
+                driver = str(dest / name / f"driver{EXE}")
+                for k in kernels:
+                    outcome = hw_metrics.measure_callgrind(
+                        [driver, "run", str(args.size), str(repeats), k], toggle_collect=k, env=env,
+                    )
+                    kernel, elapsed, answer = outcome.stdout.decode().strip().split("\t")
+                    if kernel != k or int(elapsed) < 0 or answer != expected[k]:
+                        raise ValueError(f"invalid Callgrind result from {name}/{k}: {outcome.stdout!r}")
+                    if i >= 0:
+                        samples[k][name].append(outcome.hw)
+                continue
             cmd = [dest / name / f"driver{EXE}", "counters", str(args.size), str(repeats), *kernels]
             seen = set()
             for row in invoke(cmd, env).stdout.decode().splitlines():
@@ -212,6 +238,8 @@ def measure_counters(args, dest, env, names, kernels, repeats, expected):
                 seen.add(k)
                 if expected[k] != answer:
                     raise ValueError(f"wrong result from {name}/{k} in counters pass: {answer} vs {expected[k]}")
+                if i < 0:
+                    continue
                 samples[k][name].append(
                     hw_metrics.HwSample(
                         instructions=hw_metrics.parse_opt_int_field(insns_s),
@@ -267,7 +295,7 @@ def analyze(args, dest, env, objdump, names, times, hw_samples=None, repeats=1):
                            p95_ns=sorted(ns)[math.ceil(.95 * len(ns)) - 1],
                            samples=hits, outside=sum(samples.values()) - sum(hits.values()))
             if hw_samples is not None and hw_samples.get(k, {}).get(name):
-                metrics.update(hw_metrics.summarize_hw_samples(hw_samples[k][name], divisor=float(repeats)))
+                metrics.update(counter_summary(args, hw_samples[k][name], repeats))
             if hits:
                 peak = max(body, key=lambda i: hits.get(i.offset, 0))
                 metrics["peak"] = dict(offset=peak.offset, op=peak.op, hits=hits[peak.offset])
@@ -335,7 +363,7 @@ def report(result):
     )
     if has_hw:
         lines += ["", "## Hardware counters", "",
-                  "Separate paired counter pass (per-call median retired instructions / CPU cycles / IPC / peak RSS).",
+                  f"Separate counter pass (per-call {result.get('hw_meta', {}).get('agg', 'median')} instructions / CPU cycles / IPC / median peak RSS).",
                   "",
                   "| Function | " + " | ".join(names) + " | Insns change |",
                   "|---|" + "---:|" * (len(names) + 1)]
@@ -424,6 +452,7 @@ def main():
         default=hw_metrics.DEFAULT_HW_RUNS,
         help=f"separate paired hardware-counter runs per build, 0 disables (default {hw_metrics.DEFAULT_HW_RUNS})",
     )
+    hw_metrics.add_hw_options(parser)
     parser.add_argument("--compile-runs", type=positive, default=6)
     parser.add_argument("--size", type=positive, default=65536, help="input bytes")
     parser.add_argument("--mib", type=positive, default=32, help="approximate MiB per case per run")
@@ -433,8 +462,8 @@ def main():
     args = parser.parse_args()
     if not 0 <= args.sample_ms <= 10000:
         parser.error("--sample-ms must be between 0 and 10000")
-    if args.hw_runs < 0:
-        parser.error("--hw-runs must be >= 0")
+    if min(args.hw_runs, args.hw_warmup, args.hw_repeats) < 0:
+        parser.error("--hw-runs, --hw-warmup and --hw-repeats must be >= 0")
     if args.binary and (args.kernels or args.without or args.trace_pass):
         parser.error("--binary indexes an existing executable and cannot compile kernels")
     if args.profile and not args.binary:
@@ -488,14 +517,19 @@ def main():
         if before != digest(path):
             raise ValueError(f"{path} changed during compilation")
     repeats, expected, times = time_drivers(args, dest, env, list(variants), kernels)
-    hw_samples = measure_counters(args, dest, env, list(variants), kernels, repeats, expected)
+    args.hw_backend = hw_metrics.resolve_hw_backend(args.hw_backend)
+    hw_repeats = args.hw_repeats or (1 if args.hw_backend == "callgrind" else repeats)
+    hw_samples = measure_counters(args, dest, env, list(variants), kernels, hw_repeats, expected)
     builds = {name: dict(ns=compile_ns[name], backend_sha256=hashes.get(path),
                          driver_sha256=digest(dest / name / f"driver{EXE}")) for name, (path, _) in variants.items()}
     result = dict(rustc=version, platform=platform.platform(), flags=FLAGS, source_sha256={p.name: hashes[p] for p in inputs},
                   builds=builds, runs=args.runs, hw_runs=args.hw_runs, repeats=repeats, size=args.size, checks=checks,
                   sample_ms=args.sample_ms, output_sha256=output_hash, answers=expected,
                   without=args.without, passes=passes, trace_pass=args.trace_pass,
-                  kernels=analyze(args, dest, env, objdump, list(variants), times, hw_samples=hw_samples, repeats=repeats))
+                  kernels=analyze(args, dest, env, objdump, list(variants), times, hw_samples=hw_samples, repeats=hw_repeats))
+    result["hw_meta"] = hw_metrics.hw_meta(
+        args, hw_repeats, (result["kernels"].get(k, {}).get("whizzler", {}) for k in SIMD_KERNELS),
+    )
     (dest / "results.json").write_text(json.dumps(result, indent=2) + "\n")
     summary = report(result)
     (dest / "report.md").write_text(summary)

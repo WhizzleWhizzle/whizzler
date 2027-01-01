@@ -2,15 +2,31 @@ name: PR Gate
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
+  push:
+    branches: [main]
+    paths:
+      - 'v2/**'
+      - 'crates/**'
+      - 'bench/paired200/**'
+      - 'bench/systems100/**'
+      - 'bench/assembly/**'
+      - 'bench/workloads/**'
+      - 'bench/hw_metrics.py'
+      - 'bench/hw_counters.rs'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'scripts/pr_gate.py'
+      - '.github/workflows/pr-gate.yml'
   workflow_dispatch:
 
 concurrency:
-  group: pr-gate-${{ github.event.pull_request.number || github.ref }}
+  group: pr-gate-${{ github.event.pull_request.number || github.ref }}${{ (github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'allow-insn-increase' && '-ignore-label' || '' }}
   cancel-in-progress: true
 
 permissions:
   contents: read
+  actions: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -22,11 +38,15 @@ env:
 jobs:
   pr-file-limit:
     name: PR File Limit (<= 25 files) & Hygiene
+    if: ${{ !(github.event_name == 'pull_request' && (github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'allow-insn-increase') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
       changed_files: ${{ steps.gate.outputs.changed_files }}
       touches_compiler: ${{ steps.gate.outputs.touches_compiler }}
+      platforms: ${{ steps.platforms.outputs.platforms }}
+      linux-x64: ${{ steps.baselines.outputs.linux-x64 }}
+      macos-arm64: ${{ steps.baselines.outputs.macos-arm64 }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -49,34 +69,83 @@ jobs:
       - name: Verify docs freshness against baselines
         run: python3 scripts/bench_gate.py --check-docs
 
+      - name: Select compiler and benchmark platforms
+        id: platforms
+        run: |
+          jq -ncr '
+            [
+              {
+                os_id: "macos-arm64", "label": "macOS ARM64", runner: "macos-latest",
+                py: "python3", exe: "", plugin: "librustc_codegen_whizzler_v2.dylib", core: "libwhizzler_core.dylib",
+                insn_mode: "opportunistic",
+                asm_min_simd_speedup: "1.03", asm_fallback_min_simd_speedup: "1.15",
+                p200_min_wins: "149", p200_warn_wins: "0", p200_min_speedup: "1.20",
+                p200_fallback_min_wins: "165", p200_fallback_min_speedup: "1.33",
+                s100_min_geomean: "0.90", s100_fallback_min_geomean: "1.00"
+              },
+              {
+                os_id: "linux-x64", "label": "Linux x64", runner: "ubuntu-latest",
+                py: "python3", exe: "", plugin: "librustc_codegen_whizzler_v2.so", core: "libwhizzler_core.so",
+                insn_mode: "require",
+                asm_min_simd_speedup: "1.35",
+                p200_min_wins: "149", p200_warn_wins: "0", p200_min_speedup: "1.06",
+                s100_min_geomean: "0.81"
+              },
+              {
+                os_id: "windows-x64", "label": "Windows x64", runner: "windows-latest",
+                py: "python", exe: ".exe", plugin: "rustc_codegen_whizzler_v2.dll", core: "whizzler_core.dll",
+                insn_mode: "off",
+                asm_min_simd_speedup: "1.50",
+                p200_min_wins: "165", p200_warn_wins: "0", p200_min_speedup: "1.18",
+                s100_min_geomean: "0.90"
+              }
+            ]
+            | map(select(env.GITHUB_EVENT_NAME != "push" or .os_id != "windows-x64"))
+            | "platforms=" + tojson
+          ' >> "$GITHUB_OUTPUT"
+
+      - name: Pin successful main baseline runs for both benchmark jobs
+        id: baselines
+        if: github.event_name == 'pull_request' && steps.gate.outputs.touches_compiler == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          api="repos/$GITHUB_REPOSITORY/actions"
+          for os_id in linux-x64 macos-arm64; do
+            name="pr-gate-insns-$os_id"
+            if ! ids=$(gh api "$api/artifacts?name=$name&per_page=100" |
+              jq -r --argjson repo "$GITHUB_REPOSITORY_ID" '
+                .artifacts | map(select(.expired == false and .workflow_run.head_branch == "main"
+                  and .workflow_run.repository_id == $repo and .workflow_run.head_repository_id == $repo))
+                | sort_by(.workflow_run.id) | reverse | .[].workflow_run.id'); then
+              echo "::warning::Could not list $name artifacts"
+              continue
+            fi
+            for id in $ids; do
+              if gh api "$api/runs/$id" | jq -e '
+                .path == ".github/workflows/pr-gate.yml" and .conclusion == "success"
+                and (.event == "push" or .event == "workflow_dispatch")' >/dev/null; then
+                echo "$os_id=$id" >> "$GITHUB_OUTPUT"
+                break
+              fi
+            done
+          done
+
   pr-build-compiler:
     name: Build Compiler (${{ matrix.label }})
     needs: pr-file-limit
-    if: github.event_name == 'workflow_dispatch' || needs.pr-file-limit.outputs.touches_compiler == 'true'
+    if: >-
+      github.event_name == 'push' || github.event_name == 'workflow_dispatch' ||
+      (needs.pr-file-limit.outputs.touches_compiler == 'true' &&
+       !((github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'allow-insn-increase'))
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os_id: macos-arm64
-            label: macOS ARM64
-            runner: macos-latest
-            exe: ""
-            plugin: librustc_codegen_whizzler_v2.dylib
-            core: libwhizzler_core.dylib
-          - os_id: linux-x64
-            label: Linux x64
-            runner: ubuntu-latest
-            exe: ""
-            plugin: librustc_codegen_whizzler_v2.so
-            core: libwhizzler_core.so
-          - os_id: windows-x64
-            label: Windows x64
-            runner: windows-latest
-            exe: ".exe"
-            plugin: rustc_codegen_whizzler_v2.dll
-            core: whizzler_core.dll
+        include: ${{ fromJSON(needs.pr-file-limit.outputs.platforms) }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -136,49 +205,16 @@ jobs:
   pr-assembly-paired200:
     name: Assembly & paired200 (${{ matrix.label }})
     needs: [pr-file-limit, pr-build-compiler]
-    if: github.event_name == 'workflow_dispatch' || needs.pr-file-limit.outputs.touches_compiler == 'true'
+    if: >-
+      github.event_name == 'push' || github.event_name == 'workflow_dispatch' ||
+      (needs.pr-file-limit.outputs.touches_compiler == 'true' &&
+       !((github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'allow-insn-increase'))
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 25
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os_id: macos-arm64
-            label: macOS ARM64
-            runner: macos-latest
-            py: python3
-            exe: ""
-            plugin: librustc_codegen_whizzler_v2.dylib
-            core: libwhizzler_core.dylib
-            asm_min_simd_speedup: "1.15"
-            p200_min_wins: "165"
-            p200_warn_wins: "170"
-            p200_min_speedup: "1.33"
-            p200_warn_speedup: "0"
-          - os_id: linux-x64
-            label: Linux x64
-            runner: ubuntu-latest
-            py: python3
-            exe: ""
-            plugin: librustc_codegen_whizzler_v2.so
-            core: libwhizzler_core.so
-            asm_min_simd_speedup: "1.50"
-            p200_min_wins: "165"
-            p200_warn_wins: "0"
-            p200_min_speedup: "1.18"
-            p200_warn_speedup: "0"
-          - os_id: windows-x64
-            label: Windows x64
-            runner: windows-latest
-            py: python
-            exe: ".exe"
-            plugin: rustc_codegen_whizzler_v2.dll
-            core: whizzler_core.dll
-            asm_min_simd_speedup: "1.50"
-            p200_min_wins: "165"
-            p200_warn_wins: "0"
-            p200_min_speedup: "1.18"
-            p200_warn_speedup: "0"
+        include: ${{ fromJSON(needs.pr-file-limit.outputs.platforms) }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -228,8 +264,43 @@ jobs:
               "v2/crates/wz-mir/target/release/${{ matrix.plugin }}"
           fi
 
+      - name: Install Valgrind
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq valgrind
+
+      - name: Download main instruction baseline
+        if: github.event_name == 'pull_request' && matrix.os_id != 'windows-x64'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ needs.pr-file-limit.outputs[matrix.os_id] }}
+        run: |
+          set -euo pipefail
+          name="pr-gate-insns-${{ matrix.os_id }}"
+          file="insns-baseline-${{ matrix.os_id }}.json"
+          BASE_DIR="$RUNNER_TEMP/insns"
+          mkdir -p "$BASE_DIR"
+          # Only expose a complete download. The gate decides whether missing data is fatal.
+          if [[ -z "$RUN_ID" ]]; then
+            echo "::warning::No successful main run found with $name"
+          elif gh run download "$RUN_ID" -R "$GITHUB_REPOSITORY" -n "$name" -D "$BASE_DIR/staging" &&
+               [[ -f "$BASE_DIR/staging/$file" ]]; then
+            mv "$BASE_DIR/staging/$file" "$BASE_DIR/$file"
+            echo "Using $name from run $RUN_ID"
+          else
+            echo "::warning::Could not download $file from run $RUN_ID"
+          fi
+
       - name: Run Assembly & SIMD kernel parity and regression gate
         shell: bash
+        env:
+          WHIZZLE_PR_GATE_WEBHOOK_URL: ${{ secrets.WHIZZLE_PR_GATE_WEBHOOK_URL }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          ALLOW_INSN_INCREASE: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'allow-insn-increase') && 'true' || 'false' }}
+          INSN_MODE: ${{ github.event_name == 'pull_request' && matrix.insn_mode || 'off' }}
+          BASE_JSON: ${{ runner.temp }}/insns/insns-baseline-${{ matrix.os_id }}.json
         run: |
           set -euo pipefail
           ASM_DIR="$RUNNER_TEMP/assembly-out"
@@ -245,8 +316,23 @@ jobs:
             export TEMP="$(cygpath -w "$RUNNER_TEMP")"
             export TMP="$TEMP"
           fi
-          ${{ matrix.py }} bench/assembly --out "$ASM_DIR" --hw-runs 0 --sample-ms 0
-          ${{ matrix.py }} scripts/pr_gate.py \
+          case "$RUNNER_OS" in
+            Linux) hw=(--hw-runs 1 --hw-backend callgrind --hw-agg min --hw-warmup 0 --hw-repeats 1) ;;
+            macOS) hw=(--hw-runs 3 --hw-backend native --hw-agg min --hw-warmup 1) ;;
+            Windows) hw=(--hw-runs 0) ;;
+          esac
+          ${{ matrix.py }} bench/assembly --out "$ASM_DIR" "${hw[@]}" --sample-ms 0
+          gate=(--insn-mode "$INSN_MODE" --os-id "${{ matrix.os_id }}")
+          if [[ "$INSN_MODE" != off ]]; then
+            gate+=(--insn-baseline "$BASE_JSON" --max-insn-geomean-pct 0.3 --warn-insn-case-pct 1.0 --max-insn-case-pct 2.0)
+          fi
+          if [[ "$INSN_MODE" == opportunistic ]]; then
+            gate+=(--fallback-min-simd-speedup "${{ matrix.asm_fallback_min_simd_speedup }}")
+          fi
+          if [[ "$ALLOW_INSN_INCREASE" == true ]]; then
+            gate+=(--allow-insn-increase)
+          fi
+          ${{ matrix.py }} scripts/pr_gate.py "${gate[@]}" \
             --check-assembly "$ASM_DIR/results.json" \
             --min-simd-speedup "${{ matrix.asm_min_simd_speedup }}" \
             --label "${{ matrix.label }}"
@@ -258,6 +344,9 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_TITLE: ${{ github.event.pull_request.title }}
           PR_URL: ${{ github.event.pull_request.html_url }}
+          ALLOW_INSN_INCREASE: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'allow-insn-increase') && 'true' || 'false' }}
+          INSN_MODE: ${{ github.event_name == 'pull_request' && matrix.insn_mode || 'off' }}
+          BASE_JSON: ${{ runner.temp }}/insns/insns-baseline-${{ matrix.os_id }}.json
         run: |
           set -euo pipefail
           OUT="$RUNNER_TEMP/paired200.json"
@@ -278,49 +367,60 @@ jobs:
             export TEMP="$(cygpath -w "$RUNNER_TEMP")"
             export TMP="$TEMP"
           fi
-          ${{ matrix.py }} bench/paired200 --engines llvm,whizzler --trials 3 --json "$OUT"
-          ${{ matrix.py }} scripts/pr_gate.py \
+          case "$RUNNER_OS" in
+            Linux) hw=(--hw-runs 1 --hw-backend callgrind --hw-agg min --hw-warmup 0 --hw-repeats 1 --jobs 4) ;;
+            macOS) hw=(--hw-runs 3 --hw-backend native --hw-agg min --hw-warmup 1 --hw-repeats 10) ;;
+            Windows) hw=(--hw-runs 0) ;;
+          esac
+          ${{ matrix.py }} bench/paired200 --engines llvm,whizzler --trials 3 "${hw[@]}" --json "$OUT"
+          gate=(--insn-mode "$INSN_MODE" --os-id "${{ matrix.os_id }}")
+          if [[ "$INSN_MODE" != off ]]; then
+            gate+=(--insn-baseline "$BASE_JSON" --max-insn-geomean-pct 0.3 --warn-insn-case-pct 1.0 --max-insn-case-pct 2.0)
+          fi
+          if [[ "$INSN_MODE" == opportunistic ]]; then
+            gate+=(--fallback-min-wins "${{ matrix.p200_fallback_min_wins }}"
+                   --fallback-min-speedup "${{ matrix.p200_fallback_min_speedup }}")
+          fi
+          if [[ "$ALLOW_INSN_INCREASE" == true ]]; then
+            gate+=(--allow-insn-increase)
+          fi
+          ${{ matrix.py }} scripts/pr_gate.py "${gate[@]}" \
             --check-paired200 "$OUT" \
             --min-wins "${{ matrix.p200_min_wins }}" \
             --warn-wins "${{ matrix.p200_warn_wins }}" \
             --min-speedup "${{ matrix.p200_min_speedup }}" \
-            --warn-speedup "${{ matrix.p200_warn_speedup }}" \
+            --warn-speedup 0 \
             --label "${{ matrix.label }}"
+
+      - name: Stage assembly report for upload
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && matrix.os_id != 'windows-x64'
+        run: cp "$RUNNER_TEMP/assembly-out/results.json" "$RUNNER_TEMP/assembly-results.json"
+
+      - name: Upload assembly and paired200 reports
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && matrix.os_id != 'windows-x64'
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr-gate-insns-frag-ap-${{ matrix.os_id }}
+          path: |
+            ${{ runner.temp }}/assembly-results.json
+            ${{ runner.temp }}/paired200.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
 
   pr-systems100:
     name: systems100 (${{ matrix.label }})
     needs: [pr-file-limit, pr-build-compiler]
-    if: github.event_name == 'workflow_dispatch' || needs.pr-file-limit.outputs.touches_compiler == 'true'
+    if: >-
+      github.event_name == 'push' || github.event_name == 'workflow_dispatch' ||
+      (needs.pr-file-limit.outputs.touches_compiler == 'true' &&
+       !((github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'allow-insn-increase'))
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 40
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os_id: macos-arm64
-            label: macOS ARM64
-            runner: macos-latest
-            py: python3
-            exe: ""
-            plugin: librustc_codegen_whizzler_v2.dylib
-            core: libwhizzler_core.dylib
-            s100_min_geomean: "1.00"
-          - os_id: linux-x64
-            label: Linux x64
-            runner: ubuntu-latest
-            py: python3
-            exe: ""
-            plugin: librustc_codegen_whizzler_v2.so
-            core: libwhizzler_core.so
-            s100_min_geomean: "0.90"
-          - os_id: windows-x64
-            label: Windows x64
-            runner: windows-latest
-            py: python
-            exe: ".exe"
-            plugin: rustc_codegen_whizzler_v2.dll
-            core: whizzler_core.dll
-            s100_min_geomean: "0.90"
+        include: ${{ fromJSON(needs.pr-file-limit.outputs.platforms) }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -368,8 +468,43 @@ jobs:
               "v2/crates/wz-mir/target/release/${{ matrix.plugin }}"
           fi
 
+      - name: Install Valgrind
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq valgrind
+
+      - name: Download main instruction baseline
+        if: github.event_name == 'pull_request' && matrix.os_id != 'windows-x64'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ needs.pr-file-limit.outputs[matrix.os_id] }}
+        run: |
+          set -euo pipefail
+          name="pr-gate-insns-${{ matrix.os_id }}"
+          file="insns-baseline-${{ matrix.os_id }}.json"
+          BASE_DIR="$RUNNER_TEMP/insns"
+          mkdir -p "$BASE_DIR"
+          # Only expose a complete download. The gate decides whether missing data is fatal.
+          if [[ -z "$RUN_ID" ]]; then
+            echo "::warning::No successful main run found with $name"
+          elif gh run download "$RUN_ID" -R "$GITHUB_REPOSITORY" -n "$name" -D "$BASE_DIR/staging" &&
+               [[ -f "$BASE_DIR/staging/$file" ]]; then
+            mv "$BASE_DIR/staging/$file" "$BASE_DIR/$file"
+            echo "Using $name from run $RUN_ID"
+          else
+            echo "::warning::Could not download $file from run $RUN_ID"
+          fi
+
       - name: Run systems100 500/500 checksum parity & runtime floor gate
         shell: bash
+        env:
+          WHIZZLE_PR_GATE_WEBHOOK_URL: ${{ secrets.WHIZZLE_PR_GATE_WEBHOOK_URL }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          ALLOW_INSN_INCREASE: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'allow-insn-increase') && 'true' || 'false' }}
+          INSN_MODE: ${{ github.event_name == 'pull_request' && matrix.insn_mode || 'off' }}
+          BASE_JSON: ${{ runner.temp }}/insns/insns-baseline-${{ matrix.os_id }}.json
         run: |
           set -euo pipefail
           OUT="$RUNNER_TEMP/systems100.json"
@@ -390,6 +525,11 @@ jobs:
             export TEMP="$(cygpath -w "$RUNNER_TEMP")"
             export TMP="$TEMP"
           fi
+          case "$RUNNER_OS" in
+            Linux) hw=(--hw-runs 1 --hw-backend callgrind --hw-agg min --hw-warmup 0 --hw-repeats 1) ;;
+            macOS) hw=(--hw-runs 3 --hw-backend native --hw-agg min --hw-warmup 1) ;;
+            Windows) hw=(--hw-runs 0) ;;
+          esac
           ${{ matrix.py }} bench/systems100 \
             --engines llvm,whizzler \
             --seed 101 \
@@ -397,17 +537,40 @@ jobs:
             --verify-seeds 0 17 97 4294967295 \
             --trials 3 \
             --jobs 2 \
-            --hw-runs 0 \
+            "${hw[@]}" \
             --json "$OUT"
-          ${{ matrix.py }} scripts/pr_gate.py \
+          gate=(--insn-mode "$INSN_MODE" --os-id "${{ matrix.os_id }}")
+          if [[ "$INSN_MODE" != off ]]; then
+            gate+=(--insn-baseline "$BASE_JSON" --max-insn-geomean-pct 0.3 --warn-insn-case-pct 1.0 --max-insn-case-pct 2.0)
+          fi
+          if [[ "$INSN_MODE" == opportunistic ]]; then
+            gate+=(--fallback-min-geomean "${{ matrix.s100_fallback_min_geomean }}")
+          fi
+          if [[ "$ALLOW_INSN_INCREASE" == true ]]; then
+            gate+=(--allow-insn-increase)
+          fi
+          ${{ matrix.py }} scripts/pr_gate.py "${gate[@]}" \
             --check-systems100 "$OUT" \
             --min-geomean "${{ matrix.s100_min_geomean }}" \
             --label "${{ matrix.label }}"
 
+      - name: Upload systems100 report
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && matrix.os_id != 'windows-x64'
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr-gate-insns-frag-s100-${{ matrix.os_id }}
+          path: ${{ runner.temp }}/systems100.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
   pr-flagship-debug:
     name: Flagship 4 Debug Compile (${{ matrix.label }})
     needs: [pr-file-limit, pr-build-compiler]
-    if: github.event_name == 'workflow_dispatch' || needs.pr-file-limit.outputs.touches_compiler == 'true'
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' && needs.pr-file-limit.outputs.touches_compiler == 'true' &&
+       !((github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'allow-insn-increase'))
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 35
     strategy:
@@ -529,7 +692,10 @@ jobs:
   pr-flagship-release:
     name: Flagship 4 Release Compile (${{ matrix.label }})
     needs: [pr-file-limit, pr-build-compiler]
-    if: github.event_name == 'workflow_dispatch' || needs.pr-file-limit.outputs.touches_compiler == 'true'
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' && needs.pr-file-limit.outputs.touches_compiler == 'true' &&
+       !((github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'allow-insn-increase'))
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     strategy:
@@ -640,10 +806,52 @@ jobs:
             --require-replay \
             --label "${{ matrix.label }}"
 
-  pr-gate-verdict:
-    name: PR Gate
+  pr-publish-insns-baseline:
+    name: Publish instruction baseline (${{ matrix.os_id }})
+    needs: [pr-assembly-paired200, pr-systems100]
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    if: ${{ always() && !cancelled() }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os_id: [linux-x64, macos-arm64]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: pr-gate-insns-frag-ap-${{ matrix.os_id }}
+          path: reports
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: pr-gate-insns-frag-s100-${{ matrix.os_id }}
+          path: reports
+
+      - name: Merge instruction reports
+        run: |
+          python3 scripts/pr_gate.py \
+            --build-insn-baseline "insns-baseline-${{ matrix.os_id }}.json" \
+            --os-id "${{ matrix.os_id }}" --commit "${{ github.sha }}" \
+            --assembly-report reports/assembly-results.json \
+            --paired200-report reports/paired200.json \
+            --systems100-report reports/systems100.json
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pr-gate-insns-${{ matrix.os_id }}
+          path: insns-baseline-${{ matrix.os_id }}.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 90
+
+  pr-gate-verdict:
+    # Skipped checks can satisfy required checks. Keep ignored labels under a distinct name.
+    name: ${{ github.event_name == 'pull_request' && (github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'allow-insn-increase' && 'Ignored PR label' || 'PR Gate' }}
+    runs-on: ubuntu-latest
+    if: ${{ always() && !cancelled() && !(github.event_name == 'pull_request' && (github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'allow-insn-increase') }}
     needs:
       - pr-file-limit
       - pr-build-compiler
@@ -651,6 +859,7 @@ jobs:
       - pr-systems100
       - pr-flagship-debug
       - pr-flagship-release
+      - pr-publish-insns-baseline
     steps:
       - name: Verify all PR gate jobs passed
         run: |
@@ -661,17 +870,19 @@ jobs:
           S100_RESULT="${{ needs.pr-systems100.result }}"
           DBG_RESULT="${{ needs.pr-flagship-debug.result }}"
           REL_RESULT="${{ needs.pr-flagship-release.result }}"
+          PUBLISH_RESULT="${{ needs.pr-publish-insns-baseline.result }}"
           echo "pr-file-limit=$SIZE_RESULT"
           echo "pr-build-compiler=$BUILD_RESULT"
           echo "pr-assembly-paired200=$P200_RESULT"
           echo "pr-systems100=$S100_RESULT"
           echo "pr-flagship-debug=$DBG_RESULT"
           echo "pr-flagship-release=$REL_RESULT"
+          echo "pr-publish-insns-baseline=$PUBLISH_RESULT"
           if [ "$SIZE_RESULT" != "success" ]; then
             echo "::error::PR failed the <= 25 changed-files / hygiene gate."
             exit 1
           fi
-          for res in "$BUILD_RESULT" "$P200_RESULT" "$S100_RESULT" "$DBG_RESULT" "$REL_RESULT"; do
+          for res in "$BUILD_RESULT" "$P200_RESULT" "$S100_RESULT" "$DBG_RESULT" "$REL_RESULT" "$PUBLISH_RESULT"; do
             if [ "$res" != "success" ] && [ "$res" != "skipped" ]; then
               echo "::error::PR failed one or more compiler parity/runtime/compile-time gates."
               exit 1

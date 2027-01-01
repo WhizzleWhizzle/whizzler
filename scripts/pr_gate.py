@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Mapping
+from datetime import datetime, timezone
 import json
 import math
 import os
@@ -55,6 +56,8 @@ COMPILER_EXACT = {
     "Cargo.toml",
     "Cargo.lock",
     "bench/crates.py",
+    "bench/hw_metrics.py",
+    "bench/hw_counters.rs",
     "scripts/pr_gate.py",
     ".github/workflows/pr-gate.yml",
 }
@@ -358,6 +361,197 @@ def check_crates_report(
     }
 
 
+# Each suite has separate wall-clock floors, even in a combined invocation.
+INSN_FLOORS = {
+    "assembly": ("min_simd_speedup",),
+    "paired200": ("min_wins", "min_speedup"),
+    "systems100": ("min_geomean",),
+}
+
+
+def valid_count(value: object) -> bool:
+    # JSON booleans are ints in Python. Reject them and non-finite numbers.
+    return type(value) in (int, float) and 0 < value <= sys.float_info.max
+
+
+def instruction_suite(suite: str, data: dict) -> dict:
+    """Normalize the same selected measurements for publication and PR checks."""
+    meta = (data.get("summary", {}) if suite == "paired200" else data).get("hw_meta") or {}
+    seed = None
+    if suite == "assembly":
+        expected = len(REQUIRED_SIMD_KERNELS)
+        kernels = data.get("kernels", {})
+        samples = {name: kernels.get(name) or {} for name in REQUIRED_SIMD_KERNELS}
+    else:
+        expected = 200 if suite == "paired200" else 100
+        key = "name" if suite == "paired200" else "case"
+        selected: dict[str, dict] = {}
+        for row in data.get("rows", []):
+            name = row.get(key)
+            if isinstance(name, str) and name and (name not in selected or row.get("seed") == 17):
+                selected[name] = row
+        samples = {name: row.get("hw") or {} for name, row in selected.items()}
+        seed = next(iter(selected.values()), {}).get("seed")
+
+    first = next(iter(samples.values()), {}).get("whizzler") or {}
+
+    def field(key: str, default):
+        return meta.get(f"hw_{key}") or meta.get(key) or first.get(f"hw_{key}", default)
+
+    def counts(engine: str) -> dict[str, float]:
+        result = {}
+        for name, sample in samples.items():
+            value = (sample.get(engine) or {}).get("hw_instructions")
+            if valid_count(value):
+                result[name] = float(value)
+        return result
+
+    cases = counts("whizzler")
+    supported = len(cases) == len(samples) == expected
+    return {
+        "instructions_supported": supported,
+        "hw_source": field("source", ""),
+        "hw_scope": field("scope", ""),
+        "hw_agg": field("agg", "min"),
+        "hw_repeats": field("repeats", 1),
+        **({"seed": seed} if seed is not None else {}),
+        "cases": cases if supported else {},
+        "llvm_cases": counts("llvm") if supported else {},
+    }
+
+
+def build_insn_baseline(args: argparse.Namespace) -> None:
+    suites = {}
+    for suite in INSN_FLOORS:
+        path = getattr(args, f"{suite}_report")
+        if path is not None:
+            suites[suite] = instruction_suite(suite, json.loads(path.read_text(encoding="utf-8")))
+    if not args.os_id or not suites:
+        raise ValueError("--build-insn-baseline requires --os-id and at least one suite report")
+    baseline = {
+        "schema_version": 1,
+        "os_id": args.os_id,
+        "commit": args.commit,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "suites": suites,
+    }
+    args.build_insn_baseline.write_text(
+        json.dumps(baseline, indent=2, allow_nan=False) + "\n", encoding="utf-8"
+    )
+
+
+def load_insn_baseline(args: argparse.Namespace, suite: str, current: dict) -> tuple[str, dict] | None:
+    if args.insn_baseline is None:
+        return None
+    try:
+        doc = json.loads(args.insn_baseline.read_text(encoding="utf-8"))
+        if type(doc["schema_version"]) is not int or doc["schema_version"] != 1:
+            return None
+        if not isinstance(doc.get("commit", ""), str):
+            return None
+        if args.os_id and doc["os_id"] != args.os_id:
+            return None
+        base = doc["suites"][suite]
+        cases = base["cases"]
+        if base["instructions_supported"] is not True or not isinstance(cases, dict) or not cases:
+            return None
+        if not all(name and valid_count(value) for name, value in cases.items()):
+            return None
+        for key in ("hw_source", "hw_scope"):
+            if not isinstance(base[key], str) or not base[key].strip() or base[key] != current[key]:
+                return None
+        base_seed = base.get("seed")
+        curr_seed = current.get("seed")
+        if base_seed is not None and type(base_seed) is not int:
+            return None
+        if base_seed != curr_seed:
+            return None
+        return doc.get("commit") or "unknown", cases
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def compare_instructions(
+    args: argparse.Namespace, suite: str, current: dict, commit: str, base: dict
+) -> tuple[list[str], list[str], list[str]]:
+    cases = current["cases"]
+    new_cases = sorted(cases.keys() - base.keys())
+    ratios = {name: cases[name] / count for name, count in base.items()}
+    geomean = math.exp(math.fsum(math.log(r) for r in ratios.values()) / len(ratios))
+    total = sum(cases[name] for name in base) / sum(base.values())
+    ranked = sorted(ratios, key=ratios.__getitem__, reverse=True)
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    # Compare ratios directly so e.g. (1.02 - 1) * 100 doesn't exceed 2%.
+    if geomean > 1 + args.max_insn_geomean_pct / 100:
+        errors.append(
+            f"{suite} instruction geomean {geomean - 1:+.3%} exceeds {args.max_insn_geomean_pct:+g}%"
+        )
+    failures = 0
+    for name in ranked:
+        ratio = ratios[name]
+        detail = f"{suite} instructions {name} {ratio - 1:+.3%}"
+        if ratio > 1 + args.max_insn_case_pct / 100:
+            failures += 1
+            if failures <= 10:
+                errors.append(f"{detail} exceeds {args.max_insn_case_pct:+g}%")
+        elif ratio > 1 + args.warn_insn_case_pct / 100:
+            warnings.append(f"{detail} exceeds warning threshold {args.warn_insn_case_pct:+g}%")
+    if failures > 10:
+        errors.append(f"{suite} instructions: {failures - 10} additional cases above limit")
+
+    status = "FAIL" if errors else ("WARN" if warnings else "PASS")
+    if errors and args.allow_insn_increase:
+        status = "OVERRIDE"
+        warnings.extend(f"[allow-insn-increase override] {err}" for err in errors)
+        errors = []
+
+    lines = [
+        f"**{status}** · Geomean {geomean - 1:+.3%} · Total {total - 1:+.3%} · "
+        f"main `{commit}` · `{current['hw_source']}/{current['hw_scope']}`",
+        "",
+        "| Case | Main | PR | Delta |",
+        "| --- | ---: | ---: | ---: |",
+    ]
+    for name in ranked[:5]:
+        lines.append(f"| `{name}` | {base[name]:,.2f} | {cases[name]:,.2f} | {ratios[name] - 1:+.3%} |")
+    if new_cases:
+        lines.extend(["", "New cases excluded from comparison: " + ", ".join(new_cases)])
+    if status == "OVERRIDE":
+        lines.extend(["", "Instruction increases allowed by `allow-insn-increase`."])
+    return errors, warnings, lines
+
+
+def check_instructions(
+    args: argparse.Namespace, suite: str, current: dict
+) -> tuple[list[str], list[str], list[str]]:
+    """Only measured regressions reach the label override in compare_instructions."""
+    if not current["instructions_supported"]:
+        if args.insn_mode == "opportunistic":
+            for floor in INSN_FLOORS[suite]:
+                fallback = getattr(args, f"fallback_{floor}")
+                if fallback is not None:
+                    setattr(args, floor, fallback)
+            return [], [], ["PMU unavailable — strict wall-clock fallback active."]
+        error = f"{suite} requires positive finite Whizzler instruction counts for every case"
+    else:
+        baseline = load_insn_baseline(args, suite, current)
+        if baseline is None:
+            os_id = args.os_id or ("linux-x64" if args.insn_mode == "require" else "macos-arm64")
+            error = (
+                f"Missing or invalid main instruction baseline for {suite}; trigger "
+                f"workflow_dispatch on main to refresh pr-gate-insns-{os_id} before merging."
+            )
+        else:
+            commit, base = baseline
+            missing = sorted(base.keys() - current["cases"].keys())
+            if not missing:
+                return compare_instructions(args, suite, current, commit, base)
+            error = f"{suite} missing baseline cases in PR: {', '.join(missing)}"
+    return [error], [], [f"**FAIL** — {error}"]
+
+
 def build_whizzle_warning_payload(
     warnings: list[str],
     *,
@@ -503,6 +697,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--check-systems100", type=Path, default=None, help="Validate bench/systems100 JSON report.")
     p.add_argument("--min-geomean", type=float, default=0.90, help="Minimum systems100 geomean speedup.")
     p.add_argument("--min-s100-wins", type=int, default=0, help="Minimum systems100 wins vs LLVM.")
+    p.add_argument("--build-insn-baseline", type=Path, help="Export suite instruction counts to JSON.")
+    p.add_argument("--os-id", default="", help="Baseline platform ID, e.g. linux-x64.")
+    p.add_argument("--commit", default="")
+    p.add_argument("--assembly-report", type=Path)
+    p.add_argument("--paired200-report", type=Path)
+    p.add_argument("--systems100-report", type=Path)
+    p.add_argument("--insn-mode", choices=("off", "require", "opportunistic"), default="off")
+    p.add_argument("--insn-baseline", type=Path, help="Main instruction baseline for this platform.")
+    p.add_argument("--max-insn-geomean-pct", type=float, default=0.3)
+    p.add_argument("--warn-insn-case-pct", type=float, default=1.0)
+    p.add_argument("--max-insn-case-pct", type=float, default=2.0)
+    p.add_argument("--allow-insn-increase", action="store_true")
+    p.add_argument("--fallback-min-simd-speedup", type=float)
+    p.add_argument("--fallback-min-wins", type=int)
+    p.add_argument("--fallback-min-speedup", type=float)
+    p.add_argument("--fallback-min-geomean", type=float)
     p.add_argument("--check-crates", type=Path, default=None, help="Validate bench/crates.py JSON report.")
     p.add_argument("--crates-profile", choices=["release", "debug"], default="release")
     p.add_argument("--expected-projects", type=str, default="serde_json,ripgrep,just,bat")
@@ -526,6 +736,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.build_insn_baseline is not None:
+        try:
+            build_insn_baseline(args)
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            print(f"[pr-gate] ERROR: cannot build instruction baseline: {exc}", file=sys.stderr)
+            return 1
+        return 0
+
     errors: list[str] = []
     warnings: list[str] = []
     summary_lines: list[str] = []
@@ -567,6 +785,19 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     tag = f" ({args.label})" if args.label else ""
+    instruction_lines: list[str] = []
+    if args.insn_mode != "off":
+        for suite in INSN_FLOORS:
+            path = getattr(args, f"check_{suite}")
+            if path is None:
+                continue
+            current = instruction_suite(suite, json.loads(path.read_text(encoding="utf-8")))
+            insn_errors, insn_warnings, lines = check_instructions(args, suite, current)
+            errors.extend(insn_errors)
+            warnings.extend(insn_warnings)
+            print(f"[pr-gate] {suite}{tag} instructions: {lines[0]}")
+            instruction_lines.extend([f"### PR Gate — {suite} Instructions{tag}", "", *lines, ""])
+
     if args.check_assembly is not None:
         a_errs, a_sum = check_assembly_report(
             args.check_assembly, min_simd_speedup=args.min_simd_speedup
@@ -724,6 +955,7 @@ def main(argv: list[str] | None = None) -> int:
             ]
         )
 
+    summary_lines.extend(instruction_lines)
     if summary_lines:
         write_step_summary(summary_lines)
 

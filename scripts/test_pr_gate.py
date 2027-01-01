@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
 import json
 import os
 import subprocess
@@ -50,6 +51,9 @@ class PrGateTests(unittest.TestCase):
         self.assertTrue(pr_gate.touches_compiler_scope(["v2/crates/wz-mir/src/abi.rs"]))
         self.assertTrue(pr_gate.touches_compiler_scope(["crates/whizzler-cargo-driver/src/lib.rs"]))
         self.assertTrue(pr_gate.touches_compiler_scope(["Cargo.lock"]))
+        for path in ("bench/hw_metrics.py", "bench/hw_counters.rs"):
+            self.assertIn(path, pr_gate.COMPILER_EXACT)
+            self.assertTrue(pr_gate.touches_compiler_scope([path]))
 
     def test_git_diff_and_line_cap_checks(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -468,6 +472,240 @@ class PrGateTests(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+
+class InstructionGateTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.baseline = self.root / "main.json"
+        self.summary = self.root / "summary.md"
+        self.env = {
+            "GITHUB_STEP_SUMMARY": str(self.summary),
+            "GITHUB_ACTIONS": "true",
+            "WHIZZLE_PR_GATE_WEBHOOK_URL": "https://example.invalid/hook",
+        }
+        self.asm = {
+            "checks": 30312,
+            "kernels": {
+                name: {
+                    "whizzler": {
+                        "median_ns": 50, "hw_instructions": 10000,
+                        "hw_source": "callgrind", "hw_scope": "kernel_symbol",
+                        "hw_agg": "min", "hw_repeats": 3,
+                    },
+                    "llvm": {"median_ns": 100, "hw_instructions": 12000},
+                }
+                for name in pr_gate.REQUIRED_SIMD_KERNELS
+            },
+        }
+
+        def rows(key, count, seed):
+            return [
+                {
+                    key: f"c{i}", "seed": seed,
+                    "us": {"whizzler": 100, "llvm": 110},
+                    "hw": {
+                        "whizzler": {"hw_instructions": 10000},
+                        "llvm": {"hw_instructions": 12000},
+                    },
+                }
+                for i in range(count)
+            ]
+
+        self.paired = {
+            "summary": {
+                "count": 200, "whizzler_wins": 180, "total_speedup": 1.3,
+                "hw_meta": {"source": "callgrind", "scope": "main_symbol", "agg": "min", "repeats": 2},
+            },
+            "rows": rows("name", 200, 17),
+        }
+        self.systems = {
+            "hw_meta": {"hw_source": "callgrind", "hw_scope": "work_trampoline"},
+            "rows": rows("case", 100, 101),
+        }
+        self.reports = {"assembly": self.asm, "paired200": self.paired, "systems100": self.systems}
+        self.export()
+
+    def report(self, suite):
+        path = self.root / f"{suite}.json"
+        path.write_text(json.dumps(self.reports[suite]), encoding="utf-8")
+        return str(path)
+
+    def export(self, os_id="linux-x64"):
+        args = ["--build-insn-baseline", str(self.baseline), "--os-id", os_id, "--commit", "abc123"]
+        for suite in self.reports:
+            args.extend([f"--{suite}-report", self.report(suite)])
+        self.assertEqual(pr_gate.main(args), 0)
+        return json.loads(self.baseline.read_text(encoding="utf-8"))
+
+    def check(self, expected, *extra, suites=("paired200",), mode="require", baseline=True):
+        args = ["--insn-mode", mode, *extra]
+        if baseline:
+            args.extend(["--insn-baseline", str(self.baseline)])
+        for suite in suites:
+            args.extend([f"--check-{suite}", self.report(suite)])
+        self.summary.write_text("", encoding="utf-8")
+        with (
+            mock.patch.dict(os.environ, self.env),
+            mock.patch.object(pr_gate, "send_whizzle_webhook", return_value=(True, "OK")) as send,
+            mock.patch("sys.stdout", new_callable=io.StringIO) as out,
+            mock.patch("sys.stderr", new_callable=io.StringIO) as err,
+        ):
+            self.assertEqual(pr_gate.main(args), expected, err.getvalue())
+        self.output = out.getvalue()
+        self.errors = err.getvalue()
+        self.payload = send.call_args.args[1] if send.called else None
+        return self.summary.read_text(encoding="utf-8")
+
+    def test_export_and_check_all_suites(self):
+        # Prefer seed 17 over earlier measurements. CI times systems100 at 101.
+        self.paired["rows"].insert(0, {"name": "c0", "seed": 42})
+        doc = self.export()
+        self.assertEqual(doc["schema_version"], 1)
+        self.assertEqual(doc["os_id"], "linux-x64")
+        self.assertEqual(doc["commit"], "abc123")
+        self.assertTrue(doc["created_at"].endswith("+00:00"))
+        for suite, scope, repeats, seed, count in (
+            ("assembly", "kernel_symbol", 3, None, 7),
+            ("paired200", "main_symbol", 2, 17, 200),
+            ("systems100", "work_trampoline", 1, 101, 100),
+        ):
+            entry = doc["suites"][suite]
+            self.assertIs(entry["instructions_supported"], True)
+            self.assertEqual(entry["hw_source"], "callgrind")
+            self.assertEqual(entry["hw_scope"], scope)
+            self.assertEqual(entry["hw_repeats"], repeats)
+            self.assertEqual(entry.get("seed"), seed)
+            self.assertEqual(len(entry["cases"]), count)
+            self.assertEqual(set(entry["cases"].values()), {10000})
+            self.assertEqual(set(entry["llvm_cases"].values()), {12000})
+        self.paired["summary"]["hw_meta"]["repeats"] = 4
+        summary = self.check(0, suites=self.reports)
+        self.assertEqual(summary.count("**PASS**"), 3)
+        self.assertIn("abc123", summary)
+        self.assertIn("callgrind/work_trampoline", summary)
+        self.assertIsNone(self.payload)
+
+    def test_unavailable_counters_and_required_coverage(self):
+        self.asm["kernels"]["wz_sum"]["whizzler"]["hw_instructions"] = 0
+        self.paired["rows"][1]["name"] = "c0"
+        self.systems["rows"][0]["hw"] = {}
+        doc = self.export("macos-arm64")
+        for suite, entry in doc["suites"].items():
+            self.assertIs(entry["instructions_supported"], False)
+            self.assertEqual(entry["cases"], {})
+            self.check(1, "--allow-insn-increase", suites=(suite,))
+            self.assertIn("positive finite", self.errors)
+        for value in (True, "10000", -1, float("nan"), float("inf")):
+            self.asm["kernels"]["wz_sum"]["whizzler"]["hw_instructions"] = value
+            self.check(1, "--allow-insn-increase", suites=("assembly",))
+            self.assertIn("positive finite", self.errors)
+
+    def test_limits_and_warning_webhook(self):
+        case = self.paired["rows"][0]["hw"]["whizzler"]
+        case["hw_instructions"] = 10100
+        self.assertIn("**PASS**", self.check(0))
+        self.assertIsNone(self.payload)
+        for count in (10150, 10200):
+            case["hw_instructions"] = count
+            summary = self.check(0)
+            self.assertIn("**WARN**", summary)
+            self.assertIn("::warning", self.output)
+            self.assertIn("c0", self.payload["text"])
+        case["hw_instructions"] = 10250
+        self.assertIn("**FAIL**", self.check(1))
+        self.assertIn("c0 +2.500%", self.errors)
+        self.assertNotIn("geomean", self.errors)
+        self.check(0, "--max-insn-case-pct", "2.5", "--warn-insn-case-pct", "2.5")
+        self.assertIsNone(self.payload)
+
+    def test_geomean_and_override(self):
+        for row in self.paired["rows"]:
+            row["hw"]["whizzler"]["hw_instructions"] = 10040
+        self.check(1)
+        self.assertIn("geomean +0.400%", self.errors)
+        self.check(0, "--max-insn-geomean-pct", "0.4")
+        for row in self.paired["rows"]:
+            row["hw"]["whizzler"]["hw_instructions"] = 10050
+        self.assertIn("Total +0.500%", self.check(0, "--allow-insn-increase"))
+        self.assertIn("[allow-insn-increase override]", self.payload["text"])
+        self.assertIn("geomean +0.500%", self.payload["text"])
+        self.paired["rows"][0]["hw"]["whizzler"]["hw_instructions"] = 10250
+        summary = self.check(0, "--allow-insn-increase")
+        self.assertIn("**OVERRIDE**", summary)
+        self.assertIn("allow-insn-increase", summary)
+        self.assertEqual(self.payload["text"].count("[allow-insn-increase override]"), 2)
+        self.assertIn("c0 +2.500%", self.payload["text"])
+        self.check(1, "--allow-insn-increase", "--min-wins", "181")
+        self.assertIn("below gate minimum", self.errors)
+        self.assertIn("FAILED", self.payload["title"])
+        self.paired["summary"]["count"] = 199
+        self.check(1, "--allow-insn-increase")
+        self.assertIn("count=199", self.errors)
+
+    def test_invalid_baselines_never_overridden(self):
+        message = (
+            "Missing or invalid main instruction baseline for paired200; trigger "
+            "workflow_dispatch on main to refresh pr-gate-insns-linux-x64 before merging."
+        )
+        self.check(1, "--allow-insn-increase", baseline=False)
+        self.assertIn(message, self.errors)
+        self.baseline.unlink()
+        self.check(1, "--allow-insn-increase")
+        self.assertIn(message, self.errors)
+        for raw in ("{", "null", '{"schema_version": 2}', '{"schema_version": 1, "suites": {}}'):
+            self.baseline.write_text(raw, encoding="utf-8")
+            self.check(1, "--allow-insn-increase")
+            self.assertIn(message, self.errors)
+        for key, value in (
+            ("hw_source", "perf"), ("hw_scope", "process"), ("seed", 101),
+            ("instructions_supported", False), ("cases", {}), ("cases", {"c0": 0}),
+        ):
+            doc = self.export()
+            doc["suites"]["paired200"][key] = value
+            self.baseline.write_text(json.dumps(doc), encoding="utf-8")
+            self.check(1, "--allow-insn-increase")
+            self.assertIn(message, self.errors)
+            self.assertIsNone(self.payload)
+
+    def test_opportunistic_per_suite_floors(self):
+        floors = (
+            "--fallback-min-simd-speedup", "2.1", "--fallback-min-wins", "181",
+            "--fallback-min-speedup", "1.4", "--fallback-min-geomean", "1.2",
+        )
+        self.check(0, *floors, suites=self.reports, mode="opportunistic")
+        self.check(1, *floors, mode="opportunistic", baseline=False)
+        self.assertIn("pr-gate-insns-macos-arm64", self.errors)
+        self.paired["rows"][0]["hw"]["whizzler"]["hw_instructions"] = 10250
+        self.check(1, *floors, mode="opportunistic")
+        self.assertIn("c0 +2.500%", self.errors)
+        self.paired["rows"][0]["hw"] = {}
+        self.check(0, mode="opportunistic", baseline=False)
+        self.asm["kernels"]["wz_find"]["whizzler"]["hw_instructions"] = 0
+        self.systems["rows"][0]["hw"] = {}
+        summary = self.check(
+            1, *floors, "--allow-insn-increase", suites=self.reports, mode="opportunistic", baseline=False
+        )
+        self.assertEqual(summary.count("PMU unavailable"), 3)
+        for floor in ("2.10x", "181/200", "1.40x", "1.20x"):
+            self.assertIn(floor, self.errors)
+            self.assertIn(floor, summary)
+        self.assertNotIn("Instructions", self.check(0, *floors, suites=self.reports, mode="off"))
+
+    def test_case_coverage_and_matched_totals(self):
+        doc = self.export()
+        del doc["suites"]["paired200"]["cases"]["c0"]
+        self.baseline.write_text(json.dumps(doc), encoding="utf-8")
+        self.paired["rows"][0]["hw"]["whizzler"]["hw_instructions"] = 900000
+        summary = self.check(0)
+        self.assertIn("New cases excluded from comparison: c0", summary)
+        self.assertIn("Total +0.000%", summary)
+        self.paired["rows"][1]["name"] = "replacement"
+        self.check(1, "--allow-insn-increase")
+        self.assertIn("missing baseline cases in PR: c1", self.errors)
+        self.assertIsNone(self.payload)
 
 
 if __name__ == "__main__":

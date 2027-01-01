@@ -13,6 +13,10 @@ import sys
 import tempfile
 
 HERE = Path(__file__).resolve().parent
+if str(HERE.parent) not in sys.path:
+    sys.path.insert(0, str(HERE.parent))
+import hw_metrics  # noqa: E402
+
 REPO_ROOT = HERE.parents[1]
 MANIFEST_PATH = HERE / "manifest.json"
 EXE = ".exe" if sys.platform == "win32" else ""
@@ -235,6 +239,52 @@ def prepare_tools(engines):
     return cfg
 
 
+def collect_counters(args, built, rows, repeats):
+    """Run after all timing trials. Each worker owns a case and all its seeds."""
+    callgrind = args.hw_backend == "callgrind"
+    by_case = {}
+    for row in rows:
+        by_case.setdefault(row["name"], []).append(row)
+
+    def collect_case(name):
+        binaries = built[name]
+        symbols = {}
+        if callgrind:
+            for engine, binary in binaries.items():
+                pattern = r"^_?main$" if engine == "blood" else hw_metrics.RUST_MAIN
+                symbols[engine] = hw_metrics.resolve_elf_symbol(binary, pattern)
+
+        def measure(engine):
+            cmd = [str(binaries[engine]), str(seed), str(repeats)]
+            if callgrind:
+                out = hw_metrics.measure_callgrind(cmd, toggle_collect=symbols[engine])
+            else:
+                out = hw_metrics.measure_subprocess(cmd)
+            checksum, ns = map(int, out.stdout.split())
+            if ns < 0:
+                raise ValueError(f"invalid counter output from {engine}: {out.stdout!r}")
+            return checksum, out.hw
+
+        for row in by_case[name]:
+            seed = row["seed"]
+            expected = row["checksum"] if repeats == row["repeat"] else None
+            try:
+                row["hw"] = hw_metrics.compare_hw_runs(
+                    binaries, measure, expected, runs=args.hw_runs, warmup=args.hw_warmup,
+                    repeats=repeats, agg=args.hw_agg,
+                    scope="main_symbol" if callgrind else "process_external",
+                )
+            except ValueError as error:
+                raise ValueError(f"{name} seed {seed}: {error}") from error
+
+    if callgrind:
+        with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
+            list(pool.map(collect_case, by_case))
+    else:
+        for name in by_case:
+            collect_case(name)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Run standalone paired200 Rust & Blood benchmarks.")
     parser.add_argument("--list", action="store_true", help="List all benchmarks and exit.")
@@ -248,6 +298,8 @@ def main():
     parser.add_argument("--seed", nargs="+", type=int, default=[17], help="Starting seed(s).")
     parser.add_argument("--repeat", type=int, default=1, help="Consecutive seeds per timed call.")
     parser.add_argument("--trials", type=int, default=6, help="Alternating trials per seed.")
+    parser.add_argument("--hw-runs", type=int, default=0, help="Separate counter passes per engine")
+    hw_metrics.add_hw_options(parser)
     parser.add_argument("--verify-only", action="store_true", help="Build and check checksum parity only.")
     parser.add_argument("--jobs", type=int, default=min(8, os.cpu_count() or 4), help="Parallel build jobs.")
     parser.add_argument("--json", help="Optional path to write per-case JSON results and summary.")
@@ -266,6 +318,10 @@ def main():
         if e not in ENGINE_LABELS:
             raise SystemExit(f"Unknown engine {e!r}; choose from {', '.join(ENGINE_LABELS)}.")
 
+    if min(args.hw_runs, args.hw_warmup, args.hw_repeats) < 0:
+        parser.error("--hw-runs, --hw-warmup and --hw-repeats must be >= 0")
+    args.hw_backend = hw_metrics.resolve_hw_backend(args.hw_backend)
+    hw_repeats = args.hw_repeats or (1 if args.hw_backend == "callgrind" else max(args.repeat, 10))
     tool_cfg = prepare_tools(engines)
 
     with tempfile.TemporaryDirectory(prefix="wz-paired200-") as tmp:
@@ -306,7 +362,6 @@ def main():
                         f"{med_us[e]:12.1f}" for e in engines
                     )
                     print(row, flush=True)
-                    rows.append({"id": entry["id"], "name": name, "category": entry["category"], "seed": seed, "checksum": chk, "median_us": med_us})
                 else:
                     expected = None
                     for eng in engines:
@@ -328,10 +383,18 @@ def main():
                         f"{med_us[e]:12.1f}" for e in engines
                     )
                     print(row, flush=True)
-                    rows.append({"id": entry["id"], "name": name, "category": entry["category"], "seed": seed, "checksum": expected, "median_us": med_us})
+                    chk = expected
+                rows.append({"id": entry["id"], "name": name, "category": entry["category"],
+                             "seed": seed, "repeat": args.repeat, "checksum": chk, "median_us": med_us})
+
+        if args.hw_runs and not args.verify_only:
+            collect_counters(args, built, rows, hw_repeats)
 
         if args.json:
             summary = {"count": len(rows), "engines": list(engines), "platform": sys.platform}
+            summary["hw_meta"] = hw_metrics.hw_meta(
+                args, hw_repeats, (r.get("hw", {}).get("whizzler", {}) for r in rows),
+            )
             if "llvm" in engines and "whizzler" in engines and rows:
                 tot_llvm = sum(r["median_us"]["llvm"] for r in rows)
                 tot_wz = sum(r["median_us"]["whizzler"] for r in rows)

@@ -159,25 +159,32 @@ def run_counters(binary, name, seed, repeat):
     return checksum, ns, sample
 
 
-def compare_counters(binaries, name, seed, repeat, hw_runs, expected):
+def compare_counters(binaries, name, seed, repeat, hw_runs, expected, *, hw_agg="median",
+                     hw_warmup=0, hw_backend="native", hw_repeats=None):
     if hw_runs <= 0:
         return {}
-    order = list(binaries)
-    samples = {engine: [] for engine in order}
-    for trial in range(hw_runs):
-        for engine in order:
-            checksum, _, sample = run_counters(binaries[engine], name, seed, repeat)
-            if checksum != expected:
-                raise ValueError(f"{engine} counter pass {trial}: got {checksum}, expected {expected}")
-            samples[engine].append(sample)
-        order = order[1:] + order[:1]
-    summary = {
-        e: hw_metrics.summarize_hw_samples(s, divisor=float(repeat))
-        for e, s in samples.items()
-    }
-    if "llvm" in summary:
-        hw_metrics.attach_hw_vs_llvm(summary, baseline_key="llvm")
-    return summary
+    callgrind = hw_metrics.resolve_hw_backend(hw_backend) == "callgrind"
+    repeats = hw_repeats or (1 if callgrind else repeat)
+
+    def measure(engine):
+        binary = binaries[engine]
+        if callgrind:
+            out = hw_metrics.measure_callgrind(
+                [str(binary), "--callgrind", name, str(seed), str(repeats)],
+                toggle_collect="wz_s100_work_trampoline",
+            )
+            checksum, ns = map(int, out.stdout.split())
+            if not 0 <= checksum < 2**64 or ns < 0:
+                raise ValueError(f"invalid counter output {out.stdout!r}")
+            return checksum, out.hw
+        checksum, _, sample = run_counters(binary, name, seed, repeats)
+        return checksum, sample
+
+    return hw_metrics.compare_hw_runs(
+        binaries, measure, expected if repeats == repeat else None,
+        runs=hw_runs, warmup=hw_warmup, repeats=repeats, agg=hw_agg,
+        scope="work_trampoline" if callgrind else "in_process",
+    )
 
 
 def main():
@@ -203,6 +210,7 @@ def main():
         default=hw_metrics.DEFAULT_HW_RUNS,
         help=f"Separate paired hardware-counter samples per engine (default: {hw_metrics.DEFAULT_HW_RUNS}, 0 disables)",
     )
+    hw_metrics.add_hw_options(parser)
     parser.add_argument("--json", type=Path, help="Optional path to write JSON results")
     parser.add_argument("--jobs", type=int, default=min(8, os.cpu_count() or 4), help="Cargo jobs per engine")
     parser.add_argument("--verify-only", action="store_true", help="Check outputs without timing trials")
@@ -225,6 +233,10 @@ def main():
         parser.error("Seeds must be unsigned 32-bit integers")
     if not 0 < args.repeat < 2**32 or args.trials < 1 or args.jobs < 1 or args.hw_runs < 0:
         parser.error("Use a positive u32 repeat count, positive trials/jobs, and non-negative hw-runs")
+    if args.hw_warmup < 0 or not 0 <= args.hw_repeats < 2**32:
+        parser.error("Use a non-negative --hw-warmup and a u32 --hw-repeats")
+    args.hw_backend = hw_metrics.resolve_hw_backend(args.hw_backend)
+    hw_repeats = args.hw_repeats or (1 if args.hw_backend == "callgrind" else args.repeat)
     trials = 0 if args.verify_only else args.trials
     hw_runs = 0 if args.verify_only else args.hw_runs
     rustc = Path(subprocess.check_output(
@@ -251,16 +263,30 @@ def main():
                     for e in engines
                 )
         print(header, flush=True)
+        timed = []
         for name in names:
             for seed in args.seed:
                 try:
                     checksum, times = compare(binaries, name, seed, args.repeat, trials, cases[name])
-                    hw_summary = (
-                        compare_counters(binaries, name, seed, args.repeat, hw_runs, checksum)
-                        if hw_runs
-                        else {}
-                    )
+                    timed.append((name, seed, checksum, times))
                 except (ValueError, subprocess.SubprocessError) as error:
+                    failures += 1
+                    print(f"FAIL {name} seed {seed}: {error}", file=sys.stderr, flush=True)
+
+        def counters(name, seed, checksum):
+            return compare_counters(
+                binaries, name, seed, args.repeat, hw_runs, checksum, hw_agg=args.hw_agg,
+                hw_warmup=args.hw_warmup, hw_backend=args.hw_backend, hw_repeats=hw_repeats,
+            )
+
+        # Only software counters can share CPUs. Finish all wall-clock trials first.
+        with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+            parallel = hw_runs and args.hw_backend == "callgrind"
+            jobs = [pool.submit(counters, n, s, c) for n, s, c, _ in timed] if parallel else []
+            for i, (name, seed, checksum, times) in enumerate(timed):
+                try:
+                    hw_summary = jobs[i].result() if parallel else counters(name, seed, checksum)
+                except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
                     failures += 1
                     print(f"FAIL {name} seed {seed}: {error}", file=sys.stderr, flush=True)
                     continue
@@ -299,8 +325,11 @@ def main():
                 print(f"{name:28} {seed:10} {checksum:20}", flush=True)
     if args.json:
         args.json.parent.mkdir(parents=True, exist_ok=True)
+        meta = hw_metrics.hw_meta(
+            args, hw_repeats, (r.get("hw", {}).get("whizzler", {}) for r in json_rows),
+        )
         args.json.write_text(
-            json.dumps({"host": host, "engines": engines, "rows": json_rows}, indent=2) + "\n",
+            json.dumps({"host": host, "engines": engines, "rows": json_rows, "hw_meta": meta}, indent=2) + "\n",
             encoding="utf-8",
         )
     total = len(names) * (len(args.seed) + len(verify_seeds))

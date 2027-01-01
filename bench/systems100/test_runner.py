@@ -109,6 +109,33 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(res["llvm"]["peak_rss_kb"], 4096.0)
         self.assertEqual(res["whizzler"]["peak_rss_kb"], 3072.0)
 
+    def test_warmup_and_min(self):
+        hw = suite.hw_metrics.HwSample
+        seq = [(9, 1, hw(instructions=n)) for n in (1, 80, 60)]
+        with patch.object(suite, "run_counters", side_effect=seq) as run:
+            res = suite.compare_counters({"llvm": "a"}, "case", 17, 1, 2, 7,
+                                         hw_warmup=1, hw_agg="min", hw_repeats=2)
+        self.assertEqual([c.args[-1] for c in run.call_args_list], [2, 2, 2])
+        self.assertEqual(res["llvm"]["hw_instructions"], 30)
+        self.assertEqual(res["llvm"]["hw_runs"], 2)
+        self.assertEqual(res["llvm"]["hw_scope"], "in_process")
+
+    def test_callgrind_scope_and_repeat_parity(self):
+        hw = suite.hw_metrics
+        engines = {"llvm": "a", "whizzler": "b"}
+        a, b = [hw.SubprocessOutcome(0, s, b"", hw.HwSample(200)) for s in (b"8 1", b"9 1")]
+        with patch.object(hw, "measure_callgrind", return_value=a) as capture:
+            res = suite.compare_counters(engines, "case", 17, 1, 1, 9, hw_backend="callgrind", hw_repeats=2)
+            self.assertEqual(res["whizzler"]["hw_instructions"], 100)
+            self.assertEqual(res["whizzler"]["hw_scope"], "work_trampoline")
+            capture.assert_called_with(["b", "--callgrind", "case", "17", "2"],
+                                       toggle_collect="wz_s100_work_trampoline")
+            with self.assertRaisesRegex(ValueError, "expected 9"):
+                suite.compare_counters(engines, "case", 17, 1, 1, 9, hw_backend="callgrind")
+            capture.side_effect = [a, b]
+            with self.assertRaisesRegex(ValueError, "expected 8"):
+                suite.compare_counters(engines, "case", 17, 2, 1, 9, hw_backend="callgrind")
+
     def test_compare_counters_checksum_drift(self):
         hw = suite.hw_metrics.HwSample
         with patch.object(suite, "run_counters", return_value=(8, 100, hw(source="m"))):
