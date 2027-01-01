@@ -15,24 +15,6 @@ use crate::envplan::child::ConductorEnv;
 use crate::seams::{Ctx, ToolchainView};
 use crate::voice::lines::Said;
 
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-fn cold_sha256(path: &Path) -> std::io::Result<[u8; 32]> {
-    use sha2::{Digest, Sha256};
-    use std::io::Read;
-
-    let mut file = std::fs::File::open(path)?;
-    let mut state = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            return Ok(state.finalize().into());
-        }
-        state.update(&buf[..n]);
-    }
-}
-
-#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
 use wz_runtime::hash::sha256_file as cold_sha256;
 
 /// The toolchain a build runs with.
