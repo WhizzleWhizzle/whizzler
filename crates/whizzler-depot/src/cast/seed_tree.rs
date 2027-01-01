@@ -202,6 +202,7 @@ pub(super) struct BuildDepUnit {
 /// Collects `(dev, ino)` pairs of primary shelf artifacts so `collect_build_dep_unit`
 /// never captures the primary crate's own `build/<pkg>/<hash>/out` into `build-deps/`.
 pub(super) fn primary_artifact_inodes(shelf: &Path, covered_rels: &BTreeSet<String>) -> HashSet<(u64, u64)> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut out = HashSet::new();
     #[cfg(unix)]
     for rel in covered_rels {

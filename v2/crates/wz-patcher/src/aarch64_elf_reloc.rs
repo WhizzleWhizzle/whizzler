@@ -12,7 +12,7 @@ use crate::x86_64_elf::{
     ELF64_RELA_SIZE, ELF64_SYM_SIZE, Elf64Info, ElfPhdr, ElfShdr, ElfTextSlot, align_up_u64,
     align_up_usize, cstr_at, read_le_u16, read_le_u32, read_le_u64,
 };
-use crate::x86_64_elf_ext::{PieRelaPatchPlan, find_symtab_shndx_table, resolve_sym_shndx};
+use crate::x86_64_elf_ext::{find_symtab_shndx_table, resolve_sym_shndx};
 
 /// Read-only `mmap` (Unix) or owned `Vec<u8>` backing for `patch_elf_aarch64_into`,
 /// avoiding a full 500+ MiB heap read/copy when patching prepared ELF binaries into a
