@@ -767,6 +767,203 @@ pub(super) fn thread_small_merge_branches(
         return true;
     }
 
+    thread_partial_pure_const_pred(func, cfg, dom, val_uses)
+}
+
+/// Partially threads a single `Jump(m)` predecessor `p` through a tiny pure merge block `m`
+/// (`<= 6` pure ops, 2 predecessors, non-header) when `m`'s branch folds along `p` to a target
+/// `dst` whose sole predecessor is `m`, inserting merge Phis at `dst` for any `m`-defined values
+/// consumed under `dst` (e.g. `miniz_oxide::decompress_fast` constant `0x7fff` sentinel path).
+fn thread_partial_pure_const_pred(
+    func: &mut Function,
+    cfg: &CfgInfo,
+    dom: &DomTree,
+    val_uses: &super::cfg_simplify::ValUses,
+) -> bool {
+    let empty_hoisted: FxHashSet<InstId> = FxHashSet::default();
+    for bi in 1..func.blocks.len() {
+        let m = BlockId::from_usize(bi);
+        if !cfg.is_reachable(m) || func.blocks[bi].region.is_valid() {
+            continue;
+        }
+        let preds = cfg.preds(m);
+        if preds.len() != 2 || preds[0] == preds[1] || preds.iter().any(|&p| p == m || dom.dominates(m, p)) {
+            continue;
+        }
+        let term_iid = func.blocks[bi].last_inst;
+        if term_iid.is_invalid() {
+            continue;
+        }
+        let term = func.insts[term_iid.index()];
+        if term.op != Opcode::Branch {
+            continue;
+        }
+        let tops = func.inst_raw_operands(&term);
+        if tops.len() < 3 {
+            continue;
+        }
+        let cond = ValueId::new(tops[0]);
+        let t_bb = BlockId::new(tops[1]);
+        let f_bb = BlockId::new(tops[2]);
+        if t_bb == f_bb || t_bb == m || f_bb == m || dom.dominates(t_bb, m) || dom.dominates(f_bb, m) {
+            continue;
+        }
+        let mut m_phis = Vec::new();
+        let mut body_insts = Vec::new();
+        let mut ok = true;
+        for iid in func.block_insts(m) {
+            if iid == term_iid {
+                break;
+            }
+            let inst = func.insts[iid.index()];
+            if inst.op == Opcode::Phi {
+                m_phis.push(iid);
+            } else if body_insts.len() < 6
+                && is_allowed_body_op(inst.op, inst.flags)
+                && !matches!(inst.op, Opcode::Load | Opcode::Store | Opcode::LifetimeStart | Opcode::LifetimeEnd)
+            {
+                body_insts.push(iid);
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if !ok || m_phis.is_empty() || body_insts.is_empty() {
+            continue;
+        }
+        // Find exactly one Jump(m) predecessor whose condition folds to a sole-pred target `dst`.
+        let mut picked: Option<(BlockId, BlockId, BlockId)> = None;
+        for &p in preds {
+            let plast = func.blocks[p.index()].last_inst;
+            if plast.is_invalid() || func.insts[plast.index()].op != Opcode::Jump {
+                continue;
+            }
+            let Some(truth) = eval_known_bits_cond_along_pred(func, m, p, cond) else {
+                continue;
+            };
+            let (dst, other_dst) = if truth { (t_bb, f_bb) } else { (f_bb, t_bb) };
+            if cfg.preds(dst) != [m] || func.blocks[dst.index()].region != func.blocks[bi].region {
+                continue;
+            }
+            if picked.is_some() {
+                picked = None;
+                break;
+            }
+            picked = Some((p, dst, other_dst));
+        }
+        let Some((p, dst, other_dst)) = picked else {
+            continue;
+        };
+        if cfg.preds(other_dst) != [m] {
+            continue;
+        }
+        // Collect every `m`-defined value (Phi or body inst) and verify every external use is
+        // cleanly partitioned under either `dst` or `other_dst` (so a Phi in `dst` preserves SSA).
+        let mut m_defs: Vec<ValueId> = Vec::new();
+        for &iid in m_phis.iter().chain(body_insts.iter()) {
+            let r = func.insts[iid.index()].result;
+            if r.is_valid() {
+                m_defs.push(r);
+            }
+        }
+        let mut dst_rewrites: FxHashMap<ValueId, Vec<(BlockId, InstId, Option<BlockId>)>> =
+            FxHashMap::default();
+        let mut ssa_ok = true;
+        'check: for &v in &m_defs {
+            for &(ubb, uiid) in val_uses.get(v.index()).map_or(&[][..], Vec::as_slice) {
+                if ubb == m || !cfg.is_reachable(ubb) || func.inst_links[uiid.index()].block != ubb {
+                    continue;
+                }
+                let uinst = &func.insts[uiid.index()];
+                if uinst.op == Opcode::Phi {
+                    let mut bad = false;
+                    func.for_each_phi_incoming(uinst, |inc_p, inc_v| {
+                        if inc_v != v {
+                            return;
+                        }
+                        if ubb == dst && inc_p == m {
+                            // Handled directly via `update_target_phis`.
+                        } else if dom.dominates(dst, inc_p) {
+                            dst_rewrites.entry(v).or_default().push((ubb, uiid, Some(inc_p)));
+                        } else if (ubb == other_dst && inc_p == m) || dom.dominates(other_dst, inc_p) {
+                            // Stays fed by `m`.
+                        } else {
+                            bad = true;
+                        }
+                    });
+                    if bad {
+                        ssa_ok = false;
+                        break 'check;
+                    }
+                } else if dom.dominates(dst, ubb) {
+                    dst_rewrites.entry(v).or_default().push((ubb, uiid, None));
+                } else if dom.dominates(other_dst, ubb) {
+                    // Stays fed by `m`.
+                } else {
+                    ssa_ok = false;
+                    break 'check;
+                }
+            }
+        }
+        if !ssa_ok {
+            continue;
+        }
+        let mut vmap = FxHashMap::default();
+        for &phi_iid in &m_phis {
+            let res = func.insts[phi_iid.index()].result;
+            let Some(inc) = phi_incoming_for_pred(func, phi_iid, p) else {
+                continue;
+            };
+            vmap.insert(res, inc);
+        }
+        let final_map = clone_merge_body_into_pred(func, p, &body_insts, &empty_hoisted, vmap);
+        let pterm = func.blocks[p.index()].last_inst;
+        let (os, ol) = func.push_operands(&[dst.raw()]);
+        func.insts[pterm.index()].ops_start = os;
+        func.insts[pterm.index()].ops_len = ol;
+        remove_phi_pred_in_block(func, m, p);
+        update_target_phis(func, dst, m, false, &[(p, final_map.clone())]);
+
+        // Insert merge Phis at top of `dst` for each `m`-defined value used under `dst`.
+        for v in m_defs {
+            let Some(rewrites) = dst_rewrites.get(&v) else {
+                continue;
+            };
+            let cloned_v = final_map.get(&v).copied().unwrap_or(v);
+            let ty = func.values[v.index()].ty;
+            let merged = func.alloc_value(0, ty, ValueFlags::NONE);
+            let (pos, pol) = func.push_operands(&[m.raw(), v.raw(), p.raw(), cloned_v.raw()]);
+            let dst_first = func.blocks[dst.index()].first_inst;
+            let piid = func.insert_inst_before(
+                dst_first,
+                Inst {
+                    op: Opcode::Phi,
+                    flags: wz_ir::InstFlags::NONE,
+                    result: merged,
+                    ops_start: pos,
+                    ops_len: pol,
+                    aux: 0,
+                },
+            );
+            func.values[merged.index()].def = piid.raw();
+            for &(_, uiid, inc_p_opt) in rewrites {
+                if let Some(inc_p) = inc_p_opt {
+                    let uinst = func.insts[uiid.index()];
+                    let mut new_words = Vec::new();
+                    func.for_each_phi_incoming(&uinst, |ip, iv| {
+                        new_words.push(ip.raw());
+                        new_words.push(if ip == inc_p && iv == v { merged.raw() } else { iv.raw() });
+                    });
+                    let (nos, nol) = func.push_operands(&new_words);
+                    func.insts[uiid.index()].ops_start = nos;
+                    func.insts[uiid.index()].ops_len = nol;
+                } else {
+                    replace_use_in_inst(func, uiid, v, merged);
+                }
+            }
+        }
+        return true;
+    }
     false
 }
 

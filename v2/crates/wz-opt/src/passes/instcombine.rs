@@ -555,11 +555,10 @@ impl KnownBits {
                 let (bz, bo) = self.get(ValueId::new(ops[1]), mask);
                 known_bits_add(az, ao, bz, bo, mask)
             }
+            Opcode::URem if ops.len() >= 2 => const_int_of(func, ValueId::new(ops[1])).filter(|&(c, _)| c >= 1).map_or((0, 0), |(c, _)| known_bits_from_range(0, (c & mask) - 1, bits)),
             Opcode::Popcnt if !ops.is_empty() && bits >= 8 => {
                 let (az, ao) = self.get(ValueId::new(ops[0]), mask);
-                let min_v = u128::from(ao.count_ones());
-                let max_v = u128::from(((!az) & mask).count_ones());
-                known_bits_from_range(min_v, max_v, bits)
+                known_bits_from_range(u128::from(ao.count_ones()), u128::from(((!az) & mask).count_ones()), bits)
             }
             Opcode::Ctz if !ops.is_empty() && bits >= 8 => {
                 let (az, ao) = self.get(ValueId::new(ops[0]), mask);
@@ -1153,7 +1152,8 @@ impl FunctionPass for InstCombinePass {
         } else {
             (analyses.cfg(func).rpo(), None)
         };
-        let (mut any_changed, mut has_i8_icmp, mut has_fp_load, mut has_int_bc) = (false, false, false, false);
+        let mut any_changed = module.is_some_and(|m| super::instcombine_nonnull::fold_rodata_ptr_loads(func, m));
+        let (mut has_i8_icmp, mut has_fp_load, mut has_int_bc) = (false, false, false);
         let mut kb_computed = false;
 
         let mut scratch_guard = InstCombineScratchGuard::take();
@@ -2894,18 +2894,17 @@ fn try_combine_inst(
             }
             None
         }
-        Opcode::SDiv if res_ty.is_int() && ops.len() >= 2 => {
-            let a = ValueId::new(ops[0]);
-            let b = ValueId::new(ops[1]);
+        Opcode::SDiv | Opcode::SRem if res_ty.is_int() && ops.len() >= 2 => {
+            let (a, b) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
             if const_int_of(func, b).map(|(c, _)| c) == Some(1) {
-                return Some(Action::ReplaceWithValue(a));
+                return Some(if inst.op == Opcode::SDiv { Action::ReplaceWithValue(a) } else { Action::ReplaceWithConst(res_ty, 0) });
             }
-            None
-        }
-        Opcode::SRem if res_ty.is_int() && ops.len() >= 2 => {
-            let b = ValueId::new(ops[1]);
-            if const_int_of(func, b).map(|(c, _)| c) == Some(1) {
-                return Some(Action::ReplaceWithConst(res_ty, 0));
+            let bits = res_ty.int_bits()?;
+            let mask = mask_bits(u128::MAX, bits);
+            let sign = 1u128 << (bits - 1);
+            if (kb.get(func, a, mask).0 & sign) != 0 && (kb.get(func, b, mask).0 & sign) != 0 {
+                let u_op = if inst.op == Opcode::SDiv { Opcode::UDiv } else { Opcode::URem };
+                return Some(Action::RewriteBinaryVals { op: u_op, flags: InstFlags::NONE, lhs: a, rhs: b });
             }
             None
         }

@@ -1115,6 +1115,52 @@ pub(crate) fn resolve_rodata_ptr(func: &Function, mut ptr: ValueId) -> Option<(D
     None
 }
 
+/// Resolves a pointer load from a non-interposable immutable `.rodata` object at an exact
+/// `AbsPtr` relocation pointing to another data object `(target_data_id, addend)`.
+pub(crate) fn resolve_rodata_ptr_reloc(
+    func: &Function,
+    module: &Module,
+    ptr: ValueId,
+) -> Option<(DataId, i64)> {
+    let width = module.target.pointer_bytes() as u64;
+    let (did, off) = resolve_rodata_ptr(func, ptr)?;
+    let start = off as u64;
+    let end = start.checked_add(width)?;
+    let obj = module.data_objects.get(did.index())?;
+    if end > obj.bytes.len() as u64
+        || obj.writable
+        || obj.section != DataSection::Rodata
+        || obj.bytes.is_empty()
+        || obj.relocs.len() > 256
+        || !matches!(
+            obj.linkage,
+            Linkage::Internal
+                | Linkage::Private
+                | Linkage::External
+                | Linkage::LinkOnceOdr
+                | Linkage::WeakOdr
+                | Linkage::AvailableExternally
+        )
+    {
+        return None;
+    }
+    let mut overlaps = obj.relocs.iter().filter(|r| {
+        let pos = u64::from(r.offset);
+        pos < end && pos + r.kind.byte_width(width) > start
+    });
+    let reloc = overlaps.next()?;
+    if u64::from(reloc.offset) != start
+        || overlaps.next().is_some()
+        || reloc.kind != wz_ir::DataRelocKind::AbsPtr
+    {
+        return None;
+    }
+    match reloc.target {
+        wz_ir::GlobalRef::Data(target) => Some((target, reloc.addend)),
+        _ => None,
+    }
+}
+
 /// Resolves `ptr` to an in-bounds byte slice inside a reloc-free immutable `DataSection::Rodata`
 /// object (`AArch64` / `X86_64` little-endian targets).
 pub(crate) fn resolve_immutable_rodata_slice<'m>(
@@ -1134,7 +1180,7 @@ pub(crate) fn resolve_immutable_rodata_slice<'m>(
     let obj = module.data_objects.get(did.index())?;
     if obj.section != DataSection::Rodata
         || obj.writable
-        || !obj.relocs.is_empty()
+        || obj.relocs.len() > 256
         || obj.bytes.is_empty()
         || !matches!(
             obj.linkage,
@@ -1150,7 +1196,18 @@ pub(crate) fn resolve_immutable_rodata_slice<'m>(
     }
     let start = off.checked_add(extra_off)?;
     let end = start.checked_add(byte_len)?;
-    obj.bytes.get(start..end)
+    let slice = obj.bytes.get(start..end)?;
+    if !obj.relocs.is_empty() {
+        let ptr_w = module.target.pointer_bytes() as u64;
+        let (s64, e64) = (start as u64, end as u64);
+        if obj.relocs.iter().any(|r| {
+            let pos = u64::from(r.offset);
+            pos < e64 && pos + r.kind.byte_width(ptr_w) > s64
+        }) {
+            return None;
+        }
+    }
+    Some(slice)
 }
 
 /// Reads `byte_len` (`<= 16`) little-endian bytes from an immutable `Rodata` pointer at `extra_off`.

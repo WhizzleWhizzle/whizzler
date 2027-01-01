@@ -824,17 +824,12 @@ impl<'a> Lower<'a> {
                         if res.is_valid() && self.uses[res.index()] == 0 {
                             continue;
                         }
-                        if inst.op == Opcode::Add
-                            && let Some(ac) = self.match_add_carry_cinc(bb, inst)
-                        {
-                            self.fused[ac.fused_icmp.index()] = true;
-                            self.fused[ac.fused_zext.index()] = true;
-                        } else if inst.op == Opcode::Add
-                            && let Some(m) = self.match_bitfield_op(bb, inst)
-                        {
-                            for fv in m.fused_vals() {
-                                self.fused[fv.index()] = true;
-                            }
+                        if inst.op == Opcode::Add && let Some(ac) = self.match_add_carry_cinc(bb, inst) {
+                            self.fused[ac.fused_icmp.index()] = true; self.fused[ac.fused_zext.index()] = true;
+                        } else if inst.op == Opcode::Add && let Some(ac) = self.match_add_cond_cinc(bb, inst) {
+                            self.mark_add_cond_cinc_fused(bb, &ac);
+                        } else if inst.op == Opcode::Add && let Some(m) = self.match_bitfield_op(bb, inst) {
+                            for fv in m.fused_vals() { self.fused[fv.index()] = true; }
                         } else if ops.len() >= 2 {
                             let (a, b) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
                             if let Some((_, _, mul_v, e1, e2, _, _, _, _, _)) =
@@ -3585,6 +3580,8 @@ impl<'a> Lower<'a> {
             } else {
                 3
             };
+            let blk = &self.cfg.blocks[self.cur as usize];
+            let hot_loop = blk.loop_depth > 0 && !blk.cold;
             for peel in 0..=max_peel {
                 if n < min_cases + peel {
                     break;
@@ -3600,8 +3597,6 @@ impl<'a> Lower<'a> {
                     }
                     let core_len = core.len() as u128;
                     let dense = if opt_speed {
-                        let blk = &self.cfg.blocks[self.cur as usize];
-                        let hot_loop = blk.loop_depth > 0 && !blk.cold;
                         if span <= 256 {
                             if hot_loop {
                                 // Require >= 12.5% density for sparse mid-range tables in hot loops.
@@ -3628,6 +3623,7 @@ impl<'a> Lower<'a> {
                     let better = match best {
                         None => true,
                         Some((bp, _, _, bs)) if bp == peel => span < bs,
+                        Some((0, _, _, bs)) if opt_speed && hot_loop && bs <= 128 => false,
                         Some((_, _, _, bs)) => span.saturating_mul(2) <= bs,
                     };
                     if better {

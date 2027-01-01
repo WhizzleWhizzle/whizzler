@@ -47,9 +47,10 @@ pub(crate) fn mkind_reads_nzcv(kind: &MKind) -> bool {
 }
 
 impl<'a> Lower<'a> {
-    /// Marks single-use non-volatile `Load(I8|I16|I32)` instructions whose sole consumer
-    /// is a `SExt` to `I32`/`I64`, so `lower_load` directly emits `ldrsb`/`ldrsh`/`ldrsw`
-    /// and `lower_cast` becomes a zero-cost alias.
+    /// Marks non-volatile `Load(I8|I16|I32)` instructions whose consumers are a `SExt` to
+    /// `I32`/`I64` (and for `I8`/`I16`, optionally signed `ICmp`s that only depend on the
+    /// low/sign bits, such as `icmp.sge(x, 0)` -> `tbz #15`), so `lower_load` directly emits
+    /// `ldrsb`/`ldrsh`/`ldrsw` and `lower_cast` becomes a zero-cost alias.
     pub(crate) fn compute_sext_loads(&mut self) {
         let f = self.f;
         for (b, _) in f.blocks.iter().enumerate() {
@@ -69,7 +70,8 @@ impl<'a> Lower<'a> {
                     continue;
                 }
                 let src = ValueId::new(ops[0]);
-                if self.uses[src.index()] != 1 || self.is_fused(src) {
+                let use_cnt = self.uses[src.index()];
+                if use_cnt == 0 || use_cnt > 4 || self.is_fused(src) {
                     continue;
                 }
                 let Some(def) = self.def_inst(src) else {
@@ -80,9 +82,63 @@ impl<'a> Lower<'a> {
                 }
                 let src_ty = self.ty(src);
                 let dst_ty = self.ty(inst.result);
-                if sext_load_op(src_ty, dst_ty).is_some() {
-                    self.sext_load_dst[src.index()] = Some(dst_ty);
+                if sext_load_op(src_ty, dst_ty).is_none() {
+                    continue;
                 }
+                if use_cnt > 1 {
+                    // Only allow multi-use `I8`/`I16` loads when every use is either `SExt`
+                    // to the same `dst_ty` or a signed `ICmp` (which preserves semantics
+                    // identically under `ldrsb`/`ldrsh`, e.g. `tbz #15` or `sxth + cmp`).
+                    if !matches!(src_ty, TypeId::I8 | TypeId::I16) {
+                        continue;
+                    }
+                    let mut all_ok = true;
+                    let mut seen = 0u32;
+                    'scan: for (ub, _) in f.blocks.iter().enumerate() {
+                        if self.cfg.ir_to_m[ub].is_none() {
+                            continue;
+                        }
+                        for uiid in f.block_insts(BlockId::from_usize(ub)) {
+                            let uinst = &f.insts[uiid.index()];
+                            let mut hits = 0u32;
+                            super::for_each_value_operand(f, uinst, |v| {
+                                if v == src {
+                                    hits += 1;
+                                }
+                            });
+                            if hits == 0 {
+                                continue;
+                            }
+                            seen += hits;
+                            let ok = match uinst.op {
+                                Opcode::SExt => {
+                                    uinst.result.is_valid() && self.ty(uinst.result) == dst_ty
+                                }
+                                Opcode::ICmp => matches!(
+                                    wz_ir::ICmpPred::from_u16(uinst.aux),
+                                    Some(
+                                        wz_ir::ICmpPred::Slt
+                                            | wz_ir::ICmpPred::Sle
+                                            | wz_ir::ICmpPred::Sgt
+                                            | wz_ir::ICmpPred::Sge
+                                    )
+                                ),
+                                _ => false,
+                            };
+                            if !ok {
+                                all_ok = false;
+                                break 'scan;
+                            }
+                            if seen >= use_cnt {
+                                break 'scan;
+                            }
+                        }
+                    }
+                    if !all_ok {
+                        continue;
+                    }
+                }
+                self.sext_load_dst[src.index()] = Some(dst_ty);
             }
         }
     }

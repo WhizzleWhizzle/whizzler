@@ -272,17 +272,15 @@ impl Lower<'_> {
                 self.set1(res, d);
                 return Ok(());
             }
-            if op == Opcode::Add
-                && let Some(ac) = self.match_add_carry_cinc(bb, inst)
-            {
+            if op == Opcode::Add && let Some(ac) = self.match_add_carry_cinc(bb, inst) {
                 let d = self.emit_add_carry_cinc(ac, bits)?;
-                let r = if self.is_low_bits_only(res) {
-                    d
-                } else {
-                    self.zext_subword(d, bits)
-                };
-                self.set1(res, r);
-                return Ok(());
+                let r = if self.is_low_bits_only(res) { d } else { self.zext_subword(d, bits) };
+                self.set1(res, r); return Ok(());
+            }
+            if op == Opcode::Add && let Some(ac) = self.match_add_cond_cinc(bb, inst) {
+                let d = self.emit_add_cond_cinc(ac, bits)?;
+                let r = if self.is_low_bits_only(res) { d } else { self.zext_subword(d, bits) };
+                self.set1(res, r); return Ok(());
             }
             if let Some(bf) = self.match_bitfield_op(bb, inst) {
                 let r = self.emit_bitfield(bf)?;

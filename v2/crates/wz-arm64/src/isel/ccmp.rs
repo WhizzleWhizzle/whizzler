@@ -9,7 +9,8 @@ use wz_ir::{BlockId, ICmpPred, Inst, Opcode, TypeId, ValueId};
 
 use super::int::{pred_cond, sext_u, swap_pred, sz};
 use super::{CodegenError, Lower, int_bits};
-use crate::enc::{A64Inst, CcmpRhs, Cond, CondCmpOp, Size};
+use crate::enc::{A64Inst, CcmpRhs, Cond, CondCmpOp, CondSelOp, Size};
+use wz_regalloc::VReg;
 
 const MAX_CCMP_CHAIN_LEN: usize = 4;
 
@@ -265,6 +266,103 @@ impl Lower<'_> {
         }
         Ok(cur_cond)
     }
+
+    /// Matches `Add(acc, ZExt(cond))` (either order) where `cond` is a single-use same-block
+    /// scalar `ICmp` or `CcmpMatch` (`And`/`Or` of 2..=4 scalar `ICmp`s), lowering directly
+    /// to `cmp[; ccmp...]; cinc d, acc, cond` with zero intermediate `cset`.
+    pub(crate) fn match_add_cond_cinc(&self, bb: BlockId, inst: &Inst) -> Option<AddCondCincMatch> {
+        if inst.op != Opcode::Add || !inst.result.is_valid() {
+            return None;
+        }
+        let bits = int_bits(self.ty(inst.result))?;
+        if !(8..=64).contains(&bits) {
+            return None;
+        }
+        let ops = self.f.inst_raw_operands(inst);
+        if ops.len() != 2 {
+            return None;
+        }
+        let (x, y) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+        let try_arm = |acc: ValueId, carry: ValueId| -> Option<AddCondCincMatch> {
+            if self.is_fused(acc) || !self.is_single_use_in_block(carry, bb) {
+                return None;
+            }
+            let cdef = self.def_inst(carry)?;
+            if cdef.op != Opcode::ZExt {
+                return None;
+            }
+            let cond_v = ValueId::new(*self.f.inst_raw_operands(cdef).first()?);
+            if self.ty(cond_v) != TypeId::I1 || !self.is_single_use_in_block(cond_v, bb) {
+                return None;
+            }
+            let cond_def = self.def_inst(cond_v)?;
+            if let Some(cc) = self.match_ccmp_inst(bb, cond_def) {
+                return Some(AddCondCincMatch {
+                    acc,
+                    fused_zext: carry,
+                    fused_cond: cond_v,
+                    kind: AddCondCincKind::Ccmp(cc),
+                });
+            }
+            if let Some((pred, a, b)) = self.match_single_ccmp_leaf(bb, cond_v) {
+                return Some(AddCondCincMatch {
+                    acc,
+                    fused_zext: carry,
+                    fused_cond: cond_v,
+                    kind: AddCondCincKind::Icmp { pred, a, b },
+                });
+            }
+            None
+        };
+        try_arm(x, y).or_else(|| try_arm(y, x))
+    }
+
+    pub(crate) fn mark_add_cond_cinc_fused(&mut self, bb: BlockId, m: &AddCondCincMatch) {
+        self.fused[m.fused_zext.index()] = true;
+        self.fused[m.fused_cond.index()] = true;
+        match &m.kind {
+            AddCondCincKind::Ccmp(cc) => {
+                cc.mark_fused(&mut self.fused);
+                if let Some(d1) = self.def_inst(cc.first_cmp_val()) {
+                    self.fuse_icmp_operands(bb, d1, false);
+                }
+            }
+            AddCondCincKind::Icmp { .. } => {
+                if let Some(d1) = self.def_inst(m.fused_cond) {
+                    self.fuse_icmp_operands(bb, d1, false);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn emit_add_cond_cinc(
+        &mut self,
+        m: AddCondCincMatch,
+        bits: u8,
+    ) -> Result<VReg, CodegenError> {
+        // Materialize `acc` before flags so register setup cannot clobber NZCV.
+        let racc = self.reg(m.acc)?;
+        let cond = match m.kind {
+            AddCondCincKind::Ccmp(cc) => self.emit_ccmp_flags(cc)?,
+            AddCondCincKind::Icmp { pred, a, b } => self.icmp_flags(pred, a, b)?,
+        };
+        let d = self.new_g();
+        let size = sz(bits);
+        self.real(|o| A64Inst::csel(CondSelOp::Csinc, size, o.dg(d), o.ug(racc), o.ug(racc), cond.invert()));
+        Ok(d)
+    }
+}
+
+pub(crate) enum AddCondCincKind {
+    Ccmp(CcmpMatch),
+    Icmp { pred: ICmpPred, a: ValueId, b: ValueId },
+}
+
+pub(crate) struct AddCondCincMatch {
+    pub(crate) acc: ValueId,
+    pub(crate) fused_zext: ValueId,
+    pub(crate) fused_cond: ValueId,
+    pub(crate) kind: AddCondCincKind,
 }
 
 /// 4-bit NZCV immediate (`N=8, Z=4, C=2, V=1`) that forces `cond` to evaluate to `want_true`.
@@ -286,5 +384,91 @@ pub(super) fn nzcv_for(cond: Cond, want_true: bool) -> u8 {
         Cond::Gt => 0b0000, // Z=0, N==V
         Cond::Le => 0b0100, // Z=1 || N!=V
         Cond::Al | Cond::Nv => 0b0000,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::SymRef;
+    use crate::enc::{A64Inst, CondSelOp, Gpr};
+    use crate::isel::{ModuleCtx, ModuleInfo, lower_function};
+    use crate::vcode::MKind;
+    use wz_ir::{
+        CallingConv, FunctionBuilder, FunctionMeta, ICmpPred, InstFlags, Module, Opcode, Signature,
+        TypeId, verify_module,
+    };
+    use wz_target::TargetSpec;
+
+    #[test]
+    fn add_zext_ccmp_and_lowers_to_ccmp_and_csinc_without_cset() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut m = Module::new(target);
+        let sig = Signature::new(
+            vec![TypeId::I64, TypeId::I32, TypeId::I32],
+            vec![TypeId::I64],
+            CallingConv::Aapcs64,
+        );
+        let fid = m.define_function("count_step", sig, Some(FunctionMeta::new(target.features)));
+        {
+            let f = m.defined_func_mut(fid).unwrap();
+            let bb = f.create_block();
+            let (acc, a, b) = (f.params[0], f.params[1], f.params[2]);
+            let mut fb = FunctionBuilder::new(f);
+            fb.switch_to_block(bb);
+            let k500 = fb.const_int(TypeId::I32, 500);
+            let k400 = fb.const_int(TypeId::I32, 400);
+            let c1 = fb.icmp(ICmpPred::Sgt, a, k500);
+            let c2 = fb.icmp(ICmpPred::Sge, b, k400);
+            let both = fb.binop(Opcode::And, InstFlags::NONE, c1, c2);
+            let z = fb.cast(Opcode::ZExt, both, TypeId::I64);
+            let sum = fb.binop(Opcode::Add, InstFlags::NONE, acc, z);
+            fb.ret(&[sum]);
+        }
+        verify_module(&m).unwrap();
+        let func_syms = [SymRef(0)];
+        let ctx = ModuleCtx {
+            func_syms: &func_syms,
+            data_syms: &[],
+            extern_data: &[],
+            first_free_sym: 1,
+            pic: true,
+            emit_debug: false,
+            verify_regalloc: true,
+            force_dwarf_unwind: false,
+            patchable_min_prefix: 0,
+            outline_size_opt: false,
+        };
+        let mi = ModuleInfo::new(&m, &ctx);
+        let lowered = lower_function(&mi, &m.functions[0]).expect("lower_function");
+        let has_ccmp = lowered
+            .vcode
+            .insts
+            .iter()
+            .any(|vi| matches!(vi.kind, MKind::Real(A64Inst::CondCompare { .. })));
+        let has_cinc = lowered.vcode.insts.iter().any(|vi| {
+            matches!(
+                vi.kind,
+                MKind::Real(A64Inst::CondSelect {
+                    op: CondSelOp::Csinc,
+                    rn,
+                    rm,
+                    ..
+                }) if rn != Gpr::ZR && rm != Gpr::ZR
+            )
+        });
+        let has_cset = lowered.vcode.insts.iter().any(|vi| {
+            matches!(
+                vi.kind,
+                MKind::Real(A64Inst::CondSelect {
+                    op: CondSelOp::Csinc,
+                    rn: Gpr::ZR,
+                    rm: Gpr::ZR,
+                    ..
+                })
+            )
+        });
+        assert!(has_ccmp, "expected ccmp in lowered vcode");
+        assert!(has_cinc, "expected csinc/cinc on acc in lowered vcode");
+        assert!(!has_cset, "must not emit intermediate cset");
     }
 }

@@ -40,6 +40,11 @@ use crate::pipeline::{
 };
 use wz_target::OptLevel;
 
+#[path = "ptr_iv_fold/stride_iv.rs"]
+mod stride_iv;
+#[path = "ptr_iv_fold/unroll_count.rs"]
+mod unroll_count;
+
 /// Converts `udiv.exact((end - start), S)` counted loops into direct pointer induction.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PtrIvFoldPass;
@@ -62,7 +67,11 @@ impl FunctionPass for PtrIvFoldPass {
             return Ok(PreservedAnalyses::ALL);
         }
 
-        // Fast O(I) pre-scan: skip functions without `UDiv` (`EXACT`) or `LShr` (`EXACT`).
+        // Fast O(I) pre-scan: skip functions without back-edges or candidate ops.
+        let cfg_info = analyses.cfg(func).clone();
+        if !crate::pipeline::cfg_has_rpo_back_edge(&cfg_info) {
+            return Ok(PreservedAnalyses::ALL);
+        }
         let has_exact_div = (0..func.blocks.len()).any(|bi| {
             func.block_insts(BlockId::from_usize(bi)).any(|iid| {
                 let inst = &func.insts[iid.index()];
@@ -70,18 +79,27 @@ impl FunctionPass for PtrIvFoldPass {
                     && inst.flags.contains(InstFlags::EXACT)
             })
         });
-        if !has_exact_div {
-            return Ok(PreservedAnalyses::ALL);
-        }
-
-        let cfg_info = analyses.cfg(func).clone();
-        if !crate::pipeline::cfg_has_rpo_back_edge(&cfg_info) {
-            return Ok(PreservedAnalyses::ALL);
-        }
         let dom = DomTree::compute(func, &cfg_info);
         let loops = LoopForest::compute(func, &cfg_info, &dom);
         if loops.loops.is_empty() {
             return Ok(PreservedAnalyses::ALL);
+        }
+        if !has_exact_div {
+            let mut changed = stride_iv::run(func, &cfg_info, &dom, &loops);
+            if cfg.level == OptLevel::Aggressive {
+                let (cfg2, dom2, loops2) = if changed {
+                    let c = CfgInfo::compute(func);
+                    let d = DomTree::compute(func, &c);
+                    let l = LoopForest::compute(func, &c, &d);
+                    (c, d, l)
+                } else {
+                    (cfg_info, dom, loops)
+                };
+                if unroll_count::run(func, &cfg2, &dom2, &loops2) {
+                    changed = true;
+                }
+            }
+            return Ok(if changed { PreservedAnalyses::NONE } else { PreservedAnalyses::ALL });
         }
 
         // Build value use counts/lists once per candidate function.
@@ -345,10 +363,7 @@ impl FunctionPass for PtrIvFoldPass {
             }
         }
 
-        if cands.is_empty() {
-            return Ok(PreservedAnalyses::ALL);
-        }
-
+        let exact_changed = !cands.is_empty();
         for c in cands {
             // 1. Insert pointer induction `Phi` at top of `header`: `[preheader: start_ptr, latch: ptr_next]`.
             let ptr_phi_val = func.alloc_value(0, TypeId::PTR, ValueFlags::NONE);
@@ -418,7 +433,27 @@ impl FunctionPass for PtrIvFoldPass {
             let _ = c.iv_val;
         }
 
-        Ok(PreservedAnalyses::CFG_ONLY.union(PreservedAnalyses::CALL_GRAPH))
+        let stride_changed = stride_iv::run(func, &cfg_info, &dom, &loops);
+        let unroll_changed = if cfg.level == OptLevel::Aggressive {
+            if exact_changed || stride_changed {
+                let c2 = CfgInfo::compute(func);
+                let d2 = DomTree::compute(func, &c2);
+                let l2 = LoopForest::compute(func, &c2, &d2);
+                unroll_count::run(func, &c2, &d2, &l2)
+            } else {
+                unroll_count::run(func, &cfg_info, &dom, &loops)
+            }
+        } else {
+            false
+        };
+
+        if unroll_changed {
+            Ok(PreservedAnalyses::NONE)
+        } else if exact_changed || stride_changed {
+            Ok(PreservedAnalyses::CFG_ONLY.union(PreservedAnalyses::CALL_GRAPH))
+        } else {
+            Ok(PreservedAnalyses::ALL)
+        }
     }
 }
 

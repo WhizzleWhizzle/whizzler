@@ -69,6 +69,8 @@ impl FunctionPass for MergeColdPanicsPass {
         let mut trap_count = 0usize;
         let mut resume_count = 0usize;
         let mut jump_count = 0usize;
+        let mut ret_count = 0usize;
+        let mut has_switch = false;
         for bi in 1..func.blocks.len() {
             let last = func.blocks[bi].last_inst;
             if last.is_valid() {
@@ -82,15 +84,34 @@ impl FunctionPass for MergeColdPanicsPass {
                     Opcode::Jump if func.blocks[bi].region.is_invalid() => {
                         jump_count += 1;
                     }
+                    Opcode::Return
+                        if func.blocks[bi].region.is_invalid()
+                            && func.inst_raw_operands(&func.insts[last.index()]).is_empty() =>
+                    {
+                        ret_count += 1;
+                    }
+                    Opcode::Switch => {
+                        let aux = func.insts[last.index()].aux as usize;
+                        if func.aux_switches.get(aux).is_some_and(|s| s.cases.len() >= 3) {
+                            has_switch = true;
+                        }
+                    }
                     _ => {}
-                }
-                if trap_count >= 2 && resume_count >= 2 && jump_count >= 2 {
-                    break;
                 }
             }
         }
-        let check_jump_calls = jump_count >= 2 && !func.aux_calls.is_empty();
-        if trap_count < 2 && resume_count < 2 && !check_jump_calls {
+        // Also scan block 0 for Switch (switches can occur in entry block).
+        if !has_switch && !func.blocks.is_empty() {
+            let last0 = func.blocks[0].last_inst;
+            if last0.is_valid() && func.insts[last0.index()].op == Opcode::Switch {
+                let aux = func.insts[last0.index()].aux as usize;
+                if func.aux_switches.get(aux).is_some_and(|s| s.cases.len() >= 3) {
+                    has_switch = true;
+                }
+            }
+        }
+        let check_jump_calls = jump_count >= 2 || ret_count >= 2;
+        if trap_count < 2 && resume_count < 2 && !check_jump_calls && !has_switch {
             return Ok(PreservedAnalyses::ALL);
         }
 
@@ -103,20 +124,33 @@ impl FunctionPass for MergeColdPanicsPass {
                     continue;
                 }
                 let last = func.blocks[bi].last_inst;
-                if last.is_invalid() || func.insts[last.index()].op != Opcode::Jump {
+                if last.is_invalid() {
                     continue;
                 }
-                let Some(&tgt_raw) = func.inst_raw_operands(&func.insts[last.index()]).first()
-                else {
-                    continue;
+                let tgt_raw = match func.insts[last.index()].op {
+                    Opcode::Jump => {
+                        let Some(&t) = func.inst_raw_operands(&func.insts[last.index()]).first() else {
+                            continue;
+                        };
+                        if t == bi as u32 || t == 0 {
+                            continue;
+                        }
+                        t
+                    }
+                    Opcode::Return if func.inst_raw_operands(&func.insts[last.index()]).is_empty() => {
+                        u32::MAX
+                    }
+                    _ => continue,
                 };
-                if tgt_raw == bi as u32 || tgt_raw == 0 {
-                    continue;
-                }
                 let mut n_insts = 0usize;
                 let mut first_callee = wz_ir::FuncId::INVALID;
+                let mut has_store = false;
                 let mut ok = true;
                 for iid in func.block_insts(BlockId::from_usize(bi)) {
+                    let inst = &func.insts[iid.index()];
+                    if iid != last && inst.op == Opcode::LifetimeEnd {
+                        continue;
+                    }
                     n_insts += 1;
                     if n_insts > 24 {
                         ok = false;
@@ -125,7 +159,6 @@ impl FunctionPass for MergeColdPanicsPass {
                     if iid == last {
                         break;
                     }
-                    let inst = &func.insts[iid.index()];
                     if inst.op == Opcode::Phi || inst.op.is_eh_pad() {
                         ok = false;
                         break;
@@ -140,10 +173,19 @@ impl FunctionPass for MergeColdPanicsPass {
                             ok = false;
                             break;
                         }
+                    } else if matches!(inst.op, Opcode::Store | Opcode::Memset | Opcode::Memcpy) {
+                        has_store = true;
                     }
                 }
-                if ok && n_insts >= 2 && first_callee != wz_ir::FuncId::INVALID {
-                    let key = (tgt_raw, first_callee.raw());
+                let key_tag = if first_callee != wz_ir::FuncId::INVALID {
+                    Some(first_callee.raw())
+                } else if has_store && (3..=13).contains(&n_insts) {
+                    Some(u32::MAX - 1)
+                } else {
+                    None
+                };
+                if ok && n_insts >= 2 && let Some(tag) = key_tag {
+                    let key = (tgt_raw, tag);
                     if let Some(ref mut set) = seen {
                         if !set.insert(key) {
                             has_jump_call_pair = true;
@@ -221,7 +263,7 @@ impl FunctionPass for MergeColdPanicsPass {
                 }
             }
         }
-        if !has_parametric_pair && resume_count < 2 && !has_jump_call_pair {
+        if !has_parametric_pair && resume_count < 2 && !has_jump_call_pair && !has_switch {
             return Ok(PreservedAnalyses::ALL);
         }
 
@@ -257,6 +299,9 @@ impl FunctionPass for MergeColdPanicsPass {
             if merge_shared_resume_blocks(func, &cfg, &seh_colors) {
                 changed = true;
             }
+        }
+        if has_switch && crate::passes::cfg_simplify::dedup_one_param_switch_arms_late(func) {
+            changed = true;
         }
         if changed {
             if super::prune_dead_blocks_and_eh_pads(func).is_none() {

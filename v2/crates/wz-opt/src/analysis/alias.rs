@@ -1764,22 +1764,21 @@ fn alias_decomposed_inner(
             return AliasResult::MayAlias;
         }
 
-        // Modular stride disjointness check: if every variable term difference is a multiple of `g`,
-        // check whether the constant offset remainder keeps the two ranges disjoint mod `g_mod`.
-        // Because `PtrOffset` wraps modulo 2^64, only power-of-2 divisors of `g` (`gcd(g, 2^64)`)
-        // are preserved across 64-bit pointer wraparound.
-        if size1 > 0
-            && size2 > 0
-            && d1.exact_terms
-            && d2.exact_terms
-            && let Some(g) = diff_terms_gcd(&d1.terms, &d2.terms)
-        {
-            let g_mod = 1i128 << g.trailing_zeros().min(64);
-            if g_mod > 1 {
-                let rem = (d1.const_off - d2.const_off).rem_euclid(g_mod);
-                if rem >= i128::from(size2) && (g_mod - rem) >= i128::from(size1) {
+        // Modular stride disjointness & intrinsic unsigned-range interval disjointness.
+        if size1 > 0 && size2 > 0 && d1.exact_terms && d2.exact_terms {
+            if let Some(g) = diff_terms_gcd(&d1.terms, &d2.terms) {
+                let g_mod = 1i128 << g.trailing_zeros().min(64);
+                let rem = if g_mod > 1 { (d1.const_off - d2.const_off).rem_euclid(g_mod) } else { 0 };
+                if g_mod > 1 && rem >= i128::from(size2) && (g_mod - rem) >= i128::from(size1) {
                     return AliasResult::NoAlias;
                 }
+            }
+            if d1.terms.len() <= 2 && d2.terms.len() <= 2
+                && let Some((lo1, end1)) = decomposed_offset_interval(func, None, d1.const_off, &d1.terms, size1)
+                && let Some((lo2, end2)) = decomposed_offset_interval(func, None, d2.const_off, &d2.terms, size2)
+                && (end1 <= lo2 || end2 <= lo1)
+            {
+                return AliasResult::NoAlias;
             }
         }
 

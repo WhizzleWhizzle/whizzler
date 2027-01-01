@@ -643,8 +643,8 @@ pub(super) fn single_caller_default_ok(
         || (!has_fp
             && !is_drop_glue
             && !is_cold_heavy
-            && non_cold_insts <= 950
-            && callee_inst_count <= 1500
+            && non_cold_insts <= 1700
+            && callee_inst_count <= 2000
             && caller_non_cold_insts <= 180)
         || (!has_fp
             && !is_drop_glue
@@ -657,6 +657,41 @@ pub(super) fn single_caller_default_ok(
             && non_cold_insts <= 750
             && callee_inst_count <= 2400
             && caller_non_cold_insts <= 24)
+}
+
+/// Returns `true` for a small, call-free, non-FP, non-EH leaf helper called from a `Tier::Hot`
+/// site inside a medium non-recursive caller (`<= 2000` non-cold insts, e.g. `record_match` in
+/// `miniz_oxide::deflate::core::compress_normal`).
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(super) fn is_hot_pure_leaf_in_medium_caller(
+    aggressive: bool,
+    tier: crate::Tier,
+    caller_cold: bool,
+    callee_cold: bool,
+    caller_is_recursive: bool,
+    is_same_scc: bool,
+    is_drop_glue: bool,
+    has_calls: bool,
+    has_fp: bool,
+    has_eh: bool,
+    same_caller_sites: usize,
+    callee_inst_count: usize,
+    caller_non_cold_insts: usize,
+) -> bool {
+    aggressive
+        && tier == crate::Tier::Hot
+        && !caller_cold
+        && !callee_cold
+        && !caller_is_recursive
+        && !is_same_scc
+        && !is_drop_glue
+        && !has_calls
+        && !has_fp
+        && !has_eh
+        && same_caller_sites <= 4
+        && callee_inst_count <= 140
+        && caller_non_cold_insts <= 2000
 }
 
 /// Returns `true` for compact local-slot or early-return `drop_glue` / `Drop::drop` helpers

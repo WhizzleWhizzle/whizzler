@@ -79,15 +79,34 @@ enum LocalConstKind {
 struct CandBlock {
     bb: BlockId,
     key: BlockTemplateKey,
+    has_direct_call: bool,
     /// Slot values in deterministic encounter order (indexed by `OpKey::Slot(idx)`).
     slots: Vec<SlotSupply>,
-    /// Non-producer template instructions in the block (excluding trailing `Jump`).
+    /// Non-producer template instructions in the block (excluding trailing `Jump`/`Return`).
     template_iids: Vec<InstId>,
     /// All local producer instructions in the block.
     producer_iids: Vec<InstId>,
+    /// Ignored `LifetimeEnd` markers in void-`Return` / return-tail blocks (unlinked on merge).
+    lifetime_end_iids: Vec<InstId>,
     /// For each leading `Phi` in `target_bb`, `(val, producer_iid)` when incoming from `bb`
     /// is a local constant/global/slot producer.
     target_phi_local_consts: Vec<Option<(ValueId, InstId)>>,
+}
+
+/// Returns `true` when `bb` only executes `LifetimeEnd` markers and returns void immediately.
+fn is_pure_void_return_block(func: &Function, bb: BlockId) -> bool {
+    if !bb.is_valid() || func.blocks[bb.index()].region.is_valid() {
+        return false;
+    }
+    let last = func.blocks[bb.index()].last_inst;
+    if !last.is_valid()
+        || func.insts[last.index()].op != Opcode::Return
+        || !func.inst_raw_operands(&func.insts[last.index()]).is_empty()
+    {
+        return false;
+    }
+    func.block_insts(bb)
+        .all(|iid| iid == last || func.insts[iid.index()].op == Opcode::LifetimeEnd)
 }
 
 fn classify_local_producer(func: &Function, inst: &Inst) -> Option<LocalConstKind> {
@@ -189,22 +208,33 @@ fn analyze_candidate(
         return None;
     }
     let last = func.blocks[bb.index()].last_inst;
-    if last.is_invalid() || func.insts[last.index()].op != Opcode::Jump {
+    if last.is_invalid() {
         return None;
     }
-    let target_bb = BlockId::new(*func.inst_raw_operands(&func.insts[last.index()]).first()?);
-    if target_bb == bb || target_bb.index() == 0 {
-        return None;
-    }
-    // Only merge non-loop blocks or loop-exit blocks (never hot inner-loop bodies).
-    let d_bb = loops.loop_depth(bb);
-    let d_tgt = loops.loop_depth(target_bb);
-    if d_bb > 0 && d_tgt >= d_bb {
-        return None;
-    }
+    let target_bb = match func.insts[last.index()].op {
+        Opcode::Jump => {
+            let t = BlockId::new(*func.inst_raw_operands(&func.insts[last.index()]).first()?);
+            if t == bb || t.index() == 0 {
+                return None;
+            }
+            // Only merge non-loop blocks or loop-exit blocks (never hot inner-loop bodies).
+            let d_bb = loops.loop_depth(bb);
+            let d_tgt = loops.loop_depth(t);
+            if d_bb > 0 && d_tgt >= d_bb {
+                return None;
+            }
+            t
+        }
+        Opcode::Return if func.inst_raw_operands(&func.insts[last.index()]).is_empty() => {
+            BlockId::INVALID
+        }
+        _ => return None,
+    };
 
+    let drops_lifetime_ends =
+        target_bb.is_invalid() || is_pure_void_return_block(func, target_bb);
     let iids: Vec<InstId> = func.block_insts(bb).collect();
-    if iids.len() < 2 || iids.len() > 24 {
+    if iids.len() < 2 {
         return None;
     }
 
@@ -215,7 +245,9 @@ fn analyze_candidate(
         FxHashMap::default();
     let mut producer_iids: Vec<InstId> = Vec::new();
     let mut template_iids: Vec<InstId> = Vec::new();
+    let mut lifetime_end_iids: Vec<InstId> = Vec::new();
     let mut has_direct_call = false;
+    let mut has_store = false;
 
     for &iid in &iids[..iids.len() - 1] {
         let inst = func.insts[iid.index()];
@@ -224,6 +256,10 @@ fn analyze_candidate(
         }
         if inst.flags.contains(InstFlags::VOLATILE) {
             return None;
+        }
+        if drops_lifetime_ends && inst.op == Opcode::LifetimeEnd {
+            lifetime_end_iids.push(iid);
+            continue;
         }
         if inst.result.is_valid() {
             local_defs.insert(inst.result);
@@ -242,23 +278,35 @@ fn analyze_candidate(
             has_direct_call = true;
         } else if inst_value_operand_count(inst.op, inst.ops_len as usize).is_none() {
             return None;
+        } else if matches!(inst.op, Opcode::Store | Opcode::Memset | Opcode::Memcpy) {
+            has_store = true;
         }
         for_each_inst_value_use(func, &inst, |u| {
             *local_use_counts.entry(u).or_insert(0) += 1;
         });
         template_iids.push(iid);
     }
-    if !has_direct_call || template_iids.is_empty() {
+    if iids.len() - lifetime_end_iids.len() > 24
+        || template_iids.is_empty()
+        || (!has_direct_call && !(has_store && (2..=12).contains(&template_iids.len())))
+    {
         return None;
     }
     // Collect `target_bb`'s leading `Phi` incoming values from `bb`. Block-local values may
     // escape ONLY into `target_bb`'s leading Phis along edge `bb` (never into any other block
     // or other predecessor edge).
-    let target_phis = target_phis_cache.entry(target_bb).or_insert_with(|| {
-        func.block_insts(target_bb)
-            .take_while(|&iid| func.insts[iid.index()].op == Opcode::Phi)
-            .collect()
-    });
+    let target_phis = if target_bb.is_valid() {
+        target_phis_cache
+            .entry(target_bb)
+            .or_insert_with(|| {
+                func.block_insts(target_bb)
+                    .take_while(|&iid| func.insts[iid.index()].op == Opcode::Phi)
+                    .collect()
+            })
+            .as_slice()
+    } else {
+        &[]
+    };
     let mut target_phi_inc = Vec::with_capacity(target_phis.len());
     let mut phi_edge_uses: FxHashMap<ValueId, u32> = FxHashMap::default();
     for &phi_iid in target_phis.iter() {
@@ -376,9 +424,11 @@ fn analyze_candidate(
             target_phi_vals,
             shapes,
         },
+        has_direct_call,
         slots,
         template_iids,
         producer_iids,
+        lifetime_end_iids,
         target_phi_local_consts,
     })
 }
@@ -430,7 +480,9 @@ pub(super) fn merge_cold_error_jump_blocks(
     for mut group in ordered_groups {
         group.sort_by_key(|c| c.bb.index());
         let target_bb = group[0].key.target_bb;
-        if dead_blocks.contains(&target_bb) || merged_members.contains(&target_bb) {
+        if target_bb.is_valid()
+            && (dead_blocks.contains(&target_bb) || merged_members.contains(&target_bb))
+        {
             continue;
         }
         // Skip if any member block was already merged or targeted by an earlier group.
@@ -490,8 +542,22 @@ pub(super) fn merge_cold_error_jump_blocks(
                     removed_bbs.insert(dup.bb);
                     dead_blocks.insert(dup.bb);
                 }
+                // Unlink ignored per-path `LifetimeEnd` markers from the shared return tail.
+                for &liid in &keep.lifetime_end_iids {
+                    func.unlink_inst(liid);
+                }
                 // Strip removed duplicate blocks from `target_bb`'s leading Phis.
-                strip_phi_preds(func, target_bb, &removed_bbs);
+                if target_bb.is_valid() {
+                    strip_phi_preds(func, target_bb, &removed_bbs);
+                }
+                if (target_bb.is_invalid() || is_pure_void_return_block(func, target_bb))
+                    && bucket.len() >= 2
+                    && !keep.has_direct_call
+                {
+                    // Shared multi-site store+ret error tail (e.g. `ParseError` returns): mark cold
+                    // so all hot checks fall straight through without jumping over inline error stores.
+                    func.blocks[keep.bb.index()].cold = true;
+                }
                 changed = true;
                 group_changed = true;
                 reps.push(keep);
@@ -507,7 +573,9 @@ pub(super) fn merge_cold_error_jump_blocks(
                 && !(reps[0].template_iids.len() == 1 && reps[0].slots.len() >= 2))
         {
             if group_changed {
-                merged_targets.insert(target_bb);
+                if target_bb.is_valid() {
+                    merged_targets.insert(target_bb);
+                }
                 for rep in &reps {
                     merged_members.insert(rep.bb);
                 }
@@ -549,14 +617,18 @@ pub(super) fn merge_cold_error_jump_blocks(
                 }
             }
         }
-        let max_phis = if reps.len() >= 4 && reps[0].template_iids.len() >= 3 {
+        let max_phis = if !reps[0].has_direct_call {
+            if reps[0].template_iids.len() >= 3 { 1 } else { 0 }
+        } else if reps.len() >= 4 && reps[0].template_iids.len() >= 3 {
             3
         } else {
             2
         };
         if !types_ok || diff_groups.is_empty() || diff_groups.len() > max_phis {
             if group_changed {
-                merged_targets.insert(target_bb);
+                if target_bb.is_valid() {
+                    merged_targets.insert(target_bb);
+                }
                 for rep in &reps {
                     merged_members.insert(rep.bb);
                 }
@@ -567,7 +639,9 @@ pub(super) fn merge_cold_error_jump_blocks(
         // Verify profitability: each block turns into a trampoline with `diff_groups.len()`
         // producers + `Jump(merged_bb)`, saving `(reps.len() - 1) * template_len`.
         let merged_bb = func.create_block();
-        func.blocks[merged_bb.index()].cold = true;
+        func.blocks[merged_bb.index()].cold = reps[0].has_direct_call
+            || target_bb.is_invalid()
+            || reps.iter().all(|r| func.blocks[r.bb.index()].cold);
 
         let mut slot_to_phi: FxHashMap<usize, ValueId> = FxHashMap::default();
         let mut needed_producers: FxHashSet<InstId> = FxHashSet::default();
@@ -672,18 +746,32 @@ pub(super) fn merge_cold_error_jump_blocks(
                 }
             }
         }
-        let (js, jl) = func.push_operands(&[target_bb.raw()]);
-        func.append_inst(
-            merged_bb,
-            Inst {
-                op: Opcode::Jump,
-                flags: InstFlags::NONE,
-                result: ValueId::INVALID,
-                ops_start: js,
-                ops_len: jl,
-                aux: 0,
-            },
-        );
+        if target_bb.is_valid() {
+            let (js, jl) = func.push_operands(&[target_bb.raw()]);
+            func.append_inst(
+                merged_bb,
+                Inst {
+                    op: Opcode::Jump,
+                    flags: InstFlags::NONE,
+                    result: ValueId::INVALID,
+                    ops_start: js,
+                    ops_len: jl,
+                    aux: 0,
+                },
+            );
+        } else {
+            func.append_inst(
+                merged_bb,
+                Inst {
+                    op: Opcode::Return,
+                    flags: InstFlags::NONE,
+                    result: ValueId::INVALID,
+                    ops_start: 0,
+                    ops_len: 0,
+                    aux: 0,
+                },
+            );
+        }
 
         // Trim every rep block down to only its needed differing producers + `Jump(merged_bb)`.
         let mut rep_bb_set: FxHashSet<BlockId> = FxHashSet::default();
@@ -699,33 +787,39 @@ pub(super) fn merge_cold_error_jump_blocks(
                     func.unlink_inst(piid);
                 }
             }
+            for &liid in &rep.lifetime_end_iids {
+                func.unlink_inst(liid);
+            }
             let last = func.blocks[rep.bb.index()].last_inst;
             let (mjs, mjl) = func.push_operands(&[merged_bb.raw()]);
+            func.insts[last.index()].op = Opcode::Jump;
             func.insts[last.index()].ops_start = mjs;
             func.insts[last.index()].ops_len = mjl;
         }
 
         // Update `target_bb`'s leading Phis: replace all `rep.bb` entries with one `(merged_bb, v)`.
-        let target_phis: Vec<InstId> = func
-            .block_insts(target_bb)
-            .take_while(|&iid| func.insts[iid.index()].op == Opcode::Phi)
-            .collect();
-        for (pi, phi_iid) in target_phis.into_iter().enumerate() {
-            let inst = func.insts[phi_iid.index()];
-            let mut new_words: Vec<u32> = Vec::new();
-            func.for_each_phi_incoming(&inst, |p, v| {
-                if !rep_bb_set.contains(&p) {
-                    new_words.push(p.raw());
-                    new_words.push(v.raw());
-                }
-            });
-            new_words.push(merged_bb.raw());
-            new_words.push(merged_phi_vals[pi].raw());
-            let (ops_start, ops_len) = func.push_operands(&new_words);
-            func.insts[phi_iid.index()].ops_start = ops_start;
-            func.insts[phi_iid.index()].ops_len = ops_len;
+        if target_bb.is_valid() {
+            let target_phis: Vec<InstId> = func
+                .block_insts(target_bb)
+                .take_while(|&iid| func.insts[iid.index()].op == Opcode::Phi)
+                .collect();
+            for (pi, phi_iid) in target_phis.into_iter().enumerate() {
+                let inst = func.insts[phi_iid.index()];
+                let mut new_words: Vec<u32> = Vec::new();
+                func.for_each_phi_incoming(&inst, |p, v| {
+                    if !rep_bb_set.contains(&p) {
+                        new_words.push(p.raw());
+                        new_words.push(v.raw());
+                    }
+                });
+                new_words.push(merged_bb.raw());
+                new_words.push(merged_phi_vals[pi].raw());
+                let (ops_start, ops_len) = func.push_operands(&new_words);
+                func.insts[phi_iid.index()].ops_start = ops_start;
+                func.insts[phi_iid.index()].ops_len = ops_len;
+            }
+            merged_targets.insert(target_bb);
         }
-        merged_targets.insert(target_bb);
         for rep in &reps {
             merged_members.insert(rep.bb);
         }
@@ -946,5 +1040,73 @@ mod tests {
                 "mismatch for sel={sel}"
             );
         }
+    }
+
+    #[test]
+    fn merges_void_return_error_blocks_across_distinct_lifetime_end_markers() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "parse_err_void",
+            vec![TypeId::I64, TypeId::PTR],
+            vec![],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(fid);
+            let sel = fb.param(0);
+            let out = fb.param(1);
+            let tmp0 = fb.create_slot(8, 8);
+            let tmp1 = fb.create_slot(8, 8);
+            let tmp2 = fb.create_slot(8, 8);
+
+            let entry = fb.create_block();
+            let ok_bb = fb.create_block();
+            let e0 = fb.create_block();
+            let e1 = fb.create_block();
+            let e2 = fb.create_block();
+
+            fb.switch_to_block(entry);
+            fb.switch(sel, ok_bb, vec![(1, e0), (2, e1), (3, e2)]);
+
+            fb.switch_to_block(ok_bb);
+            let ok_v = fb.const_int(TypeId::I64, 0);
+            fb.store(out, ok_v, 8);
+            fb.ret(&[]);
+
+            for (bb, slot) in [(e0, tmp0), (e1, tmp1), (e2, tmp2)] {
+                fb.switch_to_block(bb);
+                fb.set_block_cold(bb, true);
+                let tag = fb.const_int(TypeId::I64, 1);
+                let off8 = fb.const_int(TypeId::I64, 8);
+                let out8 = fb.ptr_offset(out, off8);
+                let code = fb.const_int(TypeId::I64, 3);
+                fb.store(out, tag, 8);
+                fb.store(out8, code, 8);
+                fb.lifetime_end(slot);
+                fb.ret(&[]);
+            }
+            fb.finish();
+        }
+        let orig = mb.finish();
+        verify_module(&orig).unwrap();
+        let mut opt = orig.clone();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        MergeColdPanicsPass
+            .run(
+                opt.defined_func_mut(fid).unwrap(),
+                Some(&orig),
+                &cfg,
+                &mut FunctionAnalysisCache::new(),
+            )
+            .unwrap();
+        verify_module(&opt).unwrap();
+
+        let f = opt.defined_func(fid).unwrap();
+        let rets: usize = (0..f.blocks.len())
+            .flat_map(|bi| f.block_insts(wz_ir::BlockId::from_usize(bi)))
+            .filter(|&iid| f.insts[iid.index()].op == Opcode::Return)
+            .count();
+        assert_eq!(rets, 2, "3 duplicate void-Return error blocks with distinct LifetimeEnds must merge into 1 (+ ok_bb)");
     }
 }

@@ -1,13 +1,12 @@
 //! CFG simplification, unreachable block pruning, trivial phi cleanup,
 //! tiny pure diamond/triangle-to-`Select` conversion, and safe jump threading (`06-wz-opt.md` §3.6).
-mod assume;
-mod guarded_fp;
-mod single_trip;
+mod assume; mod guarded_fp; mod single_trip; mod spec_load_diamond;
 #[cfg(test)]
 #[path = "cfg_shared_arm_facts_tests.rs"]
 mod shared_arm_facts_tests;
 #[path = "cfg_switch_dedup.rs"]
 mod switch_dedup;
+pub(crate) use switch_dedup::dedup_one_param_switch_arms_standalone as dedup_one_param_switch_arms_late;
 mod triangle;
 use rustc_hash::{FxHashMap, FxHashSet};
 use wz_ir::{
@@ -15,7 +14,6 @@ use wz_ir::{
     Module, Opcode, OptLevel, Region, RegionId, RegionKind, SwitchData, TypeId, ValueFlags,
     ValueId,
 };
-
 use crate::analysis::{CfgInfo, DomTree, EffectKind, LoopForest, classify_inst_effect};
 use crate::passes::util::{
     batch_replace_uses, batch_unlink_insts_clean, const_int_of, for_each_inst_value_use,
@@ -361,7 +359,7 @@ impl FunctionPass for CfgSimplifyPass {
                         func, &mut shared_cfg, &mut shared_val_uses, &mut dirty_bw, &mut dirty_vr,
                     ) || fold_identical_diamond_arms(
                         func, &mut shared_cfg, &mut shared_val_uses, &mut dirty_bw, &mut dirty_vr,
-                    ))
+                    ) || spec_load_diamond::run(func, &mut shared_cfg, u32::from(ptr_bits / 8), &mut dirty_vr, &mut dirty_bw))
                 {
                     shared_cfg = None;
                     shared_dom = None;

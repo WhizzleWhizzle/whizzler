@@ -799,6 +799,9 @@ fn eval_signed_interval(
                     (lo >= s_min && hi <= s_max).then_some((lo, hi))
                 })
             }
+            Opcode::URem if ops.len() >= 2 => const_int_of(func, ValueId::new(ops[1]))
+                .filter(|&(c, cw)| cw == w && c >= 1 && c <= (s_max as u128))
+                .map(|(c, _)| (0i128, (c as i128) - 1)),
             Opcode::And if ops.len() >= 2 => {
                 let (a, b) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
                 let ia = eval_signed_interval(func, a, w, bounds, depth - 1);

@@ -442,6 +442,89 @@ fn is_definitely_non_zero_rec(
     }
 }
 
+/// Folds non-volatile `Load(PTR)` from a non-interposable immutable `.rodata` slot with an
+/// exact `AbsPtr` relocation to another data object into `AddrOfGlobal` (+ `PtrOffset`),
+/// marking non-weak targets `NONNULL` so subsequent null checks and constant byte loads fold.
+pub(super) fn fold_rodata_ptr_loads(func: &mut Function, module: &Module) -> bool {
+    let mut has_data_global = false;
+    let mut ptr_loads = Vec::new();
+    for bi in 0..func.blocks.len() {
+        let bb = wz_ir::BlockId::from_usize(bi);
+        for iid in func.block_insts(bb) {
+            let inst = func.insts[iid.index()];
+            if inst.op == Opcode::AddrOfGlobal && !inst.flags.contains(InstFlags::GLOBAL_IS_FUNC) {
+                has_data_global = true;
+            } else if inst.op == Opcode::Load
+                && !inst.flags.contains(InstFlags::VOLATILE)
+                && inst.result.is_valid()
+                && func.value_type(inst.result) == Some(TypeId::PTR)
+            {
+                ptr_loads.push(iid);
+            }
+        }
+    }
+    if !has_data_global || ptr_loads.is_empty() {
+        return false;
+    }
+    let mut changed = false;
+    for iid in ptr_loads {
+        let inst = func.insts[iid.index()];
+        let Some(&raw_ptr) = func.inst_raw_operands(&inst).first() else {
+            continue;
+        };
+        let Some((target_id, addend)) =
+            crate::passes::util::resolve_rodata_ptr_reloc(func, module, ValueId::new(raw_ptr))
+        else {
+            continue;
+        };
+        let nonnull = module.data_object(target_id).is_some_and(|d| {
+            !matches!(d.linkage, Linkage::WeakAny | Linkage::LinkOnceAny | Linkage::Common)
+        });
+        let res = inst.result;
+        if addend == 0 {
+            let (os, ol) = func.push_operands(&[target_id.raw()]);
+            let slot = &mut func.insts[iid.index()];
+            slot.op = Opcode::AddrOfGlobal;
+            slot.flags = InstFlags::NONE;
+            slot.ops_start = os;
+            slot.ops_len = ol;
+            slot.aux = 0;
+            if nonnull {
+                func.values[res.index()].flags =
+                    func.values[res.index()].flags.union(ValueFlags::NON_NULL);
+            }
+            changed = true;
+        } else {
+            let add_u = u128::from(addend as u64);
+            let gflags = if nonnull { ValueFlags::NON_NULL } else { ValueFlags::NONE };
+            let gv = func.alloc_value(0, TypeId::PTR, gflags);
+            let (gos, gol) = func.push_operands(&[target_id.raw()]);
+            let giid = func.insert_inst_before(
+                iid,
+                Inst {
+                    op: Opcode::AddrOfGlobal,
+                    flags: InstFlags::NONE,
+                    result: gv,
+                    ops_start: gos,
+                    ops_len: gol,
+                    aux: 0,
+                },
+            );
+            func.values[gv.index()].def = giid.raw();
+            let cv = crate::passes::util::insert_const_int_before(func, iid, TypeId::I64, add_u);
+            let (pos, pol) = func.push_operands(&[gv.raw(), cv.raw()]);
+            let slot = &mut func.insts[iid.index()];
+            slot.op = Opcode::PtrOffset;
+            slot.flags = InstFlags::NONE;
+            slot.ops_start = pos;
+            slot.ops_len = pol;
+            slot.aux = 0;
+            changed = true;
+        }
+    }
+    changed
+}
+
 #[cfg(test)]
 mod tests {
     use super::const_int_of;
