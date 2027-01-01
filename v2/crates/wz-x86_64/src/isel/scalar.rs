@@ -4377,24 +4377,14 @@ fn lower_ptr_offset(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenErr
     let dst = ctx.val_reg(inst.result)?;
 
     if let Some(disp) = ctx.const_imm32(off_v, off_ty) {
-        if let Some(bdef) = ctx.same_block_def(base_v)
-            && bdef.op == Opcode::AddrOfSlot
+        if let Some((slot, total_disp)) = scalar_peep::resolve_slot_offset(ctx, base_v)
+            .and_then(|(s, d1)| d1.checked_add(disp).filter(|d| (-16_777_216..=16_777_216).contains(d)).map(|d| (s, d)))
         {
-            let slot = ctx.func.inst_raw_operands(&bdef)[0];
-            if ctx
-                .func
-                .slots
-                .get(slot as usize)
-                .is_none_or(|s| s.align <= 16)
-            {
-                ctx.vcode
-                    .push_inst(MKind::LeaSlot { slot, addend: disp }, &[def_any(dst)]);
-                let remat_idx = ctx.vcode.remat_tables.slots.len() as u32;
-                ctx.vcode.remat_tables.slots.push((slot, disp));
-                ctx.vcode
-                    .set_remat(dst, RematKind::StackSlotAddr(remat_idx));
-                return Ok(());
-            }
+            ctx.vcode.push_inst(MKind::LeaSlot { slot, addend: total_disp }, &[def_any(dst)]);
+            let remat_idx = ctx.vcode.remat_tables.slots.len() as u32;
+            ctx.vcode.remat_tables.slots.push((slot, total_disp));
+            ctx.vcode.set_remat(dst, RematKind::StackSlotAddr(remat_idx));
+            return Ok(());
         }
         let base = ctx.val_reg(base_v)?;
         ctx.vcode.push_inst(
@@ -4543,6 +4533,9 @@ fn lower_store(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> {
         let orig_v = ValueId::new(ctx.func.inst_raw_operands(&trunc_def)[0]);
         let val = ctx.val_reg(orig_v)?;
         return ctx.emit_store_typed(val, ty, addr, &addr_ops);
+    }
+    if scalar_peep::try_lower_store_imm(ctx, val_v, ty, addr, &addr_ops) {
+        return Ok(());
     }
     let val = ctx.val_reg(val_v)?;
     ctx.emit_store_typed(val, ty, addr, &addr_ops)

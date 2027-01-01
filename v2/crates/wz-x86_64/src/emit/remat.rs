@@ -769,6 +769,101 @@ fn emit_remat(
     Ok(())
 }
 
+/// Matches a trailing non-`EdgeIn` `Edit::Move { from, to }` at `use_pt(inst_idx)` feeding a
+/// flag-dead 2-address tied `AluRI` (`Add`/`Sub`/`Shl 1..=3`) or `AluRR(Add)` (`B32`/`B64`),
+/// returning `(size, dst, mem)` so the emitter can skip that move and emit one 3-operand `lea`.
+pub(super) fn match_fused_use_move_lea(
+    vcode: &VCode,
+    alloc: &AllocOutput,
+    inst_idx: u32,
+    blk_end: u32,
+    use_edits: &[PlacedEdit],
+    is_blk_start: bool,
+) -> Option<(GprSize, Gpr, Mem)> {
+    let last = use_edits.last()?;
+    if is_blk_start && last.phase() == wz_regalloc::EditPhase::EdgeIn {
+        return None;
+    }
+    let Edit::Move {
+        from: from_p,
+        to: to_p,
+        class: RegClass::Gpr64,
+    } = last.edit
+    else {
+        return None;
+    };
+    let (orig_src, dst) = (gpr_of(from_p)?, gpr_of(to_p)?);
+    if orig_src == dst || !eflags_dead_from(vcode, inst_idx + 1, blk_end) {
+        return None;
+    }
+    let inst_id = Inst(inst_idx);
+    let allocs = alloc.inst_allocs(inst_id);
+    match vcode.insts[inst_idx as usize].kind {
+        MKind::AluRI { op, size, imm } if matches!(size, GprSize::B32 | GprSize::B64) => {
+            if allocs.len() < 2 || allocs[0] != to_p || allocs[1] != to_p {
+                return None;
+            }
+            let mem = match op {
+                AluOp::Add => Mem::base(orig_src, imm),
+                AluOp::Sub => Mem::base(orig_src, imm.checked_neg()?),
+                AluOp::Shl if orig_src != Gpr::Rsp => match imm {
+                    1 => Mem::BaseIndex {
+                        base: orig_src,
+                        index: orig_src,
+                        scale: Scale::S1,
+                        disp: 0,
+                        seg: None,
+                    },
+                    2 => Mem::IndexDisp {
+                        index: orig_src,
+                        scale: Scale::S4,
+                        disp: 0,
+                        seg: None,
+                    },
+                    3 => Mem::IndexDisp {
+                        index: orig_src,
+                        scale: Scale::S8,
+                        disp: 0,
+                        seg: None,
+                    },
+                    _ => return None,
+                },
+                _ => return None,
+            };
+            Some((size, dst, mem))
+        }
+        MKind::AluRR {
+            op: AluOp::Add,
+            size,
+        } if matches!(size, GprSize::B32 | GprSize::B64) => {
+            if allocs.len() < 3 || allocs[0] != to_p || allocs[2] != to_p || allocs[1] == to_p {
+                return None;
+            }
+            let rhs = gpr_of(allocs[1])?;
+            let (base, index) = if rhs == Gpr::Rsp {
+                if orig_src == Gpr::Rsp {
+                    return None;
+                }
+                (rhs, orig_src)
+            } else {
+                (orig_src, rhs)
+            };
+            Some((
+                size,
+                dst,
+                Mem::BaseIndex {
+                    base,
+                    index,
+                    scale: Scale::S1,
+                    disp: 0,
+                    seg: None,
+                },
+            ))
+        }
+        _ => None,
+    }
+}
+
 /// Emits a non-coalesced (`dst != src`) flag-dead `Add`/`Sub`/`Shl 1..=3` `AluRI` as a single
 /// 3-operand `lea` instruction instead of `mov dst, src; op dst, imm`.
 pub(super) fn try_emit_alu_ri_as_lea(

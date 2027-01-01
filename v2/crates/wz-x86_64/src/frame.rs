@@ -949,6 +949,7 @@ pub(crate) fn vcode_may_touch_vec_scratch(
             | MKind::CmovCc { .. }
             | MKind::Load { .. }
             | MKind::Store { .. }
+            | MKind::StoreImm { .. }
             | MKind::IncMem { .. }
             | MKind::BitMem { .. }
             | MKind::AluMem { .. }

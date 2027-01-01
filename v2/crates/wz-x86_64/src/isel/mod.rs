@@ -1778,23 +1778,13 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
-    /// Folds `AddrOfSlot` and same-block (or mem-only cross-block) `PtrOffset` addressing modes
-    /// into a [`VAddr`].
+    /// Folds cross-block `AddrOfSlot` chains and same-block (or mem-only cross-block) `PtrOffset`
+    /// addressing modes into a [`VAddr`].
     pub(super) fn lower_addr(&mut self, ptr: ValueId) -> Result<(VAddr, Vec<Operand>), CodegenError> {
-        let same_block = self.same_block_def(ptr);
-        if let Some(def) = same_block
-            && def.op == Opcode::AddrOfSlot
-        {
-            let slot = self.func.inst_raw_operands(&def)[0];
-            if self
-                .func
-                .slots
-                .get(slot as usize)
-                .is_none_or(|s| s.align <= 16)
-            {
-                return Ok((VAddr::FrameSlot { slot, disp: 0 }, Vec::new()));
-            }
+        if let Some((slot, disp)) = scalar::scalar_peep::resolve_slot_offset(self, ptr) {
+            return Ok((VAddr::FrameSlot { slot, disp }, Vec::new()));
         }
+        let same_block = self.same_block_def(ptr);
         let ptr_def_and_bb = if let Some(def) = same_block {
             if def.op == Opcode::PtrOffset {
                 Some((def, self.cur_ir_bb, true))
@@ -1831,18 +1821,8 @@ impl<'a> LowerCtx<'a> {
             if let Some(disp) = self.const_imm32(off, off_ty) {
                 if is_same_block
                     && let Some(bdef) = self.same_block_def(base)
+                    && bdef.op == Opcode::PtrOffset
                 {
-                    if bdef.op == Opcode::AddrOfSlot {
-                        let slot = self.func.inst_raw_operands(&bdef)[0];
-                        if self
-                            .func
-                            .slots
-                            .get(slot as usize)
-                            .is_none_or(|s| s.align <= 16)
-                        {
-                            return Ok((VAddr::FrameSlot { slot, disp }, Vec::new()));
-                        }
-                    } else if bdef.op == Opcode::PtrOffset {
                         let bops = self.func.inst_raw_operands(&bdef);
                         let inner_base = ValueId::new(bops[0]);
                         let inner_off = ValueId::new(bops[1]);
@@ -1931,7 +1911,6 @@ impl<'a> LowerCtx<'a> {
                                 }
                             }
                         }
-                    }
                 }
                 let base_r = self.val_reg(base)?;
                 return Ok((

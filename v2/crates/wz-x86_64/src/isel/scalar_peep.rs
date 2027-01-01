@@ -12,7 +12,7 @@
 //! - Byte-only same-block `SetCc8` analysis and slot-aware EFLAGS preservation checking.
 
 use wz_ir::{Function, ICmpPred, Inst, InstFlags, Opcode, StackSlot, TypeId, ValueFlags, ValueId};
-use wz_regalloc::{RegClass, VReg};
+use wz_regalloc::{Operand, RegClass, VReg};
 
 use crate::CodegenError;
 use crate::enc::regs::{GprSize, Scale};
@@ -75,6 +75,7 @@ pub(in super::super) fn all_preserve_eflags_with_slots(
         | MKind::MovExtend { .. }
         | MKind::Load { .. }
         | MKind::Store { .. }
+        | MKind::StoreImm { .. }
         | MKind::LeaMem { .. }
         | MKind::LeaSym { .. }
         | MKind::LeaRip { .. }
@@ -724,6 +725,76 @@ pub(super) fn can_elide_trunc_to_copy(
         cur = ctx.func.inst_links[cur.index()].next;
     }
     false
+}
+
+/// Resolves a cross-block `AddrOfSlot` (with up to 4 chained constant `PtrOffset` displacements)
+/// into `(slot, disp)` when the slot has `align <= 16`, the function has no dynamic allocas,
+/// and the accumulated byte offset stays within `±16 MiB` so frame-offset addition cannot overflow.
+pub(in super::super) fn resolve_slot_offset(ctx: &LowerCtx<'_>, mut ptr: ValueId) -> Option<(u32, i32)> {
+    if ctx.has_dynamic_alloca {
+        return None;
+    }
+    const MAX_FOLDED_SLOT_DISP: i32 = 16 * 1024 * 1024;
+    let mut total_disp: i32 = 0;
+    for _ in 0..5 {
+        let def = def_inst_of(ctx.func, ptr)?;
+        match def.op {
+            Opcode::AddrOfSlot => {
+                let slot = ctx.func.inst_raw_operands(&def)[0];
+                if ctx
+                    .func
+                    .slots
+                    .get(slot as usize)
+                    .is_none_or(|s| s.align <= 16)
+                {
+                    return Some((slot, total_disp));
+                }
+                return None;
+            }
+            Opcode::PtrOffset => {
+                let ops = ctx.func.inst_raw_operands(&def);
+                let off_v = ValueId::new(ops[1]);
+                let disp = ctx.const_imm32(off_v, ctx.val_ty(off_v))?;
+                total_disp = total_disp.checked_add(disp)?;
+                if !(-MAX_FOLDED_SLOT_DISP..=MAX_FOLDED_SLOT_DISP).contains(&total_disp) {
+                    return None;
+                }
+                ptr = ValueId::new(ops[0]);
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Lowers `Store(addr, const_int)` directly to `MKind::StoreImm` (`mov [mem], imm`) when the
+/// immediate fits in a sign-extended `imm32` and won't bloat repeated zero-init chains.
+pub(super) fn try_lower_store_imm(
+    ctx: &mut LowerCtx<'_>,
+    val_v: ValueId,
+    ty: TypeId,
+    addr: VAddr,
+    addr_ops: &[Operand],
+) -> bool {
+    let size = match ty {
+        TypeId::I1 | TypeId::I8 => GprSize::B8,
+        TypeId::I16 => GprSize::B16,
+        TypeId::I32 => GprSize::B32,
+        TypeId::I64 | TypeId::PTR => GprSize::B64,
+        _ => return false,
+    };
+    let Some(imm) = ctx.const_imm32(val_v, ty) else {
+        return false;
+    };
+    let uses = ctx.total_uses.get(val_v.index()).copied().unwrap_or(0);
+    // Byte immediate stores (`mov byte [m], imm`, 3-4B) always beat `xor/mov reg + store`.
+    // For wider stores, keep multi-use zero constants in one shared `xor r, r` register.
+    if size != GprSize::B8 && ((imm == 0 && uses > 2) || (imm != 0 && uses > 4)) {
+        return false;
+    }
+    ctx.vcode
+        .push_inst(MKind::StoreImm { size, addr, imm }, addr_ops);
+    true
 }
 
 #[cfg(test)]
