@@ -1564,6 +1564,7 @@ impl CodegenBackend for WzCodegenBackend {
             && env.pgo_mode == wz_runtime::WzPgoMode::Off;
         install_fast_deps_skip_providers(providers, fast_deps_skip_allowed);
         install_dev_cutoff_providers(providers, env.dev_early_cutoff);
+        crate::parallel_mono::install_providers(providers);
     }
 
     fn target_cpu(&self, sess: &Session) -> String {
@@ -1572,9 +1573,7 @@ impl CodegenBackend for WzCodegenBackend {
 
     fn codegen_crate<'tcx>(&self, tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
         BACKEND_START_US.store(crate::timings::epoch_micros(), AtomicOrdering::Relaxed);
-        *PENDING_DIRECT_DRIVER_BASELINE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *PENDING_DIRECT_DRIVER_BASELINE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         let raw_cgu_count = tcx.collect_and_partition_mono_items(()).codegen_units.len();
         let actual_cgus = raw_cgu_count.max(1);
         let remaining_cgus = Arc::new(AtomicUsize::new(actual_cgus));

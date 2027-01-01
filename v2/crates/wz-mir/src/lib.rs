@@ -50,6 +50,7 @@ pub(crate) mod llvm_intrinsics;
 pub(crate) mod llvm_intrinsics_ext;
 pub mod lto;
 pub(crate) mod parallel_cgu;
+pub(crate) mod parallel_mono;
 pub mod pgo;
 pub mod pre_lto;
 pub mod pruning_loader;
