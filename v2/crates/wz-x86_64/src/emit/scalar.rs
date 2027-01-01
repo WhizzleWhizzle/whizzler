@@ -461,7 +461,7 @@ pub(super) fn emit_scalar_inst(
         MKind::VecArith { .. }
         | MKind::VecCmp { .. }
         | MKind::VecShuffle { .. }
-        | MKind::VecMovemask { .. }
+        | MKind::VecMovemask { .. } | MKind::VecTestZero { .. }
         | MKind::VecExtractLane { .. }
         | MKind::VecInsertLane { .. }
         | MKind::VecSplat { .. }

@@ -1173,4 +1173,222 @@ mod win64_exec {
     fn win64_exec_vec_casts_zext_sext_and_non_avx_v256_v512_parity() {
         run_parity_suite("casts", build_vec_casts_module);
     }
+
+    #[test]
+    fn win64_exec_ptest_and_movemask_parity() {
+        run_parity_suite("ptest_movemask", build_ptest_and_movemask_module);
+    }
+}
+
+/// Builds a module exercising S5 `ptest`/`vptest` (`MKind::VecTestZero`), `VecMovemask`
+/// MSB-peeling (`ICmp(Slt, x, 0)` / `ICmp(Sgt, 0, x)`), and scalar-XOR mask inversion
+/// (`Not`, `Xor(_, all_ones)`, `ICmp(Ne)` including 32-lane `V256_I8` zero-extension).
+fn build_ptest_and_movemask_module(
+    features: X86_64Features,
+    expected_main: Option<u64>,
+) -> (Module, FuncId) {
+    let mut mb = ModuleBuilder::new(target_with(features));
+    let check_id = declare_internal(&mut mb, "check_ptest_movemask", vec![], vec![TypeId::I64]);
+    {
+        let mut fb = mb.build_function(check_id);
+        let entry = fb.create_block();
+        fb.switch_to_block(entry);
+        let mut acc = fb.const_int(TypeId::I64, 0x51A7_E9C3_B24D_80F1u64 as u128);
+
+        for (w, ty8, ty32, mm_ty8, mm_ty32, all8) in [
+            (IrVecWidth::V128, TypeId::V128_I8, TypeId::V128_I32, TypeId::I16, TypeId::I16, 0xFFFFu128),
+            (IrVecWidth::V256, TypeId::V256_I8, TypeId::V256_I32, TypeId::I32, TypeId::I16, 0xFFFF_FFFFu128),
+        ] {
+            let n = w.bytes() as usize;
+            let bytes_a: Vec<u8> = (0..n).map(|i| if i % 3 == 0 { 0x80 | (i as u8) } else { (i as u8) & 0x7F }).collect();
+            let bytes_b: Vec<u8> = (0..n).map(|i| if i % 5 == 0 { bytes_a[i] } else { bytes_a[i] ^ 0x3C }).collect();
+            let bytes_disjoint_a: Vec<u8> = (0..n).map(|i| if i % 2 == 0 { 0x55 } else { 0x0F }).collect();
+            let bytes_disjoint_b: Vec<u8> = (0..n).map(|i| if i % 2 == 0 { 0xAA } else { 0xF0 }).collect();
+            let mut bytes_overlap_b = bytes_disjoint_b.clone();
+            bytes_overlap_b[n - 1] |= 0x01;
+            let bytes_zero = vec![0u8; n];
+            let bytes_ones = vec![0xFFu8; n];
+
+            let va = load_vec_via_slot(&mut fb, ty8, &bytes_a);
+            let vb = load_vec_via_slot(&mut fb, ty8, &bytes_b);
+            let vda = load_vec_via_slot(&mut fb, ty8, &bytes_disjoint_a);
+            let vdb = load_vec_via_slot(&mut fb, ty8, &bytes_disjoint_b);
+            let vob = load_vec_via_slot(&mut fb, ty8, &bytes_overlap_b);
+            let vz = load_vec_via_slot(&mut fb, ty8, &bytes_zero);
+            let z_const = fb.const_zero(ty8);
+            let ones_const = fb.const_vec(ty8, &bytes_ones);
+
+            // 1. MSB peel: `VecMovemask(ICmp(Slt, va, 0))` and `VecMovemask(ICmp(Sgt, 0, vb))`.
+            let slt_a = fb.icmp(ICmpPred::Slt, va, z_const);
+            let mm_slt = fb.vec_movemask(slt_a, mm_ty8);
+            let mm_slt64 = fb.cast(Opcode::ZExt, mm_slt, TypeId::I64);
+            acc = mix_i64_hash(&mut fb, acc, mm_slt64);
+
+            let sgt_b = fb.icmp(ICmpPred::Sgt, z_const, vb);
+            let mm_sgt = fb.vec_movemask(sgt_b, mm_ty8);
+            let mm_sgt64 = fb.cast(Opcode::ZExt, mm_sgt, TypeId::I64);
+            acc = mix_i64_hash(&mut fb, acc, mm_sgt64);
+
+            // 2. Scalar-XOR inversion: `Not`, `Xor(_, all_ones)`, `ICmp(Ne)`.
+            let not_a = fb.unop(Opcode::Not, InstFlags::NONE, va);
+            let mm_not = fb.vec_movemask(not_a, mm_ty8);
+            let mm_not64 = fb.cast(Opcode::ZExt, mm_not, TypeId::I64);
+            acc = mix_i64_hash(&mut fb, acc, mm_not64);
+
+            let xor_b = fb.binop(Opcode::Xor, InstFlags::NONE, vb, ones_const);
+            let mm_xor = fb.vec_movemask(xor_b, mm_ty8);
+            let mm_xor64 = fb.cast(Opcode::ZExt, mm_xor, TypeId::I64);
+            acc = mix_i64_hash(&mut fb, acc, mm_xor64);
+
+            let ne_ab = fb.icmp(ICmpPred::Ne, va, vb);
+            let mm_ne = fb.vec_movemask(ne_ab, mm_ty8);
+            let mm_ne64 = fb.cast(Opcode::ZExt, mm_ne, TypeId::I64);
+            acc = mix_i64_hash(&mut fb, acc, mm_ne64);
+
+            // Also test I32 lanes (4 or 8 lanes) for MSB peel + scalar-XOR inversion.
+            let va32 = fb.cast(Opcode::Bitcast, va, ty32);
+            let vb32 = fb.cast(Opcode::Bitcast, vb, ty32);
+            let z32 = fb.const_zero(ty32);
+            let slt32 = fb.icmp(ICmpPred::Slt, va32, z32);
+            let mm_slt32 = fb.vec_movemask(slt32, mm_ty32);
+            let mm_slt32_64 = fb.cast(Opcode::ZExt, mm_slt32, TypeId::I64);
+            acc = mix_i64_hash(&mut fb, acc, mm_slt32_64);
+
+            let ne32 = fb.icmp(ICmpPred::Ne, va32, vb32);
+            let mm_ne32 = fb.vec_movemask(ne32, mm_ty32);
+            let mm_ne32_64 = fb.cast(Opcode::ZExt, mm_ne32, TypeId::I64);
+            acc = mix_i64_hash(&mut fb, acc, mm_ne32_64);
+
+            // 3. `VecTestZero` Case A: `Eq(x, 0) == ALL_LANES` & `Ne(x, 0) == 0` (direct + And peel + ZExt).
+            let c_all = fb.const_int(mm_ty8, all8);
+            let c_zero = fb.const_int(mm_ty8, 0);
+            let c_zero64 = fb.const_int(TypeId::I64, 0);
+            let t_val = fb.const_int(TypeId::I64, 0x1111_2222);
+            let f_val = fb.const_int(TypeId::I64, 0x3333_4444);
+
+            // Direct zero vs non-zero (standalone ICmp + Select).
+            for cand in [vz, va] {
+                let eq0 = fb.icmp(ICmpPred::Eq, cand, z_const);
+                let mm = fb.vec_movemask(eq0, mm_ty8);
+                let is_all_z = fb.icmp(ICmpPred::Eq, mm, c_all);
+                let b64 = fb.cast(Opcode::ZExt, is_all_z, TypeId::I64);
+                acc = mix_i64_hash(&mut fb, acc, b64);
+
+                let ne0 = fb.icmp(ICmpPred::Ne, cand, z_const);
+                let mm2 = fb.vec_movemask(ne0, mm_ty8);
+                let mm2_64 = fb.cast(Opcode::ZExt, mm2, TypeId::I64);
+                let any_nz = fb.icmp(ICmpPred::Ne, mm2_64, c_zero64);
+                let sel = fb.select(any_nz, t_val, f_val);
+                acc = mix_i64_hash(&mut fb, acc, sel);
+            }
+
+            // Case A with `And(a, b)` peel (disjoint -> ZF=1, overlapping -> ZF=0) + Branch fusion.
+            for rhs in [vdb, vob] {
+                let and_v = fb.binop(Opcode::And, InstFlags::NONE, vda, rhs);
+                let eq0 = fb.icmp(ICmpPred::Eq, and_v, z_const);
+                let mm = fb.vec_movemask(eq0, mm_ty8);
+                let is_zero = fb.icmp(ICmpPred::Eq, mm, c_all);
+                let bb_t = fb.create_block();
+                let bb_f = fb.create_block();
+                let bb_m = fb.create_block();
+                fb.branch(is_zero, bb_t, bb_f);
+                fb.switch_to_block(bb_t);
+                let vt = fb.const_int(TypeId::I64, 0xAAAA_0001);
+                fb.jump(bb_m);
+                fb.switch_to_block(bb_f);
+                let vf = fb.const_int(TypeId::I64, 0xBBBB_0002);
+                fb.jump(bb_m);
+                fb.switch_to_block(bb_m);
+                let (_, pv) = fb.phi(TypeId::I64, &[(bb_t, vt), (bb_f, vf)]);
+                acc = mix_i64_hash(&mut fb, acc, pv);
+            }
+
+            // 4. `VecTestZero` Case B: `VecMovemask(And(m1, m2)) == 0` for all-bits masks.
+            let m_eq_ab = fb.icmp(ICmpPred::Eq, va, vb);
+            let m_ne_ab = fb.icmp(ICmpPred::Ne, va, vb);
+            let m_eq_aa = fb.icmp(ICmpPred::Eq, va, va);
+            for (m1, m2) in [(m_eq_ab, m_ne_ab), (m_eq_ab, m_eq_aa)] {
+                let both = fb.binop(Opcode::And, InstFlags::NONE, m1, m2);
+                let mm = fb.vec_movemask(both, mm_ty8);
+                let none_set = fb.icmp(ICmpPred::Eq, mm, c_zero);
+                let sel = fb.select(none_set, t_val, f_val);
+                acc = mix_i64_hash(&mut fb, acc, sel);
+            }
+        }
+
+        fb.ret(&[acc]);
+        fb.finish();
+    }
+
+    if let Some(exp) = expected_main {
+        add_main_checker(&mut mb, check_id, exp);
+    }
+    (mb.finish(), check_id)
+}
+
+#[test]
+fn all_tiers_compile_ptest_and_movemask_and_skip_xmm15_save() {
+    for (tier_name, features) in all_compile_tiers() {
+        let (module, _) = build_ptest_and_movemask_module(features, None);
+        let compiled = compile_checked(&module, &format!("ptest_movemask_{tier_name}"));
+        let bytes = &compiled.functions[0].bytes;
+        assert!(!bytes.is_empty());
+        if tier_name == "sse41_ssse3" {
+            // SSE4.1 `ptest`: `66 [REX] 0F 38 17`
+            let has_ptest = bytes.windows(4).any(|w| w == [0x66, 0x0F, 0x38, 0x17])
+                || bytes
+                    .windows(5)
+                    .any(|w| w[0] == 0x66 && (w[1] & 0xF0) == 0x40 && w[2..] == [0x0F, 0x38, 0x17]);
+            assert!(has_ptest, "expected SSE4.1 ptest encoding in {tier_name}");
+        }
+        if tier_name == "x86_64_v3" {
+            // VEX 3-byte `vptest`: `C4 [RXB+map2(0x02)] [W0 vvvv=1111 L pp=01] 17`
+            let has_vptest = bytes
+                .windows(4)
+                .any(|w| w[0] == 0xC4 && (w[1] & 0x1F) == 0x02 && (w[2] & 0x7B) == 0x79 && w[3] == 0x17);
+            assert!(has_vptest, "expected AVX/AVX2 vptest encoding in {tier_name}");
+        }
+    }
+
+    // Verify a pure Win64 AVX2 `vptest` + `VecMovemask(ICmp(Ne))` function saves zero XMM regs.
+    let mut mb = ModuleBuilder::new(target_with(X86_64Features::x86_64_v3()));
+    let fid = declare_internal(&mut mb, "pure_vptest_leaf", vec![TypeId::PTR, TypeId::PTR], vec![TypeId::I64]);
+    {
+        let mut fb = mb.build_function(fid);
+        let entry = fb.create_block();
+        fb.switch_to_block(entry);
+        let p0 = fb.param(0);
+        let p1 = fb.param(1);
+        let a = fb.load(p0, TypeId::V256_I8, 1);
+        let b = fb.load(p1, TypeId::V256_I8, 1);
+        let zero = fb.const_zero(TypeId::V256_I8);
+        let and_v = fb.binop(Opcode::And, InstFlags::NONE, a, b);
+        let eq0 = fb.icmp(ICmpPred::Eq, and_v, zero);
+        let mm = fb.vec_movemask(eq0, TypeId::I32);
+        let all32 = fb.const_int(TypeId::I32, 0xFFFF_FFFF);
+        let cond = fb.icmp(ICmpPred::Eq, mm, all32);
+        let ne = fb.icmp(ICmpPred::Ne, a, b);
+        let mm_ne = fb.vec_movemask(ne, TypeId::I32);
+        let mm_ne64 = fb.cast(Opcode::ZExt, mm_ne, TypeId::I64);
+        let z64 = fb.const_int(TypeId::I64, 0);
+        let res = fb.select(cond, z64, mm_ne64);
+        fb.ret(&[res]);
+        fb.finish();
+    }
+    let module = mb.finish();
+    let compiled = compile_checked(&module, "pure_vptest_leaf_v3");
+    let unwind = &compiled.functions[0].unwind;
+    let has_xmm_save = matches!(
+        unwind,
+        wz_obj::UnwindRecord::Win64Unwind { codes, .. }
+            if codes.iter().any(|op| matches!(
+                op,
+                wz_obj::Win64UnwindCode::SaveXmm128 { .. }
+                    | wz_obj::Win64UnwindCode::SaveXmm128Far { .. }
+            ))
+    );
+    assert!(
+        !has_xmm_save,
+        "pure vptest + VecMovemask(Ne) leaf must NOT save xmm15 (or any XMM) on Win64: {unwind:?}"
+    );
 }
