@@ -1020,8 +1020,7 @@ fn try_promote_loop_fields(
                     if incomings.iter().all(|&(_, v)| v == first_v) {
                         first_v
                     } else {
-                        let phi_iid = emit_phi_at_top(func, bb, ty, &incomings);
-                        func.insts[phi_iid.index()].result
+                        licm_outer::emit_loop_merge_phi(func, &cur_cfg, loop_blocks, &all_backedges, bb, ty, &incomings)
                     }
                 };
 
@@ -1073,8 +1072,8 @@ fn try_promote_loop_fields(
                             };
                             (d_state, Some(first_v))
                         } else {
-                            let dphi = emit_phi_at_top(func, bb, TypeId::I1, &phi_inc);
-                            (DirtyState::Maybe, Some(func.insts[dphi.index()].result))
+                            let dphi = licm_outer::emit_loop_merge_phi(func, &cur_cfg, loop_blocks, &all_backedges, bb, TypeId::I1, &phi_inc);
+                            (DirtyState::Maybe, Some(dphi))
                         }
                     } else {
                         let joined = incomings
@@ -1702,7 +1701,7 @@ fn check_field_promotable(
     })
 }
 
-fn emit_phi_at_top(
+pub(super) fn emit_phi_at_top(
     func: &mut Function,
     bb: BlockId,
     ty: TypeId,
@@ -1734,7 +1733,7 @@ fn emit_phi_at_top(
     actual_iid
 }
 
-fn append_phi_incomings(func: &mut Function, phi_iid: InstId, extra: &[(BlockId, ValueId)]) {
+pub(super) fn append_phi_incomings(func: &mut Function, phi_iid: InstId, extra: &[(BlockId, ValueId)]) {
     if extra.is_empty() {
         return;
     }

@@ -791,24 +791,8 @@ fn build_subgraph_cfg(
         })
         .collect();
     // Propagate coldness within this color subgraph so panic/bounds-check `Invoke -> Unreachable`
-    // blocks are marked cold and sunk out of hot loops.
-    let mut cold_changed = true;
-    while cold_changed {
-        cold_changed = false;
-        for b in 0..n {
-            if b == entry.index() || !reach[b] || node_cold[b] {
-                continue;
-            }
-            let all_succs_cold =
-                !succs[b].is_empty() && succs[b].iter().all(|&s| node_cold[s.index()]);
-            let all_preds_cold =
-                !ir_preds[b].is_empty() && ir_preds[b].iter().all(|&p| node_cold[p.index()]);
-            if all_succs_cold || all_preds_cold {
-                node_cold[b] = true;
-                cold_changed = true;
-            }
-        }
-    }
+    // and `< 1%` branch-weight blocks are marked cold and sunk out of hot loops.
+    crate::cfg::propagate_cold_blocks(f, entry.index(), &reach, &succs, &ir_preds, &mut node_cold);
     let mut node_succs: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut edge_node: HashMap<(u32, u32), usize> = HashMap::new();
     for b in 0..n {
@@ -886,7 +870,7 @@ fn build_subgraph_cfg(
     // Safe for MSVC SEH because `pending_invoke_spans` binds labels directly around each emitted
     // `Invoke` instruction and `parent_block_offsets` resolves `CatchRet` targets via `map_block`.
     let mut remap: Vec<u32> = (0..blocks.len() as u32).collect();
-    crate::cfg::optimize_rpo_layout(&mut blocks, &mut remap);
+    crate::cfg::optimize_rpo_layout_for_func(f, &mut blocks, &mut remap);
 
     let mut ir_to_m = vec![None; n];
     for (b, slot) in ir_to_m.iter_mut().enumerate() {

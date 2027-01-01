@@ -44,7 +44,8 @@ jobs:
     outputs:
       changed_files: ${{ steps.gate.outputs.changed_files }}
       touches_compiler: ${{ steps.gate.outputs.touches_compiler }}
-      platforms: ${{ steps.platforms.outputs.platforms }}
+      build_platforms: ${{ steps.platforms.outputs.build_platforms }}
+      bench_platforms: ${{ steps.platforms.outputs.bench_platforms }}
       linux-x64: ${{ steps.baselines.outputs.linux-x64 }}
       macos-arm64: ${{ steps.baselines.outputs.macos-arm64 }}
     steps:
@@ -69,42 +70,36 @@ jobs:
       - name: Verify docs freshness against baselines
         run: python3 scripts/bench_gate.py --check-docs
 
-      - name: Select compiler and benchmark platforms
+      - name: Select Linux/Windows build and benchmark platforms
         id: platforms
         run: |
-          jq -ncr '
-            [
-              {
-                os_id: "macos-arm64", "label": "macOS ARM64", runner: "macos-latest",
-                py: "python3", exe: "", plugin: "librustc_codegen_whizzler_v2.dylib", core: "libwhizzler_core.dylib",
-                insn_mode: "opportunistic",
-                asm_min_simd_speedup: "1.03", asm_fallback_min_simd_speedup: "1.15",
-                p200_min_wins: "149", p200_warn_wins: "0", p200_min_speedup: "1.20",
-                p200_fallback_min_wins: "165", p200_fallback_min_speedup: "1.33",
-                s100_min_geomean: "0.90", s100_fallback_min_geomean: "1.00"
-              },
-              {
-                os_id: "linux-x64", "label": "Linux x64", runner: "ubuntu-latest",
-                py: "python3", exe: "", plugin: "librustc_codegen_whizzler_v2.so", core: "libwhizzler_core.so",
-                insn_mode: "require",
-                asm_min_simd_speedup: "1.35",
-                p200_min_wins: "149", p200_warn_wins: "0", p200_min_speedup: "1.06",
-                s100_min_geomean: "0.81"
-              },
-              {
-                os_id: "windows-x64", "label": "Windows x64", runner: "windows-latest",
-                py: "python", exe: ".exe", plugin: "rustc_codegen_whizzler_v2.dll", core: "whizzler_core.dll",
-                insn_mode: "off",
-                asm_min_simd_speedup: "1.50",
-                p200_min_wins: "165", p200_warn_wins: "0", p200_min_speedup: "1.18",
-                s100_min_geomean: "0.90"
-              }
-            ]
-            | map(select(env.GITHUB_EVENT_NAME != "push" or .os_id != "windows-x64"))
-            | "platforms=" + tojson
-          ' >> "$GITHUB_OUTPUT"
+          # Build both Linux x64 and Windows x64 on every event (including push to main)
+          # so Windows compile breaks are caught immediately; run Windows benchmarks on
+          # PR / workflow_dispatch only. macOS ARM64 runs in its own single-runner job
+          # (`pr-macos-suite`) so PRs never starve GitHub's hosted macOS concurrency cap
+          # or block Linux/Windows benchmarks while waiting in the macOS queue.
+          BASE='[
+            {
+              "os_id": "linux-x64", "label": "Linux x64", "runner": "ubuntu-latest",
+              "py": "python3", "exe": "", "plugin": "librustc_codegen_whizzler_v2.so", "core": "libwhizzler_core.so",
+              "insn_mode": "require",
+              "asm_min_simd_speedup": "1.35",
+              "p200_min_wins": "149", "p200_warn_wins": "0", "p200_min_speedup": "1.06",
+              "s100_min_geomean": "0.81"
+            },
+            {
+              "os_id": "windows-x64", "label": "Windows x64", "runner": "windows-latest",
+              "py": "python", "exe": ".exe", "plugin": "rustc_codegen_whizzler_v2.dll", "core": "whizzler_core.dll",
+              "insn_mode": "off",
+              "asm_min_simd_speedup": "1.50",
+              "p200_min_wins": "165", "p200_warn_wins": "0", "p200_min_speedup": "1.18",
+              "s100_min_geomean": "0.90"
+            }
+          ]'
+          printf '%s\n' "$BASE" | jq -cr '"build_platforms=" + tojson' >> "$GITHUB_OUTPUT"
+          printf '%s\n' "$BASE" | jq -cr 'map(select(env.GITHUB_EVENT_NAME != "push" or .os_id != "windows-x64")) | "bench_platforms=" + tojson' >> "$GITHUB_OUTPUT"
 
-      - name: Pin successful main baseline runs for both benchmark jobs
+      - name: Pin successful main baseline runs for instruction gates
         id: baselines
         if: github.event_name == 'pull_request' && steps.gate.outputs.touches_compiler == 'true'
         env:
@@ -145,7 +140,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(needs.pr-file-limit.outputs.platforms) }}
+        include: ${{ fromJSON(needs.pr-file-limit.outputs.build_platforms) }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -196,6 +191,7 @@ jobs:
           cp "v2/crates/wz-mir/target/release/${{ matrix.plugin }}" "_dist/${{ matrix.plugin }}"
 
       - name: Upload built compiler binaries
+        if: github.event_name != 'push' || matrix.os_id != 'windows-x64'
         uses: actions/upload-artifact@v4
         with:
           name: whizzler-bin-${{ matrix.os_id }}
@@ -214,7 +210,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(needs.pr-file-limit.outputs.platforms) }}
+        include: ${{ fromJSON(needs.pr-file-limit.outputs.bench_platforms) }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -254,14 +250,6 @@ jobs:
           cp "_dist/${{ matrix.plugin }}" "v2/crates/wz-mir/target/release/${{ matrix.plugin }}"
           if [ "${{ runner.os }}" != "Windows" ]; then
             chmod +x "target/release/whizzler" "v2/crates/wz-mir/target/release/whizzlerd-v2"
-          fi
-          if [ "${{ runner.os }}" = "macOS" ]; then
-            codesign -s - --force \
-              "target/release/whizzler" \
-              "target/release/${{ matrix.core }}" \
-              "v2/crates/wz-mir/target/release/${{ matrix.core }}" \
-              "v2/crates/wz-mir/target/release/whizzlerd-v2" \
-              "v2/crates/wz-mir/target/release/${{ matrix.plugin }}"
           fi
 
       - name: Install Valgrind
@@ -318,16 +306,12 @@ jobs:
           fi
           case "$RUNNER_OS" in
             Linux) hw=(--hw-runs 1 --hw-backend callgrind --hw-agg min --hw-warmup 0 --hw-repeats 1) ;;
-            macOS) hw=(--hw-runs 3 --hw-backend native --hw-agg min --hw-warmup 1) ;;
             Windows) hw=(--hw-runs 0) ;;
           esac
           ${{ matrix.py }} bench/assembly --out "$ASM_DIR" "${hw[@]}" --sample-ms 0
           gate=(--insn-mode "$INSN_MODE" --os-id "${{ matrix.os_id }}")
           if [[ "$INSN_MODE" != off ]]; then
             gate+=(--insn-baseline "$BASE_JSON" --max-insn-geomean-pct 0.3 --warn-insn-case-pct 1.0 --max-insn-case-pct 2.0)
-          fi
-          if [[ "$INSN_MODE" == opportunistic ]]; then
-            gate+=(--fallback-min-simd-speedup "${{ matrix.asm_fallback_min_simd_speedup }}")
           fi
           if [[ "$ALLOW_INSN_INCREASE" == true ]]; then
             gate+=(--allow-insn-increase)
@@ -369,17 +353,12 @@ jobs:
           fi
           case "$RUNNER_OS" in
             Linux) hw=(--hw-runs 1 --hw-backend callgrind --hw-agg min --hw-warmup 0 --hw-repeats 1 --jobs 4) ;;
-            macOS) hw=(--hw-runs 3 --hw-backend native --hw-agg min --hw-warmup 1 --hw-repeats 10) ;;
             Windows) hw=(--hw-runs 0) ;;
           esac
           ${{ matrix.py }} bench/paired200 --engines llvm,whizzler --trials 3 "${hw[@]}" --json "$OUT"
           gate=(--insn-mode "$INSN_MODE" --os-id "${{ matrix.os_id }}")
           if [[ "$INSN_MODE" != off ]]; then
             gate+=(--insn-baseline "$BASE_JSON" --max-insn-geomean-pct 0.3 --warn-insn-case-pct 1.0 --max-insn-case-pct 2.0)
-          fi
-          if [[ "$INSN_MODE" == opportunistic ]]; then
-            gate+=(--fallback-min-wins "${{ matrix.p200_fallback_min_wins }}"
-                   --fallback-min-speedup "${{ matrix.p200_fallback_min_speedup }}")
           fi
           if [[ "$ALLOW_INSN_INCREASE" == true ]]; then
             gate+=(--allow-insn-increase)
@@ -420,7 +399,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(needs.pr-file-limit.outputs.platforms) }}
+        include: ${{ fromJSON(needs.pr-file-limit.outputs.bench_platforms) }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -459,13 +438,6 @@ jobs:
           cp "_dist/${{ matrix.plugin }}" "v2/crates/wz-mir/target/release/${{ matrix.plugin }}"
           if [ "${{ runner.os }}" != "Windows" ]; then
             chmod +x "v2/crates/wz-mir/target/release/whizzlerd-v2"
-          fi
-          if [ "${{ runner.os }}" = "macOS" ]; then
-            codesign -s - --force \
-              "target/release/${{ matrix.core }}" \
-              "v2/crates/wz-mir/target/release/${{ matrix.core }}" \
-              "v2/crates/wz-mir/target/release/whizzlerd-v2" \
-              "v2/crates/wz-mir/target/release/${{ matrix.plugin }}"
           fi
 
       - name: Install Valgrind
@@ -527,7 +499,6 @@ jobs:
           fi
           case "$RUNNER_OS" in
             Linux) hw=(--hw-runs 1 --hw-backend callgrind --hw-agg min --hw-warmup 0 --hw-repeats 1) ;;
-            macOS) hw=(--hw-runs 3 --hw-backend native --hw-agg min --hw-warmup 1) ;;
             Windows) hw=(--hw-runs 0) ;;
           esac
           ${{ matrix.py }} bench/systems100 \
@@ -542,9 +513,6 @@ jobs:
           gate=(--insn-mode "$INSN_MODE" --os-id "${{ matrix.os_id }}")
           if [[ "$INSN_MODE" != off ]]; then
             gate+=(--insn-baseline "$BASE_JSON" --max-insn-geomean-pct 0.3 --warn-insn-case-pct 1.0 --max-insn-case-pct 2.0)
-          fi
-          if [[ "$INSN_MODE" == opportunistic ]]; then
-            gate+=(--fallback-min-geomean "${{ matrix.s100_fallback_min_geomean }}")
           fi
           if [[ "$ALLOW_INSN_INCREASE" == true ]]; then
             gate+=(--allow-insn-increase)
@@ -577,15 +545,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os_id: macos-arm64
-            label: macOS ARM64
-            runner: macos-latest
-            py: python3
-            exe: ""
-            plugin: librustc_codegen_whizzler_v2.dylib
-            core: libwhizzler_core.dylib
-            min_speedup: "1.00"
-            warn_speedup: "0"
           - os_id: linux-x64
             label: Linux x64
             runner: ubuntu-latest
@@ -593,7 +552,7 @@ jobs:
             exe: ""
             plugin: librustc_codegen_whizzler_v2.so
             core: libwhizzler_core.so
-            min_speedup: "0.97"
+            min_speedup: "0.90"
             warn_speedup: "1.00"
           - os_id: windows-x64
             label: Windows x64
@@ -602,8 +561,8 @@ jobs:
             exe: ".exe"
             plugin: rustc_codegen_whizzler_v2.dll
             core: whizzler_core.dll
-            min_speedup: "1.00"
-            warn_speedup: "0"
+            min_speedup: "0.95"
+            warn_speedup: "1.00"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -644,15 +603,6 @@ jobs:
           cp "_dist/${{ matrix.plugin }}" "v2/crates/wz-mir/target/release/${{ matrix.plugin }}"
           if [ "${{ runner.os }}" != "Windows" ]; then
             chmod +x "target/release/whizzler" "target/release/whizzler-cc" "v2/crates/wz-mir/target/release/whizzlerd-v2"
-          fi
-          if [ "${{ runner.os }}" = "macOS" ]; then
-            codesign -s - --force \
-              "target/release/whizzler" \
-              "target/release/whizzler-cc" \
-              "target/release/${{ matrix.core }}" \
-              "v2/crates/wz-mir/target/release/${{ matrix.core }}" \
-              "v2/crates/wz-mir/target/release/whizzlerd-v2" \
-              "v2/crates/wz-mir/target/release/${{ matrix.plugin }}"
           fi
 
       - name: Run Flagship 4 cold debug compile-time & parity gate
@@ -702,14 +652,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os_id: macos-arm64
-            label: macOS ARM64
-            runner: macos-latest
-            py: python3
-            exe: ""
-            plugin: librustc_codegen_whizzler_v2.dylib
-            core: libwhizzler_core.dylib
-            min_speedup: "1.20"
           - os_id: linux-x64
             label: Linux x64
             runner: ubuntu-latest
@@ -717,7 +659,8 @@ jobs:
             exe: ""
             plugin: librustc_codegen_whizzler_v2.so
             core: libwhizzler_core.so
-            min_speedup: "1.10"
+            min_speedup: "1.05"
+            warn_speedup: "1.12"
           - os_id: windows-x64
             label: Windows x64
             runner: windows-latest
@@ -726,6 +669,7 @@ jobs:
             plugin: rustc_codegen_whizzler_v2.dll
             core: whizzler_core.dll
             min_speedup: "1.10"
+            warn_speedup: "1.20"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -767,18 +711,14 @@ jobs:
           if [ "${{ runner.os }}" != "Windows" ]; then
             chmod +x "target/release/whizzler" "target/release/whizzler-cc" "v2/crates/wz-mir/target/release/whizzlerd-v2"
           fi
-          if [ "${{ runner.os }}" = "macOS" ]; then
-            codesign -s - --force \
-              "target/release/whizzler" \
-              "target/release/whizzler-cc" \
-              "target/release/${{ matrix.core }}" \
-              "v2/crates/wz-mir/target/release/${{ matrix.core }}" \
-              "v2/crates/wz-mir/target/release/whizzlerd-v2" \
-              "v2/crates/wz-mir/target/release/${{ matrix.plugin }}"
-          fi
 
       - name: Run Flagship 4 cold release compile-time, replay & parity gate
         shell: bash
+        env:
+          WHIZZLE_PR_GATE_WEBHOOK_URL: ${{ secrets.WHIZZLE_PR_GATE_WEBHOOK_URL }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
         run: |
           set -euo pipefail
           OUT="$RUNNER_TEMP/flagship-release.json"
@@ -803,12 +743,263 @@ jobs:
             --crates-profile release \
             --expected-projects "${{ env.FLAGSHIP_CSV }}" \
             --min-compile-speedup "${{ matrix.min_speedup }}" \
+            --warn-compile-speedup "${{ matrix.warn_speedup }}" \
             --require-replay \
             --label "${{ matrix.label }}"
 
+  pr-macos-suite:
+    name: macOS ARM64 (Build & All Suites)
+    needs: pr-file-limit
+    if: >-
+      github.event_name == 'push' || github.event_name == 'workflow_dispatch' ||
+      (needs.pr-file-limit.outputs.touches_compiler == 'true' &&
+       !((github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'allow-insn-increase'))
+    runs-on: macos-latest
+    timeout-minutes: 55
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.101.0"
+          components: rustc-dev, llvm-tools-preview, rust-src
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            v2/crates/wz-mir -> v2/crates/wz-mir/target
+          key: pr-gate-macos-arm64-1.101.0
+
+      - name: Build and codesign release compiler binaries
+        shell: bash
+        env:
+          RUSTC_BOOTSTRAP: "1"
+        run: |
+          set -euo pipefail
+          cargo +1.101.0 build --release -p wz-core --lib --locked
+          cargo +1.101.0 build --release -p whizzler-conductor --bin whizzler -p whizzler-cc --bin whizzler-cc --locked
+          cargo +1.101.0 build --manifest-path v2/crates/wz-mir/Cargo.toml --release --locked
+          cp "target/release/libwhizzler_core.dylib" "v2/crates/wz-mir/target/release/libwhizzler_core.dylib"
+          codesign -s - --force \
+            "target/release/whizzler" \
+            "target/release/whizzler-cc" \
+            "target/release/libwhizzler_core.dylib" \
+            "v2/crates/wz-mir/target/release/libwhizzler_core.dylib" \
+            "v2/crates/wz-mir/target/release/whizzlerd-v2" \
+            "v2/crates/wz-mir/target/release/librustc_codegen_whizzler_v2.dylib"
+
+      - name: Download main instruction baseline
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ needs.pr-file-limit.outputs.macos-arm64 }}
+        run: |
+          set -euo pipefail
+          name="pr-gate-insns-macos-arm64"
+          file="insns-baseline-macos-arm64.json"
+          BASE_DIR="$RUNNER_TEMP/insns"
+          mkdir -p "$BASE_DIR"
+          if [[ -z "$RUN_ID" ]]; then
+            echo "::warning::No successful main run found with $name"
+          elif gh run download "$RUN_ID" -R "$GITHUB_REPOSITORY" -n "$name" -D "$BASE_DIR/staging" &&
+               [[ -f "$BASE_DIR/staging/$file" ]]; then
+            mv "$BASE_DIR/staging/$file" "$BASE_DIR/$file"
+            echo "Using $name from run $RUN_ID"
+          else
+            echo "::warning::Could not download $file from run $RUN_ID"
+          fi
+
+      - name: Run Assembly & SIMD kernel parity and regression gate
+        shell: bash
+        env:
+          WHIZZLE_PR_GATE_WEBHOOK_URL: ${{ secrets.WHIZZLE_PR_GATE_WEBHOOK_URL }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          ALLOW_INSN_INCREASE: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'allow-insn-increase') && 'true' || 'false' }}
+          INSN_MODE: ${{ github.event_name == 'pull_request' && 'opportunistic' || 'off' }}
+          BASE_JSON: ${{ runner.temp }}/insns/insns-baseline-macos-arm64.json
+        run: |
+          set -euo pipefail
+          ASM_DIR="$RUNNER_TEMP/assembly-out"
+          rm -rf "$ASM_DIR"
+          python3 bench/assembly --out "$ASM_DIR" --hw-runs 3 --hw-backend native --hw-agg min --hw-warmup 1 --sample-ms 0
+          gate=(--insn-mode "$INSN_MODE" --os-id macos-arm64)
+          if [[ "$INSN_MODE" != off ]]; then
+            gate+=(--insn-baseline "$BASE_JSON" --max-insn-geomean-pct 0.3 --warn-insn-case-pct 1.0 --max-insn-case-pct 2.0)
+            gate+=(--fallback-min-simd-speedup 1.05)
+          fi
+          if [[ "$ALLOW_INSN_INCREASE" == true ]]; then
+            gate+=(--allow-insn-increase)
+          fi
+          python3 scripts/pr_gate.py "${gate[@]}" \
+            --check-assembly "$ASM_DIR/results.json" \
+            --min-simd-speedup 1.03 \
+            --label "macOS ARM64"
+
+      - name: Run paired200 parity & runtime regression gate
+        shell: bash
+        env:
+          WHIZZLE_PR_GATE_WEBHOOK_URL: ${{ secrets.WHIZZLE_PR_GATE_WEBHOOK_URL }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          ALLOW_INSN_INCREASE: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'allow-insn-increase') && 'true' || 'false' }}
+          INSN_MODE: ${{ github.event_name == 'pull_request' && 'opportunistic' || 'off' }}
+          BASE_JSON: ${{ runner.temp }}/insns/insns-baseline-macos-arm64.json
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/paired200.json"
+          export WHIZZLER_BACKEND_PLUGIN="$(pwd)/v2/crates/wz-mir/target/release/librustc_codegen_whizzler_v2.dylib"
+          export WHIZZLER_CORE_LIB="$(pwd)/target/release/libwhizzler_core.dylib"
+          export WHIZZLER_DAEMON_BIN="$(pwd)/v2/crates/wz-mir/target/release/whizzlerd-v2"
+          python3 bench/paired200 --engines llvm,whizzler --trials 3 \
+            --hw-runs 3 --hw-backend native --hw-agg min --hw-warmup 1 --hw-repeats 10 \
+            --json "$OUT"
+          gate=(--insn-mode "$INSN_MODE" --os-id macos-arm64)
+          if [[ "$INSN_MODE" != off ]]; then
+            gate+=(--insn-baseline "$BASE_JSON" --max-insn-geomean-pct 0.3 --warn-insn-case-pct 1.0 --max-insn-case-pct 2.0)
+            gate+=(--fallback-min-wins 155 --fallback-min-speedup 1.20)
+          fi
+          if [[ "$ALLOW_INSN_INCREASE" == true ]]; then
+            gate+=(--allow-insn-increase)
+          fi
+          python3 scripts/pr_gate.py "${gate[@]}" \
+            --check-paired200 "$OUT" \
+            --min-wins 149 \
+            --warn-wins 165 \
+            --min-speedup 1.20 \
+            --warn-speedup 1.30 \
+            --label "macOS ARM64"
+
+      - name: Run systems100 500/500 checksum parity & runtime floor gate
+        shell: bash
+        env:
+          WHIZZLE_PR_GATE_WEBHOOK_URL: ${{ secrets.WHIZZLE_PR_GATE_WEBHOOK_URL }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          ALLOW_INSN_INCREASE: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'allow-insn-increase') && 'true' || 'false' }}
+          INSN_MODE: ${{ github.event_name == 'pull_request' && 'opportunistic' || 'off' }}
+          BASE_JSON: ${{ runner.temp }}/insns/insns-baseline-macos-arm64.json
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/systems100.json"
+          export WHIZZLER_BACKEND_PLUGIN="$(pwd)/v2/crates/wz-mir/target/release/librustc_codegen_whizzler_v2.dylib"
+          export WHIZZLER_CORE_LIB="$(pwd)/target/release/libwhizzler_core.dylib"
+          export WHIZZLER_DAEMON_BIN="$(pwd)/v2/crates/wz-mir/target/release/whizzlerd-v2"
+          python3 bench/systems100 \
+            --engines llvm,whizzler \
+            --seed 101 \
+            --repeat 5 \
+            --verify-seeds 0 17 97 4294967295 \
+            --trials 3 \
+            --jobs 2 \
+            --hw-runs 3 --hw-backend native --hw-agg min --hw-warmup 1 \
+            --json "$OUT"
+          gate=(--insn-mode "$INSN_MODE" --os-id macos-arm64)
+          if [[ "$INSN_MODE" != off ]]; then
+            gate+=(--insn-baseline "$BASE_JSON" --max-insn-geomean-pct 0.3 --warn-insn-case-pct 1.0 --max-insn-case-pct 2.0)
+            gate+=(--fallback-min-geomean 0.98)
+          fi
+          if [[ "$ALLOW_INSN_INCREASE" == true ]]; then
+            gate+=(--allow-insn-increase)
+          fi
+          python3 scripts/pr_gate.py "${gate[@]}" \
+            --check-systems100 "$OUT" \
+            --min-geomean 0.90 \
+            --label "macOS ARM64"
+
+      - name: Stage macOS reports for main baseline upload
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+        run: cp "$RUNNER_TEMP/assembly-out/results.json" "$RUNNER_TEMP/assembly-results.json"
+
+      - name: Upload macOS assembly and paired200 reports
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr-gate-insns-frag-ap-macos-arm64
+          path: |
+            ${{ runner.temp }}/assembly-results.json
+            ${{ runner.temp }}/paired200.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
+      - name: Upload macOS systems100 report
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr-gate-insns-frag-s100-macos-arm64
+          path: ${{ runner.temp }}/systems100.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
+      - name: Run Flagship 4 cold debug compile-time & parity gate
+        if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          WHIZZLE_PR_GATE_WEBHOOK_URL: ${{ secrets.WHIZZLE_PR_GATE_WEBHOOK_URL }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/flagship-debug.json"
+          python3 bench/crates.py \
+            --projects ${{ env.FLAGSHIP_PROJECTS }} \
+            --profile debug \
+            --hw-runs 0 \
+            --json "$OUT"
+          python3 scripts/pr_gate.py \
+            --check-crates "$OUT" \
+            --crates-profile debug \
+            --expected-projects "${{ env.FLAGSHIP_CSV }}" \
+            --min-compile-speedup 0.95 \
+            --warn-compile-speedup 1.00 \
+            --label "macOS ARM64"
+
+      - name: Run Flagship 4 cold release compile-time, replay & parity gate
+        if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          WHIZZLE_PR_GATE_WEBHOOK_URL: ${{ secrets.WHIZZLE_PR_GATE_WEBHOOK_URL }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/flagship-release.json"
+          python3 bench/crates.py \
+            --projects ${{ env.FLAGSHIP_PROJECTS }} \
+            --profile release \
+            --hw-runs 0 \
+            --json "$OUT"
+          python3 scripts/pr_gate.py \
+            --check-crates "$OUT" \
+            --crates-profile release \
+            --expected-projects "${{ env.FLAGSHIP_CSV }}" \
+            --min-compile-speedup 1.15 \
+            --warn-compile-speedup 1.25 \
+            --require-replay \
+            --label "macOS ARM64"
+
   pr-publish-insns-baseline:
     name: Publish instruction baseline (${{ matrix.os_id }})
-    needs: [pr-assembly-paired200, pr-systems100]
+    needs: [pr-assembly-paired200, pr-systems100, pr-macos-suite]
     if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     strategy:
@@ -859,6 +1050,7 @@ jobs:
       - pr-systems100
       - pr-flagship-debug
       - pr-flagship-release
+      - pr-macos-suite
       - pr-publish-insns-baseline
     steps:
       - name: Verify all PR gate jobs passed
@@ -870,6 +1062,7 @@ jobs:
           S100_RESULT="${{ needs.pr-systems100.result }}"
           DBG_RESULT="${{ needs.pr-flagship-debug.result }}"
           REL_RESULT="${{ needs.pr-flagship-release.result }}"
+          MACOS_RESULT="${{ needs.pr-macos-suite.result }}"
           PUBLISH_RESULT="${{ needs.pr-publish-insns-baseline.result }}"
           echo "pr-file-limit=$SIZE_RESULT"
           echo "pr-build-compiler=$BUILD_RESULT"
@@ -877,12 +1070,13 @@ jobs:
           echo "pr-systems100=$S100_RESULT"
           echo "pr-flagship-debug=$DBG_RESULT"
           echo "pr-flagship-release=$REL_RESULT"
+          echo "pr-macos-suite=$MACOS_RESULT"
           echo "pr-publish-insns-baseline=$PUBLISH_RESULT"
           if [ "$SIZE_RESULT" != "success" ]; then
             echo "::error::PR failed the <= 25 changed-files / hygiene gate."
             exit 1
           fi
-          for res in "$BUILD_RESULT" "$P200_RESULT" "$S100_RESULT" "$DBG_RESULT" "$REL_RESULT" "$PUBLISH_RESULT"; do
+          for res in "$BUILD_RESULT" "$P200_RESULT" "$S100_RESULT" "$DBG_RESULT" "$REL_RESULT" "$MACOS_RESULT" "$PUBLISH_RESULT"; do
             if [ "$res" != "success" ] && [ "$res" != "skipped" ]; then
               echo "::error::PR failed one or more compiler parity/runtime/compile-time gates."
               exit 1

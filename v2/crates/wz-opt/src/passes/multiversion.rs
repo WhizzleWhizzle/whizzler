@@ -16,7 +16,7 @@ use wz_ir::{
     FunctionMeta, ICmpPred, Inst, InstFlags, InstId, Linkage, Module, Opcode, ParamKind, RegionId,
     Signature, TypeId, ValueFlags, ValueId, Visibility,
 };
-use wz_target::{Arch, CallingConv, CpuFeatures, X86_64Features};
+use wz_target::{Arch, CallingConv, CpuFeatures, Os, X86_64Features};
 
 use crate::passes::byte_reductions::{ByteReductionsPass, can_vectorize_byte_reduction};
 use crate::passes::cfg_simplify::CfgSimplifyPass;
@@ -40,6 +40,8 @@ use crate::pipeline::{
 pub const V3_STATE_NAME: &str = "__wz_x86_64_v3_state";
 /// Module-local internal probe function intercepted by `wz-x86_64::compile_module`.
 pub const V3_PROBE_NAME: &str = "__wz_x86_64_v3_probe";
+/// Suffix identifying outlined baseline `SSE2` slow-path + probe fallback functions.
+pub const V1_FUNC_SUFFIX: &str = ".__wz_v1";
 /// Suffix identifying specialized `SSE3 + SSSE3 + SSE4.1` internal clone functions.
 pub const V2_FUNC_SUFFIX: &str = ".__wz_v2";
 /// Suffix identifying specialized `x86-64-v3` internal clone functions.
@@ -177,6 +179,14 @@ impl ModulePass for MultiversionX86Pass {
 
             let v3_fid = FuncId::from_usize(module.func_index.len());
             v3_fn.id = v3_fid;
+            v3_fn.meta.inline_hint = false;
+            v3_fn.meta.always_inline = false;
+            v3_fn.meta.pin_identity = false;
+            for cd in &mut v3_fn.aux_calls {
+                if cd.target == CallTarget::Direct(orig_fid) {
+                    cd.target = CallTarget::Direct(v3_fid);
+                }
+            }
             existing_names.insert(v3_fn.name.clone());
             let fn_idx = module.functions.len() as u32;
             module.functions.push(v3_fn);
@@ -194,6 +204,9 @@ impl ModulePass for MultiversionX86Pass {
                 v2_fn.meta.visibility = Visibility::Hidden;
                 v2_fn.meta.address_significant = false;
                 v2_fn.meta.no_inline = true;
+                v2_fn.meta.inline_hint = false;
+                v2_fn.meta.always_inline = false;
+                v2_fn.meta.pin_identity = false;
                 v2_fn.meta.target_features = CpuFeatures::X86_64(X86_64Features::sse41_ssse3());
 
                 // Run `PrefixScanPass` with `sse41_ssse3` features (it selects `i16`/`pminud`/
@@ -217,6 +230,11 @@ impl ModulePass for MultiversionX86Pass {
 
                 let fid = FuncId::from_usize(module.func_index.len());
                 v2_fn.id = fid;
+                for cd in &mut v2_fn.aux_calls {
+                    if cd.target == CallTarget::Direct(orig_fid) {
+                        cd.target = CallTarget::Direct(fid);
+                    }
+                }
                 existing_names.insert(v2_fn.name.clone());
                 let idx = module.functions.len() as u32;
                 module.functions.push(v2_fn);
@@ -226,11 +244,15 @@ impl ModulePass for MultiversionX86Pass {
                 None
             };
 
-            let orig_mut = module
-                .defined_func_mut(orig_fid)
-                .expect("candidate function exists");
-            rewrite_entry_with_dispatch(orig_mut, v3_fid, v2_fid, state_id, p_fid);
-            orig_mut.recompute_cfg();
+            install_frameless_dispatch(
+                module,
+                orig_fid,
+                v3_fid,
+                v2_fid,
+                state_id,
+                p_fid,
+                &mut existing_names,
+            );
             analyses.invalidate_function(orig_fid, PreservedAnalyses::NONE);
             changed = true;
         }
@@ -373,16 +395,28 @@ impl ModulePass for MultiversionX86SimdLoopsPass {
 
             let v3_fid = FuncId::from_usize(module.func_index.len());
             v3_fn.id = v3_fid;
+            v3_fn.meta.inline_hint = false;
+            v3_fn.meta.always_inline = false;
+            v3_fn.meta.pin_identity = false;
+            for cd in &mut v3_fn.aux_calls {
+                if cd.target == CallTarget::Direct(orig_fid) {
+                    cd.target = CallTarget::Direct(v3_fid);
+                }
+            }
             existing_names.insert(v3_fn.name.clone());
             let fn_idx = module.functions.len() as u32;
             module.functions.push(v3_fn);
             module.func_index.push(wz_ir::FuncEntry::Defined(fn_idx));
 
-            let orig_mut = module
-                .defined_func_mut(orig_fid)
-                .expect("candidate function exists");
-            rewrite_entry_with_dispatch(orig_mut, v3_fid, None, state_id, p_fid);
-            orig_mut.recompute_cfg();
+            install_frameless_dispatch(
+                module,
+                orig_fid,
+                v3_fid,
+                None,
+                state_id,
+                p_fid,
+                &mut existing_names,
+            );
             analyses.invalidate_function(orig_fid, PreservedAnalyses::NONE);
             changed = true;
         }
@@ -416,6 +450,7 @@ pub(crate) fn is_multiversion_candidate(f: &Function) -> bool {
     if f.name == V3_PROBE_NAME
         || f.name.ends_with(V3_FUNC_SUFFIX)
         || f.name.ends_with(V2_FUNC_SUFFIX)
+        || f.name.ends_with(V1_FUNC_SUFFIX)
     {
         return false;
     }
@@ -546,26 +581,96 @@ pub(crate) fn ensure_v3_probe_func(module: &mut Module) -> FuncId {
     fid
 }
 
-fn can_use_tail_call(func: &Function) -> bool {
-    if func.sig.returns.len() > 1 || func_has_eh(func) {
+fn can_use_tail_call(func: &Function, target_os_windows: bool) -> bool {
+    if func_has_eh(func) {
         return false;
     }
-    let max_reg_params = match func.meta.calling_conv {
-        CallingConv::SysV64 => 6,
-        _ => 4,
-    };
-    if func.sig.params.len() > max_reg_params {
-        return false;
+    let is_win64 = matches!(func.meta.calling_conv, CallingConv::Win64)
+        || (target_os_windows && !matches!(func.meta.calling_conv, CallingConv::SysV64));
+    match func.sig.returns.as_slice() {
+        [] => {}
+        [ret_ty] => {
+            // Exclude I128/F128/Pair/V256/V512 so Win64 never requires hidden `sret`.
+            let ok = matches!(
+                *ret_ty,
+                TypeId::I1
+                    | TypeId::I8
+                    | TypeId::I16
+                    | TypeId::I32
+                    | TypeId::I64
+                    | TypeId::PTR
+                    | TypeId::F32
+                    | TypeId::F64
+            ) || (!is_win64 && ret_ty.is_vec() && ret_ty.byte_size(8) == Some(16));
+            if !ok {
+                return false;
+            }
+        }
+        [r0, r1] => {
+            // Both SysV64 and Win64 return 2-scalar pairs in `(rax, rdx)` / `(xmm0, xmm1)`
+            // directly (since `is_multiversion_candidate` excludes `ParamKind::SRet` and `F128`).
+            let is_reg = |t: TypeId| {
+                matches!(
+                    t,
+                    TypeId::I1
+                        | TypeId::I8
+                        | TypeId::I16
+                        | TypeId::I32
+                        | TypeId::I64
+                        | TypeId::PTR
+                        | TypeId::F32
+                        | TypeId::F64
+                )
+            };
+            if !is_reg(*r0) || !is_reg(*r1) {
+                return false;
+            }
+        }
+        _ => return false,
     }
-    func.sig.params.iter().all(|&ty| {
-        matches!(
-            ty,
-            TypeId::I1 | TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::I64 | TypeId::PTR
-        )
-    })
+    if is_win64 {
+        if func.sig.params.len() > 4 {
+            return false;
+        }
+        func.sig.params.iter().all(|&ty| {
+            matches!(
+                ty,
+                TypeId::I1
+                    | TypeId::I8
+                    | TypeId::I16
+                    | TypeId::I32
+                    | TypeId::I64
+                    | TypeId::PTR
+                    | TypeId::F32
+                    | TypeId::F64
+            )
+        })
+    } else {
+        let mut gpr = 0usize;
+        let mut xmm = 0usize;
+        for &ty in &func.sig.params {
+            match ty {
+                TypeId::I1
+                | TypeId::I8
+                | TypeId::I16
+                | TypeId::I32
+                | TypeId::I64
+                | TypeId::PTR => gpr += 1,
+                TypeId::F32 | TypeId::F64 => xmm += 1,
+                t if t.is_vec() && t.byte_size(8) == Some(16) => xmm += 1,
+                _ => return false,
+            }
+        }
+        gpr <= 6 && xmm <= 8
+    }
 }
 
-fn emit_dispatch_call(func: &mut Function, bb: BlockId, target_fid: FuncId) {
+fn emit_dispatch_call(
+    func: &mut Function,
+    bb: BlockId,
+    target_fid: FuncId,
+    target_os_windows: bool,
+) {
     let param_words: Vec<u32> = func.params.iter().map(|v| v.raw()).collect();
     let call_aux = func.aux_calls.len() as u16;
     func.aux_calls.push(CallData {
@@ -573,7 +678,7 @@ fn emit_dispatch_call(func: &mut Function, bb: BlockId, target_fid: FuncId) {
         fixed_arg_count: None,
         funclet: None,
     });
-    if can_use_tail_call(func) {
+    if can_use_tail_call(func, target_os_windows) {
         emit_void(
             func,
             bb,
@@ -666,12 +771,146 @@ fn emit_dispatch_call(func: &mut Function, bb: BlockId, target_fid: FuncId) {
     }
 }
 
+/// Outlines the baseline SSE2 body + lazy CPUID probe into an internal `.__wz_v1`
+/// helper and replaces `orig_fid` with a tiny frameless 3-block fast-path dispatcher:
+///
+/// ```text
+/// if atomic_load(Relaxed, __wz_x86_64_v3_state) == 3 {
+///     tailcall fn.__wz_v3(params...)
+/// } else {
+///     tailcall fn.__wz_v1(params...)
+/// }
+/// ```
+///
+/// Keeping both the cold CPUID probe call and the heavy SSE2 fallback body out of the
+/// entry function prevents `wz-x86_64` from saving/restoring callee-saved GPRs, Win64
+/// `xmm6..xmm15`, or an SEH `rbp` frame before dispatching to `.__wz_v3`.
+pub(crate) fn install_frameless_dispatch(
+    module: &mut Module,
+    orig_fid: FuncId,
+    v3_fid: FuncId,
+    v2_fid: Option<FuncId>,
+    state_id: DataId,
+    probe_fid: FuncId,
+    existing_names: &mut FxHashSet<String>,
+) {
+    let is_win_os = module.target.os == Os::Windows;
+    let orig_fn = module
+        .defined_func(orig_fid)
+        .expect("candidate function exists")
+        .clone();
+    let v1_name = format!("{}{V1_FUNC_SUFFIX}", orig_fn.name);
+    if !existing_names.insert(v1_name.clone()) {
+        let orig_mut = module
+            .defined_func_mut(orig_fid)
+            .expect("candidate function exists");
+        rewrite_entry_with_dispatch(orig_mut, v3_fid, v2_fid, state_id, probe_fid, is_win_os);
+        orig_mut.recompute_cfg();
+        return;
+    }
+
+    // 1. Move the original baseline SSE2 body + lazy probe/tier-2 dispatch into `.__wz_v1`.
+    let v1_fid = FuncId::from_usize(module.func_index.len());
+    let mut v1_fn = orig_fn.clone();
+    v1_fn.id = v1_fid;
+    v1_fn.name = v1_name;
+    v1_fn.meta.linkage = Linkage::Internal;
+    v1_fn.meta.visibility = Visibility::Hidden;
+    v1_fn.meta.address_significant = false;
+    v1_fn.meta.no_inline = true;
+    v1_fn.meta.inline_hint = false;
+    v1_fn.meta.always_inline = false;
+    v1_fn.meta.pin_identity = false;
+    for cd in &mut v1_fn.aux_calls {
+        if cd.target == CallTarget::Direct(orig_fid) {
+            cd.target = CallTarget::Direct(v1_fid);
+        }
+    }
+    rewrite_entry_with_dispatch(&mut v1_fn, v3_fid, v2_fid, state_id, probe_fid, is_win_os);
+    v1_fn.recompute_cfg();
+    let fn_idx = module.functions.len() as u32;
+    module.functions.push(v1_fn);
+    module.func_index.push(wz_ir::FuncEntry::Defined(fn_idx));
+
+    // 2. Replace `orig_fid` with a 3-block frameless fast-path dispatcher (no calls, no EH,
+    //    no SSE2 body registers).
+    let mut thunk = Function::new(
+        orig_fid,
+        orig_fn.name.clone(),
+        orig_fn.sig.clone(),
+        orig_fn.meta.clone(),
+    );
+    thunk.param_deref = orig_fn.param_deref.clone();
+    for (p_idx, &old_p) in orig_fn.params.iter().enumerate() {
+        if let Some(old_meta) = orig_fn.value_meta(old_p)
+            && let Some(&new_p) = thunk.params.get(p_idx)
+        {
+            thunk.values[new_p.index()].flags = old_meta.flags;
+        }
+    }
+
+    let bb0 = thunk.create_block();
+    let bb_v3 = thunk.create_block();
+    let bb_slow = thunk.create_block();
+    thunk.blocks[bb_slow.index()].cold = true;
+
+    let p_state = emit_val(
+        &mut thunk,
+        bb0,
+        Opcode::AddrOfGlobal,
+        InstFlags::NONE,
+        TypeId::PTR,
+        ValueFlags::NONE,
+        &[state_id.raw()],
+        0,
+    );
+    let state = emit_val(
+        &mut thunk,
+        bb0,
+        Opcode::AtomicLoad,
+        InstFlags::NONE,
+        TypeId::I32,
+        ValueFlags::NONE,
+        &[p_state.raw(), 4],
+        AtomicOrder::Relaxed as u16,
+    );
+    let c3 = emit_const_int(&mut thunk, bb0, TypeId::I32, 3);
+    let is_v3 = emit_val(
+        &mut thunk,
+        bb0,
+        Opcode::ICmp,
+        InstFlags::NONE,
+        TypeId::I1,
+        ValueFlags::NONE,
+        &[state.raw(), c3.raw()],
+        ICmpPred::Eq as u16,
+    );
+    emit_void(
+        &mut thunk,
+        bb0,
+        Opcode::Branch,
+        InstFlags::NONE,
+        &[is_v3.raw(), bb_v3.raw(), bb_slow.raw()],
+        0,
+    );
+    thunk.branch_weights.push((bb0, 1000, 1));
+
+    emit_dispatch_call(&mut thunk, bb_v3, v3_fid, is_win_os);
+    emit_dispatch_call(&mut thunk, bb_slow, v1_fid, is_win_os);
+    thunk.recompute_cfg();
+
+    *module
+        .defined_func_mut(orig_fid)
+        .expect("candidate function exists") = thunk;
+}
+
 pub(crate) fn rewrite_entry_with_dispatch(
     func: &mut Function,
     v3_fid: FuncId,
     v2_fid: Option<FuncId>,
     state_id: DataId,
     probe_fid: FuncId,
+    target_os_windows: bool,
 ) {
     let bb0 = BlockId::from_usize(0);
     let orig_entry = func.create_block();
@@ -885,11 +1124,11 @@ pub(crate) fn rewrite_entry_with_dispatch(
             &[ok_v2.raw(), bb_call_v2.raw(), orig_entry.raw()],
             0,
         );
-        emit_dispatch_call(func, bb_call_v2, v2_fid);
+        emit_dispatch_call(func, bb_call_v2, v2_fid, target_os_windows);
     }
 
     // `bb_call_v3`: invoke specialized `x86-64-v3` clone (tail-call jump when eligible).
-    emit_dispatch_call(func, bb_call_v3, v3_fid);
+    emit_dispatch_call(func, bb_call_v3, v3_fid, target_os_windows);
 }
 
 fn emit_const_int(func: &mut Function, bb: BlockId, ty: TypeId, raw_bits: u128) -> ValueId {

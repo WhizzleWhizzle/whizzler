@@ -184,6 +184,35 @@ pub(super) fn materialize_offset(
     move_inst_before(func, id, term);
 }
 
+/// Emits a loop-interior merge `Phi` at the top of `bb` for `incomings` (non-backedge
+/// predecessors) and appends self-referential `(p, phi_val)` entries for any inner-loop
+/// backedge predecessors `(p, bb)` in `all_backedges`. Because `check_field_promotable`
+/// rejects stores and barriers inside descendant loops, the promoted field and its dirty
+/// flag are invariant across every inner-loop iteration.
+pub(super) fn emit_loop_merge_phi(
+    func: &mut Function,
+    cur_cfg: &CfgInfo,
+    loop_blocks: &FxHashSet<BlockId>,
+    all_backedges: &FxHashSet<(BlockId, BlockId)>,
+    bb: BlockId,
+    ty: TypeId,
+    incomings: &[(BlockId, ValueId)],
+) -> ValueId {
+    let phi_iid = emit_phi_at_top(func, bb, ty, incomings);
+    let phi_val = func.insts[phi_iid.index()].result;
+    let mut extra: Vec<(BlockId, ValueId)> = Vec::new();
+    for &p in cur_cfg.preds(bb) {
+        if loop_blocks.contains(&p)
+            && all_backedges.contains(&(p, bb))
+            && !extra.iter().any(|&(ep, _)| ep == p)
+        {
+            extra.push((p, phi_val));
+        }
+    }
+    append_phi_incomings(func, phi_iid, &extra);
+    phi_val
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -429,5 +458,94 @@ mod tests {
     fn stored_end_pointer_blocks_cursor_promotion() {
         check_cursor(Cursor::EscapingEnd, true);
         check_cursor(Cursor::EscapingEnd, false);
+    }
+
+    #[test]
+    fn outer_loop_field_promotion_preserves_inner_loop_backedge_phi() {
+        // Outer loop updates `*ptr` on one branch arm before entering an inner loop header
+        // with two outer-loop predecessors and an inner backedge; `LicmPass` must include the
+        // inner backedge incoming on any merge Phi inserted at the inner loop header.
+        let mut mb = ModuleBuilder::new(target());
+        let fid = mb.declare_function(
+            "outer_inner_merge",
+            vec![TypeId::PTR, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        let mut fb = mb.build_function(fid);
+        let ptr = fb.param(0);
+        let n = fb.param(1);
+        fb.add_value_flags(ptr, ValueFlags::NO_ALIAS);
+        fb.set_param_deref(0, 8, 8);
+
+        let [ph, outer_hdr, arm_store, inner_hdr, inner_latch, outer_latch, exit] =
+            [(); 7].map(|_| fb.create_block());
+
+        fb.switch_to_block(ph);
+        let zero = fb.const_zero(TypeId::I64);
+        let one = fb.const_int(TypeId::I64, 1);
+        let two = fb.const_int(TypeId::I64, 2);
+        fb.jump(outer_hdr);
+
+        fb.switch_to_block(outer_hdr);
+        let (oi_phi, oi) = fb.phi(TypeId::I64, &[(ph, zero)]);
+        let (acc_phi, acc) = fb.phi(TypeId::I64, &[(ph, zero)]);
+        let outer_more = fb.icmp(ICmpPred::Ult, oi, n);
+        fb.branch(outer_more, arm_store, exit);
+
+        // Two paths into `inner_hdr` with different stored values in `*ptr`:
+        // `arm_store` writes `cur + 1` on even iterations, or skips store via `outer_hdr`?
+        // Split `arm_store` into a check + store block so `inner_hdr` has 2 outer predecessors.
+        let [branch_bb, store_bb] = [(); 2].map(|_| fb.create_block());
+        fb.switch_to_block(arm_store);
+        let cur = fb.load(ptr, TypeId::I64, 8);
+        let is_zero = fb.icmp(ICmpPred::Eq, oi, zero);
+        fb.branch(is_zero, store_bb, branch_bb);
+
+        fb.switch_to_block(store_bb);
+        let next_cur = fb.add(cur, one);
+        fb.store(ptr, next_cur, 8);
+        fb.jump(inner_hdr);
+
+        fb.switch_to_block(branch_bb);
+        fb.jump(inner_hdr);
+
+        fb.switch_to_block(inner_hdr);
+        let (ii_phi, ii) = fb.phi(TypeId::I64, &[(store_bb, zero), (branch_bb, zero)]);
+        let (isum_phi, isum) = fb.phi(TypeId::I64, &[(store_bb, acc), (branch_bb, acc)]);
+        let v = fb.load(ptr, TypeId::I64, 8);
+        let isum2 = fb.add(isum, v);
+        let ii2 = fb.add(ii, one);
+        let inner_more = fb.icmp(ICmpPred::Ult, ii2, two);
+        fb.branch(inner_more, inner_latch, outer_latch);
+
+        fb.switch_to_block(inner_latch);
+        fb.add_phi_incoming(ii_phi, inner_latch, ii2);
+        fb.add_phi_incoming(isum_phi, inner_latch, isum2);
+        fb.jump(inner_hdr);
+
+        fb.switch_to_block(outer_latch);
+        let oi2 = fb.add(oi, one);
+        fb.add_phi_incoming(oi_phi, outer_latch, oi2);
+        fb.add_phi_incoming(acc_phi, outer_latch, isum2);
+        fb.jump(outer_hdr);
+
+        fb.switch_to_block(exit);
+        let final_v = fb.load(ptr, TypeId::I64, 8);
+        let out = fb.add(acc, final_v);
+        fb.ret(&[out]);
+        fb.finish();
+
+        let before = mb.finish();
+        let after = optimize(&before, fid);
+        let f = after.defined_func(fid).unwrap();
+        assert_eq!(count(f, inner_hdr, Opcode::Load), 0, "inner load should be promoted");
+        assert!(count(f, inner_hdr, Opcode::Phi) >= 3, "inner_hdr should hold promoted value Phi");
+        let data = 5i64.to_le_bytes();
+        for n in [0, 1, 2, 5] {
+            let expected = run(&before, fid, &data, n);
+            assert!(matches!(&expected, InterpStatus::Returned(_)));
+            assert_eq!(run(&after, fid, &data, n), expected);
+        }
     }
 }
