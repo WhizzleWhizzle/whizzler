@@ -1011,6 +1011,8 @@ pub(crate) fn emit_function_detailed(
             {
                 let dst = gpr_from_preg(reg_of(alloc, inst_id, 0)?)?;
                 asm.alu_rr(EncAluOp::Xor, GprSize::B32, dst, dst)?;
+            } else if remat::try_emit_alu_ri_as_lea(&mut asm, vcode, alloc, inst_idx, blk.end, kind_ref)? {
+                // Emitted non-destructive 3-operand `lea` instead of `mov + sub/add/shl`.
             } else if !simd::emit_simd_inst(&mut asm, inst_id, kind_ref, alloc, frame, cfg)? {
                 let forwarded_jmp;
                 let naked_asm;

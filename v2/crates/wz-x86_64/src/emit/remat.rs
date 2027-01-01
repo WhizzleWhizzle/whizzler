@@ -768,3 +768,48 @@ fn emit_remat(
     }
     Ok(())
 }
+
+/// Emits a non-coalesced (`dst != src`) flag-dead `Add`/`Sub`/`Shl 1..=3` `AluRI` as a single
+/// 3-operand `lea` instruction instead of `mov dst, src; op dst, imm`.
+pub(super) fn try_emit_alu_ri_as_lea(
+    asm: &mut Assembler,
+    vcode: &VCode,
+    alloc: &AllocOutput,
+    inst_idx: u32,
+    blk_end: u32,
+    kind: &MKind,
+) -> Result<bool, CodegenError> {
+    let MKind::AluRI { op, size, imm } = *kind else {
+        return Ok(false);
+    };
+    if !matches!(size, GprSize::B32 | GprSize::B64) {
+        return Ok(false);
+    }
+    let inst_id = Inst(inst_idx);
+    let allocs = alloc.inst_allocs(inst_id);
+    if allocs.len() < 2 {
+        return Ok(false);
+    }
+    let (Some(src), Some(dst)) = (gpr_of(allocs[0]), gpr_of(allocs[1])) else {
+        return Ok(false);
+    };
+    if dst == src || !eflags_dead_from(vcode, inst_idx + 1, blk_end) {
+        return Ok(false);
+    }
+    let mem = match op {
+        AluOp::Add => Mem::base(src, imm),
+        AluOp::Sub => match imm.checked_neg() {
+            Some(neg) => Mem::base(src, neg),
+            None => return Ok(false),
+        },
+        AluOp::Shl if src != Gpr::Rsp => match imm {
+            1 => Mem::BaseIndex { base: src, index: src, scale: Scale::S1, disp: 0, seg: None },
+            2 => Mem::IndexDisp { index: src, scale: Scale::S4, disp: 0, seg: None },
+            3 => Mem::IndexDisp { index: src, scale: Scale::S8, disp: 0, seg: None },
+            _ => return Ok(false),
+        },
+        _ => return Ok(false),
+    };
+    asm.lea(size, dst, mem)?;
+    Ok(true)
+}

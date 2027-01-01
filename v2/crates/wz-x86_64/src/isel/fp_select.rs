@@ -1322,8 +1322,8 @@ pub(super) fn try_emit_icmp_zero_flags(
             }
             _ => None,
         };
-        let pred_ok = match last_op {
-            Some(AluOp::And | AluOp::Or | AluOp::Xor) => matches!(
+        let reused_cc = match last_op {
+            Some(AluOp::And | AluOp::Or | AluOp::Xor) if matches!(
                 pred,
                 ICmpPred::Eq
                     | ICmpPred::Ne
@@ -1331,11 +1331,19 @@ pub(super) fn try_emit_icmp_zero_flags(
                     | ICmpPred::Sge
                     | ICmpPred::Sle
                     | ICmpPred::Sgt
-            ),
-            Some(AluOp::Add | AluOp::Sub) => matches!(pred, ICmpPred::Eq | ICmpPred::Ne),
-            _ => false,
+            ) => Some(icmp_to_cc(pred)),
+            Some(AluOp::Add | AluOp::Sub) => match pred {
+                ICmpPred::Eq => Some(Cc::E),
+                ICmpPred::Ne => Some(Cc::Ne),
+                // `Add`/`Sub` set `SF = sign_bit(res)` independently of `OF`, so `res < 0`
+                // and `res >= 0` map exactly to `Cc::S` and `Cc::Ns` without a `test`.
+                ICmpPred::Slt => Some(Cc::S),
+                ICmpPred::Sge => Some(Cc::Ns),
+                _ => None,
+            },
+            _ => None,
         };
-        if pred_ok {
+        if let Some(cc) = reused_cc {
             let lhs = ctx.val_reg(lhs_v)?;
             let defines_lhs = ctx
                 .vcode
@@ -1343,7 +1351,7 @@ pub(super) fn try_emit_icmp_zero_flags(
                 .iter()
                 .any(|o| o.is_def() && o.vreg() == Some(lhs));
             if defines_lhs {
-                return Ok(Some(icmp_to_cc(pred)));
+                return Ok(Some(cc));
             }
         }
     }

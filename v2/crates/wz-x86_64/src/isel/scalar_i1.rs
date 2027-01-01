@@ -233,34 +233,10 @@ pub(super) fn is_canonical_i1_byte(ctx: &LowerCtx<'_>, v: ValueId, depth: u8) ->
     }
 }
 
-/// Emits `SetCc8` (omitting redundant `movzx r32, r8`) when `inst` is a single-use `ICmp`
-/// whose sole consumer in the current block is an 8-bit `TypeId::I1` `Or`/`And`/`Xor`;
-/// otherwise emits zero-extending `SetCc`.
+/// Emits `SetCc8` (omitting redundant `movzx r32, r8`) when all uses of `inst` are in the
+/// current block and only inspect the low byte / bit 0; otherwise emits zero-extending `SetCc`.
 pub(super) fn emit_icmp_setcc(ctx: &mut LowerCtx<'_>, inst: Inst, cc: Cc, dst: VReg) {
-    let byte_only = inst.result.is_valid()
-        && ctx.total_uses.get(inst.result.index()).copied().unwrap_or(0) == 1
-        && ctx.func.value_meta(inst.result).is_some_and(|meta| {
-            let mut cur = ctx.func.inst_links[meta.def as usize].next;
-            for _ in 0..16 {
-                if cur.is_invalid() {
-                    break;
-                }
-                let u = ctx.func.insts[cur.index()];
-                if matches!(u.op, Opcode::Or | Opcode::And | Opcode::Xor)
-                    && u.result.is_valid()
-                    && ctx.val_ty(u.result) == TypeId::I1
-                {
-                    let uops = ctx.func.inst_raw_operands(&u);
-                    if uops.len() >= 2
-                        && (uops[0] == inst.result.raw() || uops[1] == inst.result.raw())
-                    {
-                        return true;
-                    }
-                }
-                cur = ctx.func.inst_links[cur.index()].next;
-            }
-            false
-        });
+    let byte_only = super::scalar_peep::all_uses_byte_only_in_block(ctx, inst.result);
     let kind = if byte_only {
         MKind::SetCc8 { cc }
     } else {
@@ -650,6 +626,7 @@ pub(super) fn lower_i128_mul(
 /// - `2^m - 1` (`m in 3..=62`, e.g. `0x7fffffff`) -> `(x << m) - x` (2 cycles, off port-1 imul).
 pub(super) fn try_lower_const_mul64(
     ctx: &mut LowerCtx<'_>,
+    lhs_v: Option<ValueId>,
     lhs: VReg,
     c: u128,
     dst: VReg,
@@ -667,18 +644,24 @@ pub(super) fn try_lower_const_mul64(
     } && k <= 60
     {
         if k == 0 {
-            ctx.vcode.push_inst(
-                MKind::LeaMem {
-                    addr: VAddr::BaseIndexDisp {
-                        base_op: 0,
-                        index_op: 1,
-                        scale,
-                        disp: 0,
-                        seg: None,
+            if let Some(lv) = lhs_v
+                && let Ok(cached) = super::scalar_peep::get_or_emit_scaled_mul(ctx, lv, odd as u8, scale)
+            {
+                ctx.vcode.push_inst(MKind::Copy, &[use_any(cached), def_any(dst)]);
+            } else {
+                ctx.vcode.push_inst(
+                    MKind::LeaMem {
+                        addr: VAddr::BaseIndexDisp {
+                            base_op: 0,
+                            index_op: 1,
+                            scale,
+                            disp: 0,
+                            seg: None,
+                        },
                     },
-                },
-                &[use_any(lhs), use_any(lhs), def_any(dst)],
-            );
+                    &[use_any(lhs), use_any(lhs), def_any(dst)],
+                );
+            }
             ctx.vcode.set_lea_remat(
                 dst,
                 crate::vcode::LeaRematDesc {
@@ -688,8 +671,14 @@ pub(super) fn try_lower_const_mul64(
                     disp: 0,
                 },
             );
+            return true;
+        }
+        let tmp = if let Some(lv) = lhs_v
+            && let Ok(cached) = super::scalar_peep::get_or_emit_scaled_mul(ctx, lv, odd as u8, scale)
+        {
+            cached
         } else {
-            let tmp = ctx.vcode.new_vreg(RegClass::Gpr64);
+            let t = ctx.vcode.new_vreg(RegClass::Gpr64);
             ctx.vcode.push_inst(
                 MKind::LeaMem {
                     addr: VAddr::BaseIndexDisp {
@@ -700,17 +689,18 @@ pub(super) fn try_lower_const_mul64(
                         seg: None,
                     },
                 },
-                &[use_any(lhs), use_any(lhs), def_any(tmp)],
+                &[use_any(lhs), use_any(lhs), def_any(t)],
             );
-            ctx.vcode.push_inst(
-                MKind::AluRI {
-                    op: AluOp::Shl,
-                    size: GprSize::B64,
-                    imm: k as i32,
-                },
-                &[use_any(tmp), def_tied(dst, 0)],
-            );
-        }
+            t
+        };
+        ctx.vcode.push_inst(
+            MKind::AluRI {
+                op: AluOp::Shl,
+                size: GprSize::B64,
+                imm: k as i32,
+            },
+            &[use_any(tmp), def_tied(dst, 0)],
+        );
         return true;
     }
     // Two-`lea` exact multipliers (2 cycles, off port-1 `imul`, no EFLAGS clobber):
