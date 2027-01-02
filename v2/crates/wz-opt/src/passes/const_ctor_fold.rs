@@ -701,7 +701,10 @@ fn run_once(
 ) -> Result<(Vec<u8>, Vec<(usize, AllocId)>, Vec<InterpValue>, Vec<(HeapRec, u64, Vec<u8>)>, Option<u64>), String> {
     ledger_reset(run_two);
     let cfg = InterpConfig { step_fuel: MAX_CTOR_STEP_FUEL, max_call_depth: MAX_CTOR_CALL_DEPTH };
-    let mut interp = Interpreter::new(eval_mod, cfg).with_zero_init_stack_slots(true);
+    // Globals must move between the runs too: a global's address copied through an integer load has
+    // no provenance left, and only a different value in the second run tells it from a constant.
+    let base_addr = if run_two { 0x3000_0000 } else { 0x1000_0000 };
+    let mut interp = Interpreter::new_with_base_addr(eval_mod, cfg, base_addr).with_zero_init_stack_slots(true);
     register_ctor_externs(eval_mod, &mut interp);
 
     if run_two {
@@ -1716,6 +1719,73 @@ mod tests {
             let out = interp.run(caller, &[]).unwrap();
             assert_eq!(out.status, InterpStatus::Returned(vec![InterpValue::i64(i64::from(b's') + 4)]));
         }
+    }
+
+    #[test]
+    fn keeps_global_addresses_copied_through_integer_loads_out_of_constants() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let text = mb.add_data("TEXT", 1, DataSection::Rodata, b"content-type".to_vec());
+        let vtable = mb.add_data("VTABLE", 8, DataSection::Rodata, vec![0; 16]);
+        let ctor = mb.declare_function("from_static", vec![TypeId::PTR, TypeId::PTR, TypeId::I64], vec![], CallingConv::Rust);
+        {
+            let mut b = mb.build_function(ctor);
+            let bb = b.create_block();
+            b.switch_to_block(bb);
+            let (sret, sptr, slen) = (b.param(0), b.param(1), b.param(2));
+            let pair = b.addr_of_data(vtable);
+            let words = b.load(pair, TypeId::I128, 8);
+            b.store(sret, words, 8);
+            let mut sum = slen;
+            for i in 0..4 {
+                let at = b.const_int(TypeId::I64, i);
+                let byte_ptr = b.ptr_offset(sptr, at);
+                let byte = b.load(byte_ptr, TypeId::I8, 1);
+                let wide = b.cast(Opcode::ZExt, byte, TypeId::I64);
+                sum = b.add(sum, wide);
+            }
+            let c16 = b.const_int(TypeId::I64, 16);
+            let tail = b.ptr_offset(sret, c16);
+            b.store(tail, sum, 8);
+            b.ret(&[]);
+            b.finish();
+        }
+        let caller = mb.declare_function("call_from_static", vec![], vec![TypeId::PTR], CallingConv::Rust);
+        {
+            let mut b = mb.build_function(caller);
+            let bb = b.create_block();
+            b.switch_to_block(bb);
+            let slot = b.create_slot(24, 8);
+            let sret = b.addr_of_slot(slot);
+            let sp = b.addr_of_data(text);
+            let len = b.const_int(TypeId::I64, 12);
+            b.call(ctor, &[sret, sp, len], TypeId::VOID, None, None);
+            let p = b.load(sret, TypeId::PTR, 8);
+            b.ret(&[p]);
+            b.finish();
+        }
+        let mut m = mb.finish();
+        m.defined_func_mut(ctor).unwrap().sig.param_attrs = vec![
+            wz_ir::ParamAttrs { kind: wz_ir::ParamKind::SRet, ..Default::default() },
+            wz_ir::ParamAttrs::default(),
+            wz_ir::ParamAttrs::default(),
+        ];
+        for id in [text, vtable] {
+            m.data_objects[id.index()].linkage = Linkage::Private;
+        }
+        m.data_objects[vtable.index()].relocs.push(wz_ir::DataReloc {
+            offset: 0,
+            target: wz_ir::GlobalRef::Data(text),
+            addend: 0,
+            kind: wz_ir::DataRelocKind::AbsPtr,
+        });
+        verify_module(&m).unwrap();
+
+        fold_const_ctors(&mut m);
+        verify_module(&m).unwrap();
+
+        let caller_fn = m.defined_func(caller).unwrap();
+        assert!(!caller_fn.aux_consts.iter().any(|c| matches!(c, ConstData::Int(bits) if *bits >= 0x1000_0000)));
     }
 
     #[test]
