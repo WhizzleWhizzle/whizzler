@@ -589,18 +589,18 @@ pub(super) fn sink_loads_and_fold_disjoint_or(
     changed
 }
 
-/// Sinks pure single-variable (unary or const-RHS) ALU expressions (e.g. `next_sid = trans >> 43`
-/// in `onepass::DFA::search_imp`) from a multi-successor block `def_bb` down to their use-LCA
-/// `lca` whenever their non-const input `x` is ALREADY used in a block dominated by `lca` (so
-/// sinking strictly reduces live registers across intermediate branches/calls with zero
-/// live-range extension).
+/// Sinks pure 1- or 2-variable ALU / `PtrOffset` expressions (e.g. `next_sid = trans >> 43`
+/// or `ptr = base + idx` in `onepass::DFA::search_imp`) from a multi-successor block `def_bb`
+/// down to the deepest dominator `target` on `def_bb -> ... -> use_lca` where EVERY non-const
+/// input is ALREADY live via another use dominated by `target` (zero live-range extension,
+/// strictly eliminating computation and register pressure across intermediate branches/calls).
 pub(super) fn sink_shared_input_pure_defs(
     func: &mut Function,
     cfg: &CfgInfo,
     dom: &DomTree,
     loops: &LoopForest,
 ) -> bool {
-    let mut candidates: Vec<(InstId, ValueId)> = Vec::new();
+    let mut candidates: Vec<(InstId, [ValueId; 2], u8)> = Vec::new();
     let mut use_blocks: FxHashMap<ValueId, Vec<BlockId>> = FxHashMap::default();
     let mut input_use_blocks: FxHashMap<ValueId, Vec<(InstId, BlockId)>> = FxHashMap::default();
 
@@ -628,26 +628,35 @@ pub(super) fn sink_shared_input_pure_defs(
                         | Opcode::SExt
                         | Opcode::Not
                         | Opcode::Neg
+                        | Opcode::PtrOffset
                 )
             {
-                let mut non_const: Option<ValueId> = None;
-                let mut multi = false;
+                let mut non_consts = [ValueId::INVALID; 2];
+                let mut n_nc = 0u8;
+                let mut too_many = false;
                 for_each_safe_inst_use(func, inst, |v| {
                     let is_c = func
                         .value_meta(v)
                         .is_some_and(|m| m.flags.contains(ValueFlags::CONST));
                     if !is_c {
-                        match non_const {
-                            None => non_const = Some(v),
-                            Some(prev_v) if prev_v == v => {}
-                            Some(_) => multi = true,
+                        if n_nc == 0 {
+                            non_consts[0] = v;
+                            n_nc = 1;
+                        } else if non_consts[0] == v {
+                        } else if n_nc == 1 {
+                            non_consts[1] = v;
+                            n_nc = 2;
+                        } else if non_consts[1] != v {
+                            too_many = true;
                         }
                     }
                 });
-                if !multi && let Some(x) = non_const {
-                    candidates.push((iid, x));
+                if !too_many && n_nc >= 1 {
+                    candidates.push((iid, non_consts, n_nc));
                     use_blocks.entry(inst.result).or_default();
-                    input_use_blocks.entry(x).or_default();
+                    for &x in &non_consts[..usize::from(n_nc)] {
+                        input_use_blocks.entry(x).or_default();
+                    }
                 }
             }
             iid = prev;
@@ -704,7 +713,7 @@ pub(super) fn sink_shared_input_pure_defs(
 
     let mut moved_any = false;
     let mut op_buf: Vec<ValueId> = Vec::with_capacity(4);
-    for (iid, x) in candidates {
+    for (iid, non_consts, n_nc) in candidates {
         let def_bb = func.inst_links[iid.index()].block;
         if def_bb.is_invalid() || !cfg.is_reachable(def_bb) {
             continue;
@@ -724,30 +733,83 @@ pub(super) fn sink_shared_input_pure_defs(
                 break;
             }
         }
-        if lca.is_invalid()
-            || lca == def_bb
-            || !dom.dominates(def_bb, lca)
-            || loops.loop_depth(lca) > loops.loop_depth(def_bb)
-            || !is_non_eh_block(func, lca)
+        if lca.is_invalid() || lca == def_bb || !dom.dominates(def_bb, lca) {
+            continue;
+        }
+        // For each non-const input `x`, find the deepest block on `def_bb -> ... -> lca`
+        // that dominates another use of `x`. All candidates dominate `lca`, so they lie on
+        // a linear domtree chain where `dom.dominates(a, b)` orders depth directly.
+        let mut target = lca;
+        let mut all_live = true;
+        for &x in &non_consts[..usize::from(n_nc)] {
+            let mut best_x = BlockId::INVALID;
+            if let Some(ibs) = input_use_blocks.get(&x) {
+                for &(u_iid, u_bb) in ibs {
+                    if u_iid == iid {
+                        continue;
+                    }
+                    let c = dom_lca(dom, lca, u_bb);
+                    if c.is_valid()
+                        && c != def_bb
+                        && dom.dominates(def_bb, c)
+                        && (best_x.is_invalid() || dom.dominates(best_x, c))
+                    {
+                        best_x = c;
+                        if best_x == lca {
+                            break;
+                        }
+                    }
+                }
+            }
+            if best_x.is_invalid() {
+                all_live = false;
+                break;
+            }
+            if dom.dominates(best_x, target) {
+                target = best_x;
+            }
+        }
+        if !all_live {
+            continue;
+        }
+        let def_depth = loops.loop_depth(def_bb);
+        while target.is_valid()
+            && target != def_bb
+            && (loops.loop_depth(target) > def_depth || !is_non_eh_block(func, target))
         {
+            target = dom.idom(target).unwrap_or(BlockId::INVALID);
+        }
+        if target.is_invalid() || target == def_bb || !dom.dominates(def_bb, target) {
             continue;
         }
-        let x_already_live_at_lca = input_use_blocks.get(&x).is_some_and(|ibs| {
-            ibs.iter()
-                .any(|&(u_iid, u_bb)| u_iid != iid && dom.dominates(lca, u_bb))
-        });
-        if !x_already_live_at_lca {
-            continue;
-        }
-        let Some(insert_before) = find_insert_point(func, lca, res) else {
-            continue;
+        let insert_before = if target == lca {
+            let Some(pt) = find_insert_point(func, target, res) else {
+                continue;
+            };
+            pt
+        } else {
+            // `res` is only used in blocks strictly dominated by `target`: place right after
+            // Phis at the top of `target` so inputs don't stretch to the terminator and
+            // `ICmp + Branch` macro-fusion stays intact.
+            let Some(pt) = func.block_insts(target).find(|&ti| {
+                !matches!(
+                    func.insts[ti.index()].op,
+                    Opcode::Phi | Opcode::LandingPad | Opcode::CatchPad | Opcode::CleanupPad
+                )
+            }) else {
+                continue;
+            };
+            if func.insts[pt.index()].op == Opcode::CatchSwitch {
+                continue;
+            }
+            pt
         };
         if insert_before == iid {
             continue;
         }
         op_buf.clear();
         for_each_safe_inst_use(func, &inst, |v| op_buf.push(v));
-        if !inst_operands_dominate_block(func, dom, &op_buf, lca, Some(insert_before)) {
+        if !inst_operands_dominate_block(func, dom, &op_buf, target, Some(insert_before)) {
             continue;
         }
         move_inst_before(func, iid, insert_before);
@@ -755,7 +817,7 @@ pub(super) fn sink_shared_input_pure_defs(
             if let Some(ubs) = use_blocks.get_mut(&op) {
                 for ub in ubs {
                     if *ub == def_bb {
-                        *ub = lca;
+                        *ub = target;
                         break;
                     }
                 }
@@ -763,7 +825,7 @@ pub(super) fn sink_shared_input_pure_defs(
             if let Some(ibs) = input_use_blocks.get_mut(&op) {
                 for (u_iid, u_bb) in ibs {
                     if *u_iid == iid {
-                        *u_bb = lca;
+                        *u_bb = target;
                     }
                 }
             }
@@ -771,4 +833,88 @@ pub(super) fn sink_shared_input_pure_defs(
         moved_any = true;
     }
     moved_any
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pipeline::{FunctionAnalysisCache, OptPipelineConfig};
+    use wz_ir::{CallingConv, ICmpPred, ModuleBuilder, TypeId, verify_module};
+    use wz_target::{OptLevel, TargetSpec};
+
+    #[test]
+    fn sinks_shared_input_shift_to_deepest_live_dominator_and_ptroffset_into_arm() {
+        let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "onepass_shape",
+            vec![TypeId::I64, TypeId::PTR, TypeId::I64, TypeId::I1],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        let mut fb = mb.build_function(fid);
+        let trans = fb.param(0);
+        let base = fb.param(1);
+        let idx = fb.param(2);
+        let cond = fb.param(3);
+
+        let [entry, arm, merge, tail] = [(); 4].map(|_| fb.create_block());
+        fb.switch_to_block(entry);
+        let zero = fb.const_zero(TypeId::I64);
+        let c43 = fb.const_int(TypeId::I64, 43);
+        let next_sid = fb.binop(Opcode::LShr, InstFlags::NONE, trans, c43);
+        let elem_ptr = fb.ptr_offset(base, idx);
+        fb.branch(cond, arm, merge);
+
+        fb.switch_to_block(arm);
+        let b_byte = fb.load(elem_ptr, TypeId::I8, 1);
+        let b_ext = fb.cast(Opcode::ZExt, b_byte, TypeId::I64);
+        // Existing uses of `base` and `idx` inside `arm` keep both inputs live there.
+        let one = fb.const_int(TypeId::I64, 1);
+        let idx1 = fb.add(idx, one);
+        let p2 = fb.ptr_offset(base, idx1);
+        let b2 = fb.load(p2, TypeId::I8, 1);
+        let b2_ext = fb.cast(Opcode::ZExt, b2, TypeId::I64);
+        let arm_sum = fb.add(b_ext, b2_ext);
+        fb.jump(merge);
+
+        fb.switch_to_block(merge);
+        let (_, m_val) = fb.phi(TypeId::I64, &[(entry, zero), (arm, arm_sum)]);
+        // `trans` is still live here (last use before `tail`), while `next_sid` is only used in `tail`.
+        let c10 = fb.const_int(TypeId::I64, 10);
+        let slots = fb.binop(Opcode::LShr, InstFlags::NONE, trans, c10);
+        let nz = fb.icmp(ICmpPred::Ne, slots, zero);
+        fb.branch(nz, tail, tail);
+
+        fb.switch_to_block(tail);
+        let res = fb.add(next_sid, m_val);
+        fb.ret(&[res]);
+        fb.finish();
+
+        let mut module = mb.finish();
+        verify_module(&module).unwrap();
+        let func = module.defined_func_mut(fid).unwrap();
+        let mut analyses = FunctionAnalysisCache::default();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let _ = crate::passes::SinkColdDefsPass.run(func, None, &cfg, &mut analyses).unwrap();
+        verify_module(&module).unwrap();
+
+        let f = module.defined_func(fid).unwrap();
+        assert!(
+            !f.block_insts(entry).any(|i| f.insts[i.index()].op == Opcode::LShr),
+            "next_sid = trans >> 43 should sink out of entry down to merge"
+        );
+        assert!(
+            f.block_insts(merge).any(|i| f.insts[i.index()].result == next_sid),
+            "next_sid should sink into merge where trans is already live"
+        );
+        assert!(
+            !f.block_insts(entry).any(|i| f.insts[i.index()].op == Opcode::PtrOffset),
+            "elem_ptr = base + idx should sink out of entry into arm"
+        );
+        assert!(
+            f.block_insts(arm).any(|i| f.insts[i.index()].result == elem_ptr),
+            "elem_ptr should sink into arm where base and idx are already live"
+        );
+    }
 }

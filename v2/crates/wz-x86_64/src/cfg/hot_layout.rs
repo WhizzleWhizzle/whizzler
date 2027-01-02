@@ -454,12 +454,25 @@ pub(crate) fn optimize_rpo_layout_for_func(
         let mut stamp = 0u32;
         let mut stack: Vec<usize> = Vec::with_capacity(32);
         let mut region: Vec<usize> = Vec::with_capacity(32);
-        let landing_split = |x: usize| -> usize {
-            if blocks[x].ir.is_none() && blocks[x].succs.len() == 1 {
-                blocks[x].succs[0] as usize
-            } else {
-                x
+        let landing_split = |mut x: usize| -> usize {
+            for _ in 0..4 {
+                if blocks[x].succs.len() != 1 {
+                    break;
+                }
+                let trivial = blocks[x].ir.is_none_or(|ir| {
+                    let first = f.blocks[ir.index()].first_inst;
+                    first.is_valid() && f.insts[first.index()].op == Opcode::Jump
+                });
+                if !trivial {
+                    break;
+                }
+                let nxt = blocks[x].succs[0] as usize;
+                if nxt == x {
+                    break;
+                }
+                x = nxt;
             }
+            x
         };
         for u in 0..mcount {
             let d = blocks[u].loop_depth;
@@ -495,7 +508,7 @@ pub(crate) fn optimize_rpo_layout_for_func(
                 let mut saw_call = false;
                 let mut overflow = false;
                 while let Some(x) = stack.pop() {
-                    if region.len() >= 128 {
+                    if region.len() >= 256 {
                         overflow = true;
                         break;
                     }

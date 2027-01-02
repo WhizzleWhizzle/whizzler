@@ -1,7 +1,54 @@
 //! Profitability and field-address handling for LICM in larger loops.
 
+use std::borrow::Cow;
+
 use super::*;
-use crate::analysis::alias::ptr_base_readonly_noalias_param;
+use crate::analysis::alias::{compute_noalias_param_safe_in_blocks, param_is_noalias, ptr_base_readonly_noalias_param};
+
+/// Computes loop-scoped `NO_ALIAS` parameter safety over the predecessor-closed block set
+/// reaching `lp`. Excludes post-loop exits and EH `CleanupPad`s that only drop/read saved
+/// Win64 SEH slots outside the loop, borrowing `fn_param_safe` at zero cost when every
+/// `NO_ALIAS` pointer parameter is already function-wide safe.
+pub(super) fn param_safe_for_loop<'a>(
+    func: &Function,
+    cfg_info: &CfgInfo,
+    lp: &LoopInfo,
+    effects: Option<&FxHashMap<FuncId, FnEffectSummary>>,
+    fn_param_safe: &'a [bool],
+) -> Cow<'a, [bool]> {
+    let has_unsafe_noalias = func.params.iter().enumerate().any(|(i, &vid)| {
+        vid.is_valid()
+            && func.value_type(vid) == Some(TypeId::PTR)
+            && param_is_noalias(func, i as u32)
+            && !fn_param_safe.get(i).copied().unwrap_or(false)
+    });
+    if !has_unsafe_noalias {
+        return Cow::Borrowed(fn_param_safe);
+    }
+    let mut visited = vec![false; func.blocks.len()];
+    let mut reaching: Vec<BlockId> = Vec::with_capacity(lp.blocks.len().saturating_add(8));
+    for &bb in &lp.blocks {
+        if bb.index() < visited.len() && !visited[bb.index()] {
+            visited[bb.index()] = true;
+            reaching.push(bb);
+        }
+    }
+    let mut cursor = 0usize;
+    while cursor < reaching.len() {
+        let bb = reaching[cursor];
+        cursor += 1;
+        for &pred in cfg_info.preds(bb) {
+            if pred.index() < visited.len() && !visited[pred.index()] {
+                visited[pred.index()] = true;
+                reaching.push(pred);
+            }
+        }
+    }
+    if reaching.len() >= func.blocks.len() {
+        return Cow::Borrowed(fn_param_safe);
+    }
+    Cow::Owned(compute_noalias_param_safe_in_blocks(func, &reaching, effects))
+}
 
 /// Profitability only. The caller still proves dereferenceability at the
 /// original entry edge and checks for loop clobbers before moving the load.
@@ -547,5 +594,70 @@ mod tests {
             assert!(matches!(&expected, InterpStatus::Returned(_)));
             assert_eq!(run(&after, fid, &data, n), expected);
         }
+    }
+
+    #[test]
+    fn hoists_noalias_param_load_when_saved_only_to_exit_read_seh_slot() {
+        let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let drop_fid = mb.declare_extern(
+            "drop_elem",
+            wz_ir::Signature::new(vec![TypeId::PTR], vec![], CallingConv::C),
+        );
+        let fid = mb.declare_function(
+            "extend_like",
+            vec![TypeId::PTR, TypeId::PTR, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        let mut fb = mb.build_function(fid);
+        let dst_holder = fb.param(0);
+        let elem = fb.param(1);
+        let n = fb.param(2);
+        fb.add_value_flags(dst_holder, ValueFlags::NO_ALIAS);
+        fb.add_value_flags(elem, ValueFlags::NO_ALIAS);
+        fb.set_param_deref(1, 8, 8);
+        let seh_slot = fb.create_slot(8, 8);
+
+        let [entry, hdr, exit] = [(); 3].map(|_| fb.create_block());
+        fb.switch_to_block(entry);
+        let slot_ptr = fb.addr_of_slot(seh_slot);
+        // Mirrors Win64 SEH drop-slot capture: `elem` is saved into a local slot only read on exit.
+        fb.store(slot_ptr, elem, 8);
+        let dst_buf = fb.load(dst_holder, TypeId::PTR, 8);
+        let zero = fb.const_zero(TypeId::I64);
+        let one = fb.const_int(TypeId::I64, 1);
+        let eight = fb.const_int(TypeId::I64, 8);
+        fb.jump(hdr);
+
+        fb.switch_to_block(hdr);
+        let (i_phi, i) = fb.phi(TypeId::I64, &[(entry, zero)]);
+        let (acc_phi, acc) = fb.phi(TypeId::I64, &[(entry, zero)]);
+        let v = fb.load(elem, TypeId::I64, 8);
+        let off = fb.mul(i, eight);
+        let p = fb.ptr_offset(dst_buf, off);
+        fb.store(p, v, 8);
+        let acc2 = fb.add(acc, v);
+        let i2 = fb.add(i, one);
+        fb.add_phi_incoming(i_phi, hdr, i2);
+        fb.add_phi_incoming(acc_phi, hdr, acc2);
+        let more = fb.icmp(ICmpPred::Ult, i2, n);
+        fb.branch(more, hdr, exit);
+
+        fb.switch_to_block(exit);
+        let saved = fb.load(slot_ptr, TypeId::PTR, 8);
+        fb.call(drop_fid, &[saved], TypeId::VOID, None, None);
+        fb.ret(&[acc2]);
+        fb.finish();
+
+        let before = mb.finish();
+        let after = optimize(&before, fid);
+        let f = after.defined_func(fid).unwrap();
+        assert_eq!(
+            count(f, hdr, Opcode::Load),
+            0,
+            "load from NO_ALIAS param saved only to exit-read slot should hoist out of loop"
+        );
+        assert!(count(f, entry, Opcode::Load) >= 2);
     }
 }

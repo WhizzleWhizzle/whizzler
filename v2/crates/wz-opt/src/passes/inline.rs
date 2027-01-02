@@ -1396,15 +1396,15 @@ fn inline_into_caller(
                 } else if is_default_slot_leaf_hint {
                     threshold = threshold.max(1100);
                 }
-                let is_small_hint_pure_leaf = inline_alias::is_small_hint_pure_leaf(
+                let small_hint_pure_leaf_thr = inline_alias::small_hint_pure_leaf_threshold(
                     callee, cfg.level == OptLevel::Aggressive, call_site_tier, caller.meta.cold,
-                    caller_is_recursive, is_same_scc, callee.meta.inline_hint,
-                    summary.is_drop_glue, summary.has_calls, summary.has_fp_ops,
-                    summary.has_invoke_or_dealloc, callee_has_loop, is_bloat_callee,
+                    caller_is_recursive, is_same_scc, callee.meta.inline_hint, summary.is_drop_glue,
+                    summary.has_calls, summary.has_fp_ops, summary.has_invoke_or_dealloc,
+                    callee_loop_count, is_bloat_callee, has_local_slot_arg,
                     call_arg_operands(caller, &call_inst).iter().any(|&a| const_int_of(caller, ValueId::new(a)).is_some()),
                     callee_inst_count, caller_non_cold_insts,
                 );
-                if is_small_hint_pure_leaf { threshold = threshold.max(360); }
+                let is_small_hint_pure_leaf = small_hint_pure_leaf_thr > 0; if is_small_hint_pure_leaf { threshold = threshold.max(small_hint_pure_leaf_thr); }
                 if (is_hot_leaf_or_alloc_ctor || is_small_wrapper_hint) && !is_bloat_callee {
                     threshold = threshold.max(960);
                 }

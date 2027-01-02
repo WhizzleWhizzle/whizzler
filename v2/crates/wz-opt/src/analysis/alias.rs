@@ -842,7 +842,7 @@ pub(crate) fn compute_noalias_param_safe_in_blocks(
     }
     if !any_candidate { return safe; }
 
-    let param_flow = compute_param_flow(func, blocks);
+    let (param_flow, mut write_only_slots) = (compute_param_flow(func, blocks), None);
     let mark_captured = |safe: &mut [bool], v: ValueId| {
         if !v.is_valid() || param_flow.is_empty_for(v) { return; }
         param_flow.for_each(v, |p_idx| {
@@ -855,38 +855,14 @@ pub(crate) fn compute_noalias_param_safe_in_blocks(
             let inst = func.insts[inst_id.index()];
             let ops = func.inst_raw_operands(&inst);
             match inst.op {
-                Opcode::ConstInt
-                | Opcode::ConstFloat
-                | Opcode::ConstZero
-                | Opcode::ConstUndef
-                | Opcode::ConstPoison
-                | Opcode::ConstVec
-                | Opcode::AddrOfSlot
-                | Opcode::AddrOfGlobal
-                | Opcode::Fence
-                | Opcode::LandingPad
-                | Opcode::CatchPad
-                | Opcode::CleanupPad
-                | Opcode::PtrOffset
-                | Opcode::Phi
-                | Opcode::Select
-                | Opcode::Load
-                | Opcode::AtomicLoad
-                | Opcode::VecMaskedLoad
-                | Opcode::Memcpy
-                | Opcode::Memmove
-                | Opcode::Memset
-                | Opcode::ICmp
-                | Opcode::LifetimeStart
-                | Opcode::LifetimeEnd
-                | Opcode::Jump
-                | Opcode::Branch
-                | Opcode::Switch
-                | Opcode::Unreachable
-                | Opcode::Trap
-                | Opcode::CatchSwitch
-                | Opcode::CatchRet
-                | Opcode::CleanupRet => {}
+                Opcode::ConstInt | Opcode::ConstFloat | Opcode::ConstZero | Opcode::ConstUndef
+                | Opcode::ConstPoison | Opcode::ConstVec | Opcode::AddrOfSlot | Opcode::AddrOfGlobal
+                | Opcode::Fence | Opcode::LandingPad | Opcode::CatchPad | Opcode::CleanupPad
+                | Opcode::PtrOffset | Opcode::Phi | Opcode::Select | Opcode::Load
+                | Opcode::AtomicLoad | Opcode::VecMaskedLoad | Opcode::Memcpy | Opcode::Memmove
+                | Opcode::Memset | Opcode::ICmp | Opcode::LifetimeStart | Opcode::LifetimeEnd
+                | Opcode::Jump | Opcode::Branch | Opcode::Switch | Opcode::Unreachable
+                | Opcode::Trap | Opcode::CatchSwitch | Opcode::CatchRet | Opcode::CleanupRet => {}
                 Opcode::Bitcast => {
                     if func.value_type(inst.result) != Some(TypeId::PTR)
                         && let Some(&src_raw) = ops.first()
@@ -895,7 +871,13 @@ pub(crate) fn compute_noalias_param_safe_in_blocks(
                     }
                 }
                 Opcode::Store | Opcode::AtomicStore | Opcode::AtomicRmw => {
-                    if let Some(&val_raw) = ops.get(1) {
+                    if let Some(&val_raw) = ops.get(1)
+                        && !param_flow.is_empty_for(ValueId::new(val_raw))
+                        && (inst.op != Opcode::Store
+                            || !crate::analysis::alias_scope::store_to_write_only_slot(
+                                func, blocks, &mut write_only_slots, &inst,
+                            ))
+                    {
                         mark_captured(&mut safe, ValueId::new(val_raw));
                     }
                 }
@@ -3507,38 +3489,14 @@ fn refine_func_summary_in_place(
 
             // 2. Update nocapture_params.
             match inst.op {
-                Opcode::ConstInt
-                | Opcode::ConstFloat
-                | Opcode::ConstZero
-                | Opcode::ConstUndef
-                | Opcode::ConstPoison
-                | Opcode::ConstVec
-                | Opcode::AddrOfSlot
-                | Opcode::AddrOfGlobal
-                | Opcode::Fence
-                | Opcode::LandingPad
-                | Opcode::CatchPad
-                | Opcode::CleanupPad
-                | Opcode::PtrOffset
-                | Opcode::Phi
-                | Opcode::Select
-                | Opcode::Load
-                | Opcode::AtomicLoad
-                | Opcode::VecMaskedLoad
-                | Opcode::Memcpy
-                | Opcode::Memmove
-                | Opcode::Memset
-                | Opcode::ICmp
-                | Opcode::LifetimeStart
-                | Opcode::LifetimeEnd
-                | Opcode::Jump
-                | Opcode::Branch
-                | Opcode::Switch
-                | Opcode::Unreachable
-                | Opcode::Trap
-                | Opcode::CatchSwitch
-                | Opcode::CatchRet
-                | Opcode::CleanupRet => {}
+                Opcode::ConstInt | Opcode::ConstFloat | Opcode::ConstZero | Opcode::ConstUndef
+                | Opcode::ConstPoison | Opcode::ConstVec | Opcode::AddrOfSlot | Opcode::AddrOfGlobal
+                | Opcode::Fence | Opcode::LandingPad | Opcode::CatchPad | Opcode::CleanupPad
+                | Opcode::PtrOffset | Opcode::Phi | Opcode::Select | Opcode::Load
+                | Opcode::AtomicLoad | Opcode::VecMaskedLoad | Opcode::Memcpy | Opcode::Memmove
+                | Opcode::Memset | Opcode::ICmp | Opcode::LifetimeStart | Opcode::LifetimeEnd
+                | Opcode::Jump | Opcode::Branch | Opcode::Switch | Opcode::Unreachable
+                | Opcode::Trap | Opcode::CatchSwitch | Opcode::CatchRet | Opcode::CleanupRet => {}
                 Opcode::Bitcast => {
                     if func.value_type(inst.result) != Some(TypeId::PTR)
                         && let Some(&src_raw) = ops.first()

@@ -98,6 +98,7 @@ impl FunctionPass for LicmPass {
                 let mut active_ph = orig_ph;
 
                 let loop_blocks: FxHashSet<BlockId> = lp.blocks.iter().copied().collect();
+                let loop_param_safe = licm_outer::param_safe_for_loop(func, &cfg_info, lp, effects, &param_safe);
                 let (loop_has_call, loop_has_hot_call) = super::licm_store_sink::classify_loop_calls(func, &lp.blocks);
                 let mut spec_hoisted = 0usize;
 
@@ -108,12 +109,8 @@ impl FunctionPass for LicmPass {
                         let insts: Vec<InstId> = func.block_insts(bb).collect();
                         for inst_id in insts {
                             let inst = func.insts[inst_id.index()];
-                            if !is_hoist_candidate(func, &inst) || loop_div_opt::skip_call_loop_hoist(func, module, &lp.blocks, &inst, loop_has_call, loop_has_hot_call) {
-                                continue;
-                            }
-                            if !all_operands_loop_invariant(func, &inst, &loop_blocks) {
-                                continue;
-                            }
+                            if !is_hoist_candidate(func, &inst) || loop_div_opt::skip_call_loop_hoist(func, module, &lp.blocks, &inst, loop_has_call, loop_has_hot_call) { continue; }
+                            if !all_operands_loop_invariant(func, &inst, &loop_blocks) { continue; }
 
                             let guaranteed = block_guaranteed_to_execute(&dom, lp, bb)
                                 && !has_trapping_or_diverging_before(
@@ -157,7 +154,7 @@ impl FunctionPass for LicmPass {
                                                     ptr_bytes,
                                                     effects,
                                                     &escapes,
-                                                    &param_safe,
+                                                    &loop_param_safe,
                                                     cfg.allow_uninit_memcpy_scalarize,
                                                 )
                                             }))
@@ -169,7 +166,7 @@ impl FunctionPass for LicmPass {
                                             effects,
                                             readonly_funcs,
                                             &escapes,
-                                            &param_safe,
+                                            &loop_param_safe,
                                             lp,
                                             inst_id,
                                             ptr_bytes,
@@ -3036,7 +3033,7 @@ fn load_is_loop_memory_invariant(
                         if matches!(
                             sum.alloc_kind,
                             Some(AllocatorKind::Alloc | AllocatorKind::AllocZeroed)
-                        ) && load_is_heap
+                        ) && (load_is_heap || load_safe_noalias_param)
                         {
                             continue;
                         }

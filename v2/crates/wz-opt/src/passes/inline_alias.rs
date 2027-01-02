@@ -992,13 +992,22 @@ fn has_tiny_entry_fast_ret(callee: &Function) -> bool {
                     if next_bb.index() >= callee.blocks.len() {
                         break;
                     }
-                    let mut it = callee.block_insts(next_bb);
-                    let Some(only) = it.next() else {
+                    let mut only: Option<wz_ir::InstId> = None;
+                    let mut too_many = false;
+                    for iid in callee.block_insts(next_bb) {
+                        let op = callee.insts[iid.index()].op;
+                        if matches!(op, Opcode::Phi | Opcode::ConstInt | Opcode::ConstZero) {
+                            continue;
+                        }
+                        if only.is_some() {
+                            too_many = true;
+                            break;
+                        }
+                        only = Some(iid);
+                    }
+                    let (false, Some(only)) = (too_many, only) else {
                         break;
                     };
-                    if it.next().is_some() {
-                        break;
-                    }
                     cur_last = callee.insts[only.index()];
                     reaches_ret = cur_last.op == Opcode::Return;
                     hops += 1;
@@ -1035,12 +1044,13 @@ pub(super) fn reads_fast_sret_result(
     }) && has_tiny_entry_fast_ret(callee)
 }
 
-/// Returns `true` for small call-free, loop-free, non-FP `#[inline]` leaf helpers
-/// (e.g. `core::hash::sip::u8to64_le` ~36 insts, or fast-return leaves like
-/// `encode_utf8_raw_unchecked` ~66 insts) so multi-caller penalties do not keep them
-/// out-of-line in `Tier::Default` callers.
+/// Returns a non-zero inline threshold override for small call-free, non-FP `#[inline]` leaf
+/// helpers (e.g. `core::hash::sip::u8to64_le` ~36 insts, fast-return leaves like
+/// `encode_utf8_raw_unchecked` ~66 insts, and zero-slot single-loop iterators/decoders with a
+/// tiny fast-return entry guard like `<url::parser::Input as Iterator>::next`) so multi-caller
+/// penalties do not keep them out-of-line.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn is_small_hint_pure_leaf(
+pub(super) fn small_hint_pure_leaf_threshold(
     callee: &Function,
     aggressive: bool,
     tier: crate::Tier,
@@ -1052,34 +1062,48 @@ pub(super) fn is_small_hint_pure_leaf(
     has_calls: bool,
     has_fp: bool,
     has_invoke_or_dealloc: bool,
-    callee_has_loop: bool,
+    callee_loop_count: u16,
     is_bloat: bool,
+    has_local_slot_arg: bool,
     has_const_int_arg: bool,
     callee_inst_count: usize,
     caller_non_cold_insts: usize,
-) -> bool {
+) -> u32 {
     if !(aggressive
         && tier != crate::Tier::Cold
         && !caller_cold
-        && !caller_rec
         && !same_scc
         && inline_hint
         && !is_drop_glue
         && !has_calls
         && !has_fp
         && !has_invoke_or_dealloc
-        && !callee_has_loop
-        && !is_bloat
-        && caller_non_cold_insts <= if has_tiny_entry_fast_ret(callee) { 1200 } else { 600 })
+        && !is_bloat)
     {
-        return false;
+        return 0;
     }
-    if callee_inst_count <= 48
-        && (tier == crate::Tier::Hot || has_const_int_arg || callee_inst_count <= 40)
+    if callee_loop_count == 0
+        && !caller_rec
+        && caller_non_cold_insts <= if has_tiny_entry_fast_ret(callee) { 1200 } else { 600 }
+        && ((callee_inst_count <= 48
+            && (tier == crate::Tier::Hot || has_const_int_arg || callee_inst_count <= 40))
+            || (callee_inst_count <= 72 && has_tiny_entry_fast_ret(callee)))
     {
-        return true;
+        return 360;
     }
-    callee_inst_count <= 72 && has_tiny_entry_fast_ret(callee)
+    // Zero-slot pure-leaf single-loop `#[inline]` iterators/decoders with a tiny entry
+    // fast-return guard (e.g. `url::parser::Input::next`): adds zero stack slots and zero
+    // calls, so safe even in recursive parsers and lets SROA keep cursors in registers.
+    if callee_loop_count <= 1
+        && callee.slots.is_empty()
+        && callee_inst_count <= 145
+        && (tier == crate::Tier::Hot || has_local_slot_arg)
+        && caller_non_cold_insts <= if tier == crate::Tier::Hot { 2800 } else { 1400 }
+        && has_tiny_entry_fast_ret(callee)
+    {
+        return 600;
+    }
+    0
 }
 
 /// Returns `true` when a tiny wrapper (`caller_non_cold_insts <= 80`) passes a constant

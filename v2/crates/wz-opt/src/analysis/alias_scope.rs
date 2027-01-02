@@ -847,6 +847,144 @@ pub(crate) fn unique_heap_cache_alloc(
     unique_alloc
 }
 
+/// Computes, for each local [`StackSlot`] in `func`, whether every use of any pointer
+/// derived from `AddrOfSlot(slot)` inside the predecessor-closed block set `blocks` is
+/// exclusively a non-volatile `Store(slot_ptr, _)` destination (never loaded, never
+/// passed to a call/asm, never stored as a value, never cast to int, and never merged
+/// through `Phi`/`Select`).
+///
+/// Storing a `NO_ALIAS` parameter into such a write-only slot (e.g. a Win64 SEH unwind
+/// drop-slot read only inside cold `CleanupPad` / post-loop exit blocks outside `blocks`)
+/// cannot create any alias readable anywhere inside `blocks`.
+pub(crate) fn compute_write_only_slots_in_blocks(
+    func: &Function,
+    blocks: &[BlockId],
+) -> Vec<bool> {
+    let n_slots = func.slots.len();
+    if n_slots == 0 {
+        return Vec::new();
+    }
+    let n_vals = func.values.len();
+    const UNSET: u32 = u32::MAX;
+    let mut slot_of = vec![UNSET; n_vals];
+    let mut tainted = vec![false; n_slots];
+    for &bb in blocks {
+        for iid in func.block_insts(bb) {
+            let inst = &func.insts[iid.index()];
+            if inst.op == Opcode::AddrOfSlot
+                && inst.result.is_valid()
+                && inst.result.index() < n_vals
+                && let Some(&s_raw) = func.inst_raw_operands(inst).first()
+            {
+                let si = SlotId::new(s_raw).index();
+                if si < n_slots {
+                    slot_of[inst.result.index()] = si as u32;
+                }
+            }
+        }
+    }
+    let mut converged = false;
+    for _ in 0..8 {
+        let mut changed = false;
+        for &bb in blocks {
+            for iid in func.block_insts(bb) {
+                let inst = &func.insts[iid.index()];
+                if !inst.result.is_valid()
+                    || inst.result.index() >= n_vals
+                    || slot_of[inst.result.index()] != UNSET
+                {
+                    continue;
+                }
+                let src = match inst.op {
+                    Opcode::PtrOffset => func.inst_raw_operands(inst).first().copied(),
+                    Opcode::Bitcast if func.value_type(inst.result) == Some(TypeId::PTR) => {
+                        func.inst_raw_operands(inst).first().copied()
+                    }
+                    _ => None,
+                };
+                if let Some(sr) = src {
+                    let sv = ValueId::new(sr);
+                    if sv.index() < n_vals && slot_of[sv.index()] != UNSET {
+                        slot_of[inst.result.index()] = slot_of[sv.index()];
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            converged = true;
+            break;
+        }
+    }
+    if !converged {
+        return vec![false; n_slots];
+    }
+    for &bb in blocks {
+        for iid in func.block_insts(bb) {
+            let inst = &func.insts[iid.index()];
+            if matches!(
+                inst.op,
+                Opcode::LifetimeStart | Opcode::LifetimeEnd | Opcode::AddrOfSlot
+            ) {
+                continue;
+            }
+            let ops = func.inst_raw_operands(inst);
+            let allowed_pos0 = match inst.op {
+                Opcode::PtrOffset => ops.len() >= 2,
+                Opcode::Bitcast => {
+                    func.value_type(inst.result) == Some(TypeId::PTR) && ops.len() == 1
+                }
+                Opcode::Store => {
+                    !inst.flags.contains(wz_ir::InstFlags::VOLATILE) && ops.len() >= 2
+                }
+                _ => false,
+            };
+            let mut pos = 0usize;
+            for_each_inst_value_use(func, inst, |v| {
+                let idx = pos;
+                pos += 1;
+                if v.is_valid() && v.index() < n_vals {
+                    let s = slot_of[v.index()];
+                    if s != UNSET {
+                        let ok = allowed_pos0
+                            && idx == 0
+                            && ops.first() == Some(&v.raw())
+                            && (inst.op == Opcode::Bitcast || ops.get(1) != Some(&v.raw()));
+                        if !ok {
+                            tainted[s as usize] = true;
+                        }
+                    }
+                }
+            });
+        }
+    }
+    tainted.into_iter().map(|t| !t).collect()
+}
+
+/// Returns `true` when `inst` is a non-volatile `Opcode::Store` writing into a local
+/// `StackSlot` proven write-only within the predecessor-closed block set `blocks`.
+pub(crate) fn store_to_write_only_slot(
+    func: &Function,
+    blocks: &[BlockId],
+    cache: &mut Option<Vec<bool>>,
+    inst: &wz_ir::Inst,
+) -> bool {
+    if inst.op != Opcode::Store
+        || inst.flags.contains(wz_ir::InstFlags::VOLATILE)
+        || func.slots.is_empty()
+    {
+        return false;
+    }
+    let Some(&dst_raw) = func.inst_raw_operands(inst).first() else {
+        return false;
+    };
+    let Some(slot) = crate::analysis::ptr_base_slot(func, ValueId::new(dst_raw)) else {
+        return false;
+    };
+    let write_only = cache.get_or_insert_with(|| compute_write_only_slots_in_blocks(func, blocks));
+    write_only.get(slot.index()).copied() == Some(true)
+}
+
 #[cfg(test)]
 #[path = "alias_scope_tests.rs"]
 mod tests;

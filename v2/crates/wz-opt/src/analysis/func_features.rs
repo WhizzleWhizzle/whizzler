@@ -574,7 +574,11 @@ fn prev_non_lifetime_is_call(func: &Function, term_id: wz_ir::InstId) -> bool {
     while cur.is_valid() && func.insts[cur.index()].op == Opcode::LifetimeEnd {
         cur = func.inst_links[cur.index()].prev;
     }
-    cur.is_valid() && func.insts[cur.index()].op == Opcode::Call
+    cur.is_valid()
+        && matches!(
+            func.insts[cur.index()].op,
+            Opcode::Call | Opcode::IndirectCall
+        )
 }
 
 #[inline]
@@ -665,7 +669,9 @@ pub(crate) fn can_skip_pass(
         }
         "tail_rec" => {
             if func.aux_calls.is_empty()
-                || (!feat.has(Opcode::Call) && !feat.has(Opcode::TailCall))
+                || (!feat.has(Opcode::Call)
+                    && !feat.has(Opcode::IndirectCall)
+                    && !feat.has(Opcode::TailCall))
             {
                 return true;
             }
@@ -1019,5 +1025,42 @@ pub(crate) fn can_skip_module_pass(
             })
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pipeline::{FunctionAnalysisCache, OptPipelineConfig};
+    use wz_ir::{CallingConv, ModuleBuilder, Signature};
+    use wz_target::TargetSpec;
+
+    #[test]
+    fn tail_rec_not_skipped_for_indirect_call_return() {
+        let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "wake_thunk",
+            vec![TypeId::PTR, TypeId::PTR],
+            vec![],
+            CallingConv::Rust,
+        );
+        let mut fb = mb.build_function(fid);
+        let bb = fb.create_block();
+        fb.switch_to_block(bb);
+        let fptr = fb.param(0);
+        let arg = fb.param(1);
+        let sig = Signature::new(vec![TypeId::PTR], vec![], CallingConv::Rust);
+        fb.indirect_call(fptr, sig, &[arg], None, None);
+        fb.ret(&[]);
+        fb.finish();
+        let module = mb.finish();
+        let func = module.defined_func(fid).unwrap();
+        let mut analyses = FunctionAnalysisCache::default();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        assert!(
+            !can_skip_pass("tail_rec", func, &mut analyses, true, &cfg),
+            "IndirectCall followed by Return must not be skipped by tail_rec fast-reject"
+        );
     }
 }
