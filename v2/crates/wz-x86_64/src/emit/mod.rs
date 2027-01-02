@@ -602,11 +602,14 @@ pub(crate) fn emit_function_detailed(
         }
     }
 
-    let mut emit_pos_of = vec![0usize; num_blocks];
-    for (pos, &bi) in emit_order.iter().enumerate() {
-        emit_pos_of[bi] = pos;
+    if cfg.format == ObjectFormat::Coff
+        && let Some((ret_bb, slow_bb)) = shrink_wrap
+    {
+        emit_order.retain(|&b| b != 0 && b != ret_bb as usize && b != slow_bb as usize);
+        emit_order.splice(0..0, [0, ret_bb as usize, slow_bb as usize]);
     }
-
+    let mut emit_pos_of = vec![0usize; num_blocks];
+    for (pos, &bi) in emit_order.iter().enumerate() { emit_pos_of[bi] = pos; }
     let has_lea_remat = vcode.lea_remat.iter().any(Option::is_some);
     let mut lea_tracker = has_lea_remat.then(|| LeaRematTracker::new(&alloc.spill_slots));
 
@@ -1111,35 +1114,21 @@ pub(crate) fn emit_function_detailed(
         .collect();
 
     // 4. Construct platform-specific unwind record (+ Itanium LSDA if invokes exist).
+    let sw_events: Vec<ShrinkWrapCfiEvent> = if shrink_wrap.is_some() {
+        pending_sw_cfi.into_iter().map(|ev| match ev {
+            PendingSwCfiEvent::PushGpr { label, reg } => ShrinkWrapCfiEvent::PushGpr { offset: assembled.label_offsets[label.0 as usize], reg },
+            PendingSwCfiEvent::AllocStack { label, size } => ShrinkWrapCfiEvent::AllocStack { offset: assembled.label_offsets[label.0 as usize], size },
+            PendingSwCfiEvent::EnterEntryState { label } => ShrinkWrapCfiEvent::EnterEntryState { offset: assembled.label_offsets[label.0 as usize] },
+            PendingSwCfiEvent::LeaveEntryState { label } => ShrinkWrapCfiEvent::LeaveEntryState { offset: assembled.label_offsets[label.0 as usize] },
+        }).collect()
+    } else { Vec::new() };
     let mut unwind = match cfg.format {
-        ObjectFormat::Coff => build_win64_unwind(frame, &prolog_events),
+        ObjectFormat::Coff => match shrink_wrap {
+            Some((_, slow_bb)) => crate::unwind::build_win64_unwind_shrink_wrapped(frame, block_offsets[slow_bb as usize], &sw_events),
+            None => build_win64_unwind(frame, &prolog_events),
+        },
         ObjectFormat::Elf | ObjectFormat::MachO => {
             if shrink_wrap.is_some() {
-                let sw_events: Vec<ShrinkWrapCfiEvent> = pending_sw_cfi
-                    .into_iter()
-                    .map(|ev| match ev {
-                        PendingSwCfiEvent::PushGpr { label, reg } => ShrinkWrapCfiEvent::PushGpr {
-                            offset: assembled.label_offsets[label.0 as usize],
-                            reg,
-                        },
-                        PendingSwCfiEvent::AllocStack { label, size } => {
-                            ShrinkWrapCfiEvent::AllocStack {
-                                offset: assembled.label_offsets[label.0 as usize],
-                                size,
-                            }
-                        }
-                        PendingSwCfiEvent::EnterEntryState { label } => {
-                            ShrinkWrapCfiEvent::EnterEntryState {
-                                offset: assembled.label_offsets[label.0 as usize],
-                            }
-                        }
-                        PendingSwCfiEvent::LeaveEntryState { label } => {
-                            ShrinkWrapCfiEvent::LeaveEntryState {
-                                offset: assembled.label_offsets[label.0 as usize],
-                            }
-                        }
-                    })
-                    .collect();
                 build_dwarf_cfi_shrink_wrapped(&frame.saved_gprs, &sw_events)
             } else {
                 build_dwarf_cfi_unwind(&prolog_events)

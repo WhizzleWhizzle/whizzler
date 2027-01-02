@@ -1138,24 +1138,10 @@ pub(crate) fn hash_opt_unwind(h: &mut blake3::Hasher, unwind: Option<&UnwindReco
             hash_opt_sym(h, *personality, self_id);
         }
         Some(UnwindRecord::Win64Unwind {
-            prolog_size,
-            frame_reg,
-            frame_offset,
-            codes,
-            handler,
-            eh_handler,
-            unwind_handler,
-            seh_func_info,
-            chained_parent,
+            begin_offset, prolog_size, frame_reg, frame_offset, codes, handler, eh_handler, unwind_handler, seh_func_info, chained_parent,
         }) => {
-            h.update(&[
-                3,
-                *prolog_size,
-                *frame_reg,
-                *frame_offset,
-                u8::from(*eh_handler),
-                u8::from(*unwind_handler),
-            ]);
+            h.update(&[3, *prolog_size, *frame_reg, *frame_offset, u8::from(*eh_handler), u8::from(*unwind_handler)]);
+            h.update(&begin_offset.to_le_bytes());
             hash_win64_codes(h, codes);
             hash_opt_sym(h, *handler, self_id);
             hash_msvc_seh(h, seh_func_info.as_ref(), self_id);

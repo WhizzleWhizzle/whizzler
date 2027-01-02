@@ -383,6 +383,7 @@ impl<'a> WzMonoBodyHook<'a> {
     ) -> Option<CachedUnwind> {
         match unwind {
             wz_obj::UnwindRecord::Win64Unwind {
+                begin_offset,
                 prolog_size,
                 frame_reg,
                 frame_offset,
@@ -407,6 +408,7 @@ impl<'a> WzMonoBodyHook<'a> {
                     Some(info) => Some(Self::extract_msvc_seh(info, classify)?),
                 };
                 Some(CachedUnwind::Win64 {
+                    begin_offset: *begin_offset,
                     prolog_size: *prolog_size,
                     frame_reg: *frame_reg,
                     frame_offset: *frame_offset,
@@ -926,6 +928,7 @@ impl<'a> WzMonoBodyHook<'a> {
     ) -> Option<wz_obj::UnwindRecord> {
         match unwind {
             CachedUnwind::Win64 {
+                begin_offset,
                 prolog_size,
                 frame_reg,
                 frame_offset,
@@ -950,6 +953,7 @@ impl<'a> WzMonoBodyHook<'a> {
                     Some(info) => Some(Self::rebuild_msvc_seh(info, resolve)?),
                 };
                 Some(wz_obj::UnwindRecord::Win64Unwind {
+                    begin_offset: *begin_offset,
                     prolog_size: *prolog_size,
                     frame_reg: *frame_reg,
                     frame_offset: *frame_offset,

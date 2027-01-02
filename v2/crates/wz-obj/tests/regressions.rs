@@ -271,7 +271,7 @@ fn defect_03_win64_chained_parent_icf_and_validation() {
     // Distinct function sorted first so subsequent `.xdata` offsets are strictly > 0.
     let mut first_fn = empty_fn(1, "aaa_first", Linkage::Global, vec![0xcc; 12], false);
     first_fn.unwind = Some(UnwindRecord::Win64Unwind {
-        prolog_size: 4,
+        begin_offset: 0, prolog_size: 4,
         frame_reg: 0,
         frame_offset: 0,
         codes: vec![Win64UnwindCode::AllocSmall {
@@ -290,7 +290,7 @@ fn defect_03_win64_chained_parent_icf_and_validation() {
     // and is referenced as a `chained_parent`.
     let parent_body = vec![0x90; 16];
     let parent_unwind = UnwindRecord::Win64Unwind {
-        prolog_size: 4,
+        begin_offset: 0, prolog_size: 4,
         frame_reg: 0,
         frame_offset: 0,
         codes: vec![Win64UnwindCode::AllocSmall {
@@ -313,7 +313,7 @@ fn defect_03_win64_chained_parent_icf_and_validation() {
 
     let mut child_fn = empty_fn(4, "child_funclet", Linkage::Local, vec![0xc3; 8], false);
     child_fn.unwind = Some(UnwindRecord::Win64Unwind {
-        prolog_size: 2,
+        begin_offset: 0, prolog_size: 2,
         frame_reg: 0,
         frame_offset: 0,
         codes: vec![Win64UnwindCode::PushNonVol {
@@ -429,7 +429,7 @@ fn defect_03_win64_chained_parent_icf_and_validation() {
         .push(empty_fn(1, "no_unw", Linkage::Global, vec![0xc3; 8], false));
     let mut c = empty_fn(2, "child", Linkage::Local, vec![0xc3; 8], false);
     c.unwind = Some(UnwindRecord::Win64Unwind {
-        prolog_size: 0,
+        begin_offset: 0, prolog_size: 0,
         frame_reg: 0,
         frame_offset: 0,
         codes: Vec::new(),
@@ -449,7 +449,7 @@ fn defect_03_win64_chained_parent_icf_and_validation() {
     let mut m = ObjectModule::new(target);
     let mut s = empty_fn(1, "self_chain", Linkage::Global, vec![0xc3; 8], false);
     s.unwind = Some(UnwindRecord::Win64Unwind {
-        prolog_size: 0,
+        begin_offset: 0, prolog_size: 0,
         frame_reg: 0,
         frame_offset: 0,
         codes: Vec::new(),
@@ -469,7 +469,7 @@ fn defect_03_win64_chained_parent_icf_and_validation() {
     let mut m = ObjectModule::new(target);
     let mut fa = empty_fn(1, "cyc_a", Linkage::Global, vec![0xc3; 8], false);
     fa.unwind = Some(UnwindRecord::Win64Unwind {
-        prolog_size: 0,
+        begin_offset: 0, prolog_size: 0,
         frame_reg: 0,
         frame_offset: 0,
         codes: Vec::new(),
@@ -481,7 +481,7 @@ fn defect_03_win64_chained_parent_icf_and_validation() {
     });
     let mut fb = empty_fn(2, "cyc_b", Linkage::Global, vec![0xc3; 8], false);
     fb.unwind = Some(UnwindRecord::Win64Unwind {
-        prolog_size: 0,
+        begin_offset: 0, prolog_size: 0,
         frame_reg: 0,
         frame_offset: 0,
         codes: Vec::new(),
@@ -502,7 +502,7 @@ fn defect_03_win64_chained_parent_icf_and_validation() {
     let mut m = ObjectModule::new(target);
     let mut fc = empty_fn(3, "root_c", Linkage::Global, vec![0xc3; 8], false);
     fc.unwind = Some(UnwindRecord::Win64Unwind {
-        prolog_size: 0,
+        begin_offset: 0, prolog_size: 0,
         frame_reg: 0,
         frame_offset: 0,
         codes: Vec::new(),
@@ -514,7 +514,7 @@ fn defect_03_win64_chained_parent_icf_and_validation() {
     });
     let mut fb = empty_fn(2, "mid_b", Linkage::Global, vec![0xc3; 8], false);
     fb.unwind = Some(UnwindRecord::Win64Unwind {
-        prolog_size: 0,
+        begin_offset: 0, prolog_size: 0,
         frame_reg: 0,
         frame_offset: 0,
         codes: Vec::new(),
@@ -526,7 +526,7 @@ fn defect_03_win64_chained_parent_icf_and_validation() {
     });
     let mut fa = empty_fn(1, "leaf_a", Linkage::Global, vec![0xc3; 8], false);
     fa.unwind = Some(UnwindRecord::Win64Unwind {
-        prolog_size: 0,
+        begin_offset: 0, prolog_size: 0,
         frame_reg: 0,
         frame_offset: 0,
         codes: Vec::new(),
@@ -1829,7 +1829,7 @@ fn win64_unwind_flags_respect_eh_and_uhandler_and_validate_handler() {
         .push(make_sym(10, "__C_specific_handler", Linkage::External, SymbolKind::Function));
     let mut f = empty_fn(1, "uhandler_only", Linkage::Global, vec![0xc3; 8], false);
     f.unwind = Some(UnwindRecord::Win64Unwind {
-        prolog_size: 4,
+        begin_offset: 0, prolog_size: 4,
         frame_reg: 0,
         frame_offset: 0,
         codes: vec![Win64UnwindCode::AllocSmall {
@@ -1861,7 +1861,7 @@ fn win64_unwind_flags_respect_eh_and_uhandler_and_validate_handler() {
         .push(make_sym(10, "__C_specific_handler", Linkage::External, SymbolKind::Function));
     let mut f2 = empty_fn(1, "missing_flags", Linkage::Global, vec![0xc3; 8], false);
     f2.unwind = Some(UnwindRecord::Win64Unwind {
-        prolog_size: 4,
+        begin_offset: 0, prolog_size: 4,
         frame_reg: 0,
         frame_offset: 0,
         codes: Vec::new(),
@@ -1881,7 +1881,7 @@ fn win64_unwind_flags_respect_eh_and_uhandler_and_validate_handler() {
     let mut m3 = ObjectModule::new(target);
     let mut f3 = empty_fn(1, "flag_no_handler", Linkage::Global, vec![0xc3; 8], false);
     f3.unwind = Some(UnwindRecord::Win64Unwind {
-        prolog_size: 4,
+        begin_offset: 0, prolog_size: 4,
         frame_reg: 0,
         frame_offset: 0,
         codes: Vec::new(),
@@ -1908,7 +1908,7 @@ fn win64_unwind_flags_respect_eh_and_uhandler_and_validate_handler() {
     m4.personality = Some(ObjSymbolId(10));
     let mut f4 = empty_fn(1, "seh_module_personality", Linkage::Global, vec![0xc3; 8], false);
     f4.unwind = Some(UnwindRecord::Win64Unwind {
-        prolog_size: 4,
+        begin_offset: 0, prolog_size: 4,
         frame_reg: 5,
         frame_offset: 0,
         codes: vec![Win64UnwindCode::AllocSmall {
@@ -1977,7 +1977,7 @@ fn coff_suffixed_text_sections_emit_matching_suffixed_pdata_sections() {
 
     let unwind_rec = || {
         Some(UnwindRecord::Win64Unwind {
-            prolog_size: 4,
+            begin_offset: 0, prolog_size: 4,
             frame_reg: 0,
             frame_offset: 0,
             codes: vec![Win64UnwindCode::AllocSmall {
@@ -2034,7 +2034,7 @@ fn coff_comdat_attaches_associative_unwind_and_preserves_tls_dollar_name() {
     let mut f = empty_fn(1, "weak_comdat_fn", Linkage::Weak, vec![0xc3; 8], false);
     f.comdat = Some("weak_comdat_fn".to_owned());
     f.unwind = Some(UnwindRecord::Win64Unwind {
-        prolog_size: 4,
+        begin_offset: 0, prolog_size: 4,
         frame_reg: 0,
         frame_offset: 0,
         codes: vec![Win64UnwindCode::AllocSmall {
@@ -2215,7 +2215,7 @@ fn coff_per_symbol_comdats_xdata_dedup_leaf_omission_seh_leader_and_drectve() {
 
     let same_plain_unwind = || {
         Some(UnwindRecord::Win64Unwind {
-            prolog_size: 4,
+            begin_offset: 0, prolog_size: 4,
             frame_reg: 0,
             frame_offset: 0,
             codes: vec![Win64UnwindCode::AllocSmall {
@@ -2240,7 +2240,7 @@ fn coff_per_symbol_comdats_xdata_dedup_leaf_omission_seh_leader_and_drectve() {
     // Frameless leaf function (should omit .pdata and .xdata completely).
     let mut leaf = empty_fn(3, "frameless_leaf", Linkage::Global, vec![0xc3; 4], false);
     leaf.unwind = Some(UnwindRecord::Win64Unwind {
-        prolog_size: 0,
+        begin_offset: 0, prolog_size: 0,
         frame_reg: 0,
         frame_offset: 0,
         codes: Vec::new(),
@@ -2258,7 +2258,7 @@ fn coff_per_symbol_comdats_xdata_dedup_leaf_omission_seh_leader_and_drectve() {
     catch.unwind = same_plain_unwind();
     let mut parent = empty_fn(6, "_RNv_parent", Linkage::Global, vec![0x90; 16], false);
     parent.unwind = Some(UnwindRecord::Win64Unwind {
-        prolog_size: 4,
+        begin_offset: 0, prolog_size: 4,
         frame_reg: 5,
         frame_offset: 0,
         codes: vec![Win64UnwindCode::AllocSmall {
