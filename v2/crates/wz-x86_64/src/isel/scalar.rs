@@ -2759,14 +2759,7 @@ pub(super) fn emit_scalar_icmp_flags(ctx: &mut LowerCtx<'_>, inst: Inst) -> Resu
     let raw_pred = ICmpPred::from_u16(inst.aux).ok_or_else(|| CodegenError::new("wz-x86_64: invalid ICmpPred".to_owned()))?;
     let mut pred = scalar_i1::canonicalize_icmp_pred(ty, raw_pred);
     let size = int_gpr_size(ty)?;
-    if ctx.const_imm32(rhs_v, ty).is_none() && ctx.const_imm32(lhs_v, ty).is_some() {
-        std::mem::swap(&mut lhs_v, &mut rhs_v);
-        pred = match pred {
-            ICmpPred::Slt => ICmpPred::Sgt, ICmpPred::Sle => ICmpPred::Sge, ICmpPred::Sgt => ICmpPred::Slt, ICmpPred::Sge => ICmpPred::Sle,
-            ICmpPred::Ult => ICmpPred::Ugt, ICmpPred::Ule => ICmpPred::Uge, ICmpPred::Ugt => ICmpPred::Ult, ICmpPred::Uge => ICmpPred::Ule,
-            other => other,
-        };
-    }
+    scalar_peep::maybe_swap_icmp_const_lhs(ctx, inst, ty, &mut lhs_v, &mut rhs_v, &mut pred);
     if let Some(cc) = fp_select::try_emit_folded_cmp_flags(ctx, lhs_v, rhs_v, ty, size, pred)? { return Ok(cc); }
     if let Some(cc) = fp_select::try_emit_icmp_zero_flags(ctx, lhs_v, rhs_v, ty, size, pred)? { return Ok(cc); }
     let lhs = ctx.val_reg(lhs_v)?;

@@ -1211,6 +1211,51 @@ pub(in super::super) fn try_fold_cross_block_ptr_offset_disp(
     )))
 }
 
+/// Swaps `ICmp(pred, imm32, rhs)` -> `ICmp(swapped, rhs, imm32)` when profitable.
+/// Skips the swap when `inst` feeds a fused same-block `Select` that also uses `lhs_v` as an
+/// arm (e.g. `max(0, x)` = `Select(ICmp(Sgt, 0, x), 0, x)`): `cmov` requires `lhs_v` in a
+/// register anyway, so keeping `cmp reg(0), x; cmovg x, reg(0)` preserves 2 loop uses
+/// (preventing regalloc eviction) and lets `0` use 3-byte `xor` before `cmp` instead of
+/// 6-byte `mov reg, 0` under live flags.
+pub(super) fn maybe_swap_icmp_const_lhs(
+    ctx: &LowerCtx<'_>,
+    inst: Inst,
+    ty: TypeId,
+    lhs_v: &mut ValueId,
+    rhs_v: &mut ValueId,
+    pred: &mut ICmpPred,
+) {
+    if ctx.const_imm32(*rhs_v, ty).is_some() || ctx.const_imm32(*lhs_v, ty).is_none() {
+        return;
+    }
+    if ctx.fused_select_conds.contains(&inst.result) {
+        for iid in ctx.func.block_insts(ctx.cur_ir_bb) {
+            let si = ctx.func.insts[iid.index()];
+            if si.op == Opcode::Select {
+                let sops = ctx.func.inst_raw_operands(&si);
+                if sops.len() >= 3
+                    && ValueId::new(sops[0]) == inst.result
+                    && (ValueId::new(sops[1]) == *lhs_v || ValueId::new(sops[2]) == *lhs_v)
+                {
+                    return;
+                }
+            }
+        }
+    }
+    std::mem::swap(lhs_v, rhs_v);
+    *pred = match *pred {
+        ICmpPred::Slt => ICmpPred::Sgt,
+        ICmpPred::Sle => ICmpPred::Sge,
+        ICmpPred::Sgt => ICmpPred::Slt,
+        ICmpPred::Sge => ICmpPred::Sle,
+        ICmpPred::Ult => ICmpPred::Ugt,
+        ICmpPred::Ule => ICmpPred::Uge,
+        ICmpPred::Ugt => ICmpPred::Ult,
+        ICmpPred::Uge => ICmpPred::Ule,
+        other => other,
+    };
+}
+
 /// Returns `true` when `v` (`I32`) is guaranteed already zero-extended in bits `32..63`,
 /// recursing up to `depth` through `Phi` (ignoring self-backedges) and `Select`.
 pub(super) fn producer_i32_zero_extended(ctx: &LowerCtx<'_>, v: ValueId, depth: u8) -> bool {
