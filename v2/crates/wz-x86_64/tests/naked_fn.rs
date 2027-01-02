@@ -144,6 +144,7 @@ fn naked_inline_asm_unreachable_emits_exact_bytes_across_all_targets() {
                     assert_eq!(
                         cf.unwind,
                         UnwindRecord::Win64Unwind {
+                            begin_offset: 0,
                             prolog_size: 0,
                             frame_reg: 0,
                             frame_offset: 0,

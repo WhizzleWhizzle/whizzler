@@ -1182,7 +1182,7 @@ fn coff64_x86_64_relocs_pdata_xdata_cxx_frame_handler3_and_codeview() {
             },
         ],
         unwind: Some(UnwindRecord::Win64Unwind {
-            prolog_size: 12,
+            begin_offset: 0, prolog_size: 12,
             frame_reg: 5, // RBP
             frame_offset: 0,
             codes: vec![
@@ -1277,7 +1277,7 @@ fn coff64_x86_64_relocs_pdata_xdata_cxx_frame_handler3_and_codeview() {
         align: 16,
         relocs: Vec::new(),
         unwind: Some(UnwindRecord::Win64Unwind {
-            prolog_size: 4,
+            begin_offset: 0, prolog_size: 4,
             frame_reg: 0,
             frame_offset: 0,
             codes: vec![Win64UnwindCode::AllocSmall {

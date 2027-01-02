@@ -91,6 +91,7 @@ fn is_frameless_win64_leaf(unwind: Option<&UnwindRecord>) -> bool {
     matches!(
         unwind,
         Some(UnwindRecord::Win64Unwind {
+            begin_offset: 0,
             prolog_size: 0,
             frame_reg: 0,
             frame_offset: 0,
@@ -1307,6 +1308,7 @@ fn emit_win64_unwind<B: CoffBackend>(
         let (prolog_size, frame_reg, frame_offset, codes, handler, eh_handler, unwind_handler, seh_func_info, gcc_lsda) =
             match func.unwind.as_ref() {
                 Some(UnwindRecord::Win64Unwind {
+                    begin_offset: _,
                     prolog_size,
                     frame_reg,
                     frame_offset,
@@ -1531,7 +1533,11 @@ fn emit_win64_unwind<B: CoffBackend>(
             get_or_create_pdata_section(obj, &mut pdata_secs, section_ids, text_name)
         };
         let entry_off = obj.append_section_data(pdata_sec, &[0u8; 12], 4);
-        obj.add_relocation(pdata_sec, entry_off, func_sym, addr32nb, 0)?;
+        let begin_off = match func.unwind.as_ref() {
+            Some(UnwindRecord::Win64Unwind { begin_offset, .. }) => *begin_offset,
+            _ => 0,
+        };
+        obj.add_relocation(pdata_sec, entry_off, func_sym, addr32nb, i64::from(begin_off))?;
         obj.add_relocation(pdata_sec, entry_off + 4, func_sym, addr32nb, func.bytes.len() as i64)?;
         obj.add_relocation(pdata_sec, entry_off + 8, xdata_sym, addr32nb, xdata_off as i64)?;
     }

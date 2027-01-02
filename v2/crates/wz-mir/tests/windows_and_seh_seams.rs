@@ -74,6 +74,7 @@ fn extra_functions_emit_win64_msvc_seh_parent_and_funclets_to_valid_coff() {
             align: 16,
             relocs: Vec::new(),
             unwind: Some(UnwindRecord::Win64Unwind {
+                begin_offset: 0,
                 prolog_size: 4,
                 frame_reg: 5,
                 frame_offset: 0,
@@ -134,6 +135,7 @@ fn extra_functions_emit_win64_msvc_seh_parent_and_funclets_to_valid_coff() {
             align: 16,
             relocs: Vec::new(),
             unwind: Some(UnwindRecord::Win64Unwind {
+                begin_offset: 0,
                 prolog_size: 4,
                 frame_reg: 0,
                 frame_offset: 0,
@@ -454,6 +456,7 @@ fn seh_funclet_without_chained_parent_attaches_to_weak_parent_comdat() {
             align: 16,
             relocs: Vec::new(),
             unwind: Some(UnwindRecord::Win64Unwind {
+                begin_offset: 0,
                 prolog_size: 4,
                 frame_reg: 5,
                 frame_offset: 0,
@@ -494,6 +497,7 @@ fn seh_funclet_without_chained_parent_attaches_to_weak_parent_comdat() {
             align: 16,
             relocs: Vec::new(),
             unwind: Some(UnwindRecord::Win64Unwind {
+                begin_offset: 0,
                 prolog_size: 4,
                 frame_reg: 0,
                 frame_offset: 0,

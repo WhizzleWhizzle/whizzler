@@ -3,7 +3,7 @@
 
 use super::{
     ByteEncoder, ByteReader, CachedMsvcHandlerType, CachedMsvcIpToStateEntry,
-    CachedMsvcSehFuncInfo, CachedMsvcTryBlockMapEntry, CachedMsvcUnwindMapEntry,
+    CachedMsvcSehFuncInfo, CachedMsvcTryBlockMapEntry, CachedMsvcUnwindMapEntry, CachedUnwind,
     CachedWin64UnwindCode, CachedWin64UnwindOp, RelocTarget, check_funclet_ref,
     decode_opt_reloc_target, decode_reloc_target, encode_opt_reloc_target, encode_reloc_target,
 };
@@ -399,6 +399,78 @@ pub(super) fn msvc_seh_refs_valid(
     })
 }
 
+pub(super) fn encode_win64_unwind(
+    enc: &mut ByteEncoder,
+    unwind: &CachedUnwind,
+) -> Result<(), String> {
+    let CachedUnwind::Win64 {
+        begin_offset,
+        prolog_size,
+        frame_reg,
+        frame_offset,
+        codes,
+        handler,
+        eh_handler,
+        unwind_handler,
+        seh_func_info,
+        chained_parent,
+    } = unwind
+    else {
+        return Err("expected CachedUnwind::Win64".to_owned());
+    };
+    if *begin_offset == 0 {
+        enc.u8(2);
+    } else {
+        enc.u8(7);
+        enc.u32(*begin_offset);
+    }
+    enc.u8(*prolog_size);
+    enc.u8(*frame_reg);
+    enc.u8(*frame_offset);
+    encode_win64_codes(enc, codes)?;
+    encode_opt_reloc_target(enc, handler)?;
+    enc.bool(*eh_handler);
+    enc.bool(*unwind_handler);
+    encode_opt_msvc_seh(enc, seh_func_info)?;
+    encode_opt_reloc_target(enc, chained_parent)?;
+    Ok(())
+}
+
+pub(super) fn decode_win64_unwind(
+    rd: &mut ByteReader<'_>,
+    funclet_count: usize,
+    has_begin_offset: bool,
+) -> Option<CachedUnwind> {
+    let begin_offset = if has_begin_offset { rd.read_u32()? } else { 0 };
+    let prolog_size = rd.read_u8()?;
+    let frame_reg = rd.read_u8()?;
+    let frame_offset = rd.read_u8()?;
+    let codes = decode_win64_codes(rd)?;
+    let handler = decode_opt_reloc_target(rd)?;
+    if !opt_target_valid(&handler, funclet_count) {
+        return None;
+    }
+    let eh_handler = rd.read_bool()?;
+    let unwind_handler = rd.read_bool()?;
+    let seh_func_info = decode_opt_msvc_seh(rd, funclet_count)?;
+    let chained_parent = decode_opt_reloc_target(rd)?;
+    if !opt_target_valid(&chained_parent, funclet_count) {
+        return None;
+    }
+    Some(CachedUnwind::Win64 {
+        begin_offset,
+        prolog_size,
+        frame_reg,
+        frame_offset,
+        codes,
+        handler,
+        eh_handler,
+        unwind_handler,
+        seh_func_info,
+        chained_parent,
+    })
+}
+
 pub(super) fn opt_target_valid(target: &Option<RelocTarget>, funclet_count: usize) -> bool {
     target
         .as_ref()
@@ -611,5 +683,30 @@ mod tests {
             outline_meta: None,
         };
         assert_eq!(roundtrip_body(&win64_gcc), win64_gcc);
+
+        let win64_sw = CachedMachineBody {
+            code_bytes: vec![0x85, 0xC9, 0x74, 0x01, 0xC3, 0x55, 0x5D, 0xC3],
+            align: 16,
+            relocs: Vec::new(),
+            unwind: CachedUnwind::Win64 {
+                begin_offset: 5,
+                prolog_size: 1,
+                frame_reg: 0,
+                frame_offset: 0,
+                codes: vec![CachedWin64UnwindCode {
+                    prolog_offset: 1,
+                    op: CachedWin64UnwindOp::PushNonVol(5),
+                }],
+                handler: None,
+                eh_handler: false,
+                unwind_handler: false,
+                seh_func_info: None,
+                chained_parent: None,
+            },
+            funclets: Vec::new(),
+            inst_offsets: Vec::new(),
+            outline_meta: None,
+        };
+        assert_eq!(roundtrip_body(&win64_sw), win64_sw);
     }
 }

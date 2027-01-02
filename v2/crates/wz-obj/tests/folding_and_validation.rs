@@ -634,7 +634,7 @@ fn fail_closed_validation_rejects_all_malformed_inputs_without_panicking() {
     let mut m = ObjectModule::new(elf_x64);
     let mut f = empty_fn(1, "bad_unw", Linkage::Global, vec![0xc3; 4], false);
     f.unwind = Some(UnwindRecord::Win64Unwind {
-        prolog_size: 4,
+        begin_offset: 0, prolog_size: 4,
         frame_reg: 0,
         frame_offset: 0,
         codes: Vec::new(),
@@ -653,7 +653,7 @@ fn fail_closed_validation_rejects_all_malformed_inputs_without_panicking() {
     let mut m = ObjectModule::new(win_x64);
     let mut f = empty_fn(1, "bad_seh", Linkage::Global, vec![0xc3; 4], false);
     f.unwind = Some(UnwindRecord::Win64Unwind {
-        prolog_size: 4,
+        begin_offset: 0, prolog_size: 4,
         frame_reg: 0,
         frame_offset: 0,
         codes: vec![Win64UnwindCode::AllocSmall {
@@ -675,7 +675,7 @@ fn fail_closed_validation_rejects_all_malformed_inputs_without_panicking() {
     let mut m = ObjectModule::new(win_x64);
     let mut f = empty_fn(1, "seh_no_handler", Linkage::Global, vec![0xc3; 4], false);
     f.unwind = Some(UnwindRecord::Win64Unwind {
-        prolog_size: 4,
+        begin_offset: 0, prolog_size: 4,
         frame_reg: 0,
         frame_offset: 0,
         codes: Vec::new(),

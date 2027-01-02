@@ -546,6 +546,7 @@ impl SehBuilder {
                     .unwrap_or(self.max_code_off)
                     .max(self.max_code_off);
                 Ok(Some(UnwindRecord::Win64Unwind {
+                    begin_offset: 0,
                     prolog_size,
                     frame_reg: self.frame_reg,
                     frame_offset: self.frame_offset,

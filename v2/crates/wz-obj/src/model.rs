@@ -1241,6 +1241,10 @@ pub enum UnwindRecord {
     },
     /// Windows x86-64 `.pdata` + `.xdata` unwind descriptor with optional chained info or MSVC SEH.
     Win64Unwind {
+        /// Byte offset from function entry where the `.pdata` `RUNTIME_FUNCTION` range begins
+        /// (`0` for standard functions; `> 0` for shrink-wrapped functions whose `[0..begin_offset)`
+        /// entry fast path is a frameless leaf).
+        begin_offset: u32,
         prolog_size: u8,
         frame_reg: u8,
         frame_offset: u8,
