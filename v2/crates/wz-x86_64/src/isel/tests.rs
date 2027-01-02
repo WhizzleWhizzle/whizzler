@@ -1313,3 +1313,52 @@ fn vec_insert_splat_f64_avoids_gpr_roundtrip_and_lane0_extract_coalesces() {
         .count();
     assert_eq!(setcc_cnt, 1, "materialized ICmp i1 must negate directly without redundant SetCc");
 }
+
+#[test]
+fn shift_count_peel_does_not_bypass_folded_sext_load() {
+    for opt in [wz_target::OptLevel::None, wz_target::OptLevel::Aggressive] {
+        let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
+        let mut m = Module::new(target);
+        let sig = Signature::new(
+            vec![TypeId::PTR, TypeId::I32],
+            vec![TypeId::I32],
+            CallingConv::SysV64,
+        );
+        let mut meta = FunctionMeta::new(target.features);
+        meta.opt_level = opt;
+        let fid = m.define_function("fdct_shift_peel", sig, Some(meta));
+        let f = m.defined_func_mut(fid).unwrap();
+        let (bb0, bb1, bb2) = (f.create_block(), f.create_block(), f.create_block());
+        let (ptr, val) = (f.params[0], f.params[1]);
+        let mut b = FunctionBuilder::new(f);
+        b.switch_to_block(bb0);
+        let c32 = b.const_int(TypeId::I64, 32);
+        let c31 = b.const_int(TypeId::I64, 31);
+        let loaded = b.load(ptr, TypeId::I32, 4);
+        let sext = b.cast(Opcode::SExt, loaded, TypeId::I64);
+        let ok = b.icmp(ICmpPred::Ult, sext, c32);
+        b.branch(ok, bb1, bb2);
+
+        b.switch_to_block(bb1);
+        let masked = b.binop(Opcode::And, InstFlags::NONE, sext, c31);
+        let tr = b.cast(Opcode::Trunc, masked, TypeId::I32);
+        let sh = b.binop(Opcode::Shl, InstFlags::NONE, val, tr);
+        b.ret(&[sh]);
+
+        b.switch_to_block(bb2);
+        b.ret(&[val]);
+
+        let lowered = lower_and_compile(&m);
+        assert!(
+            lowered.vcode.insts.iter().any(|mi| matches!(
+                mi.kind,
+                MKind::Load {
+                    size: GprSize::B32,
+                    signed: true,
+                    ..
+                }
+            )),
+            "expected Load+SExt to stay folded into movsxd while shift uses sext VReg"
+        );
+    }
+}

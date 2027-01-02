@@ -903,7 +903,6 @@ impl<'a> LowerCtx<'a> {
             self.live_select_flags = None; self.fp_cmp_mask_cache.clear();
             self.sdiv_pow2_adj_cache.clear();
             self.folded_cmp_loads.clear(); self.folded_fp_loads.clear();
-            self.folded_sext_loads.clear();
             self.folded_trunc_stores.clear();
             self.folded_rmw_mems.clear();
             self.folded_rmw_loads.clear();

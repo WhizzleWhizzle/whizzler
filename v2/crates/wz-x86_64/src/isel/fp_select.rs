@@ -1146,6 +1146,11 @@ pub(super) fn peel_shift_count(ctx: &LowerCtx<'_>, mut rhs_v: ValueId, size: Gpr
             _ => None,
         };
         if let Some(cand) = next
+            && !ctx.folded_sext_loads.contains(&cand)
+            && !ctx.folded_cmp_loads.contains(&cand)
+            && !ctx.folded_rmw_loads.contains(&cand)
+            && !ctx.folded_rmw_mems.contains_key(&cand)
+            && !ctx.folded_trunc_stores.contains(&cand)
             && matches!(ctx.val_reps.get(cand.index()), Some(ValRep::Single(_)))
         {
             rhs_v = cand;
