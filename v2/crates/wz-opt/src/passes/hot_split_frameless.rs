@@ -17,6 +17,8 @@ use crate::pipeline::{AnalysisCache, ModulePass, OptPipelineConfig, PreservedAna
 
 #[path = "hot_split_frameless_eh.rs"]
 mod eh;
+#[path = "hot_split_frameless_seh.rs"]
+mod seh;
 
 /// Late-O3 extraction of frameless fast paths.
 pub struct FramelessFastPathSplitPass;
@@ -1383,6 +1385,7 @@ fn try_frameless_fast_path_split(
                 }
             }
 
+            let mut pad_inst_map: FxHashMap<InstId, InstId> = FxHashMap::default();
             for &old_bb in &plan.reach {
                 let new_bb = block_map[&old_bb];
                 for iid in caller.block_insts(old_bb) {
@@ -1514,6 +1517,8 @@ fn try_frameless_fast_path_split(
                         | Opcode::Invoke
                         | Opcode::LandingPad
                         | Opcode::Resume
+                        | Opcode::CleanupPad
+                        | Opcode::CleanupRet
                         | Opcode::AtomicNotify
                         | Opcode::AtomicWait => eh::clone_special(
                             caller, &mut h, old_inst, new_res, &val_map, &block_map, &slot_map,
@@ -1599,11 +1604,15 @@ fn try_frameless_fast_path_split(
                         }
                     };
                     let actual = h.append_inst(new_bb, cloned);
+                    if old_inst.op == Opcode::CleanupPad {
+                        pad_inst_map.insert(iid, actual);
+                    }
                     if new_res.is_valid() {
                         h.values[new_res.index()].def = actual.raw();
                     }
                 }
             }
+            seh::clone_seh_regions(caller, &mut h, &plan.reach, &block_map, &pad_inst_map);
             h.recompute_cfg();
             h
         };

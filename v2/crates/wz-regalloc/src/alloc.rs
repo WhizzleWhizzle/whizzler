@@ -1252,7 +1252,31 @@ impl<'a> Allocator<'a> {
             }
         }
         let any_non_cold_span = last_non_cold_end_pt != 0;
-        if (!any_non_cold_req && any_non_cold_span) || (max_req_depth == 0 && max_span_depth > 0) {
+        if !any_non_cold_req && any_non_cold_span {
+            return false;
+        }
+        if max_req_depth == 0 && max_span_depth > 0 {
+            // If a straight-line value has >= 2 call-free non-cold uses before entering the
+            // first spanned loop (e.g. function parameters in `url::Parser::parse_host`),
+            // peel the pre-loop prefix so it stays in a caller-saved register instead of
+            // spilling and reloading repeatedly inside its own entry block.
+            if let Some(b_start) = first_deep_b {
+                let deep_start_pt = self.a.block_start_pt(b_start);
+                if inside(deep_start_pt)
+                    && calls.is_none_or(|(cf, _)| 2 * cf >= deep_start_pt)
+                {
+                    let pre_hot_uses = req
+                        .iter()
+                        .filter(|&&i| {
+                            2 * i < deep_start_pt
+                                && !self.a.cold[self.a.block_of_inst[i as usize] as usize]
+                        })
+                        .count();
+                    if pre_hot_uses >= 2 {
+                        return self.split_at(id, &[deep_start_pt]);
+                    }
+                }
+            }
             return false;
         }
         // Keep the call-free prefix together under pressure by peeling off sunk
@@ -1413,6 +1437,32 @@ impl<'a> Allocator<'a> {
         true
     }
 
+    /// Returns the highest-weight fixed-register hint whose reservation is actually owned by
+    /// one of `ranges` (prevents stale caller-saved entry-param hints from migrating onto
+    /// split loop fragments and overriding `self.group_reg[b.group]`).
+    fn fragment_hint(&self, ranges: &[VRange], fallback: Option<PReg>) -> Option<PReg> {
+        let mut best: Option<(u64, PReg)> = None;
+        for r in ranges {
+            let vi = &self.a.vregs[r.vreg as usize];
+            if let Some(h) = vi.hint
+                && overlapping(&self.res[h.index()], r.from, r.to)
+                    .any(|(_, _, owner)| owner == r.vreg)
+                && best.is_none_or(|(bw, _)| vi.hint_weight > bw)
+            {
+                best = Some((vi.hint_weight, h));
+            }
+        }
+        if let Some((_, h)) = best {
+            return Some(h);
+        }
+        fallback.filter(|&h| {
+            ranges.iter().any(|r| {
+                overlapping(&self.res[h.index()], r.from, r.to)
+                    .any(|(_, _, owner)| owner == r.vreg)
+            })
+        })
+    }
+
     /// Retires bundle `id` and queues `frags`, which cover the same ranges, in its place.
     pub(crate) fn replace_by_fragments(&mut self, id: u32, frags: Vec<Vec<VRange>>) {
         let (class, group, hint) = {
@@ -1421,12 +1471,13 @@ impl<'a> Allocator<'a> {
             (b.class, b.group, b.hint)
         };
         for f in frags {
+            let frag_hint = self.fragment_hint(&f, hint);
             let nid = self.bundles.len() as u32;
             self.bundles.push(Bundle {
                 ranges: f,
                 class,
                 group,
-                hint,
+                hint: frag_hint,
                 weight: 0,
                 len: 0,
                 minimal: false,

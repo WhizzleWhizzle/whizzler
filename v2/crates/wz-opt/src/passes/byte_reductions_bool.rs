@@ -33,8 +33,143 @@ pub(super) struct BoolByteReductionPlan {
     pred: BytePred,
 }
 
+/// Reduces a boolean `Select(cond, t, f)` where `t`/`f` are optional constants (`Some(true/false)`)
+/// or sub-predicates into a `BytePred`.
+fn fold_bool_select(
+    cond: BytePred,
+    t: Result<bool, BytePred>,
+    f: Result<bool, BytePred>,
+) -> Option<BytePred> {
+    match (t, f) {
+        (Ok(true), Ok(false)) => Some(cond),
+        (Ok(false), Ok(true)) => Some(BytePred::Not(Box::new(cond))),
+        (Ok(true), Err(fp)) => Some(BytePred::BinOp {
+            op: Opcode::Or,
+            lhs: Box::new(cond),
+            rhs: Box::new(fp),
+        }),
+        (Err(tp), Ok(false)) => Some(BytePred::BinOp {
+            op: Opcode::And,
+            lhs: Box::new(cond),
+            rhs: Box::new(tp),
+        }),
+        (Ok(false), Err(fp)) => Some(BytePred::BinOp {
+            op: Opcode::And,
+            lhs: Box::new(BytePred::Not(Box::new(cond))),
+            rhs: Box::new(fp),
+        }),
+        (Err(tp), Ok(true)) => Some(BytePred::BinOp {
+            op: Opcode::Or,
+            lhs: Box::new(BytePred::Not(Box::new(cond))),
+            rhs: Box::new(tp),
+        }),
+        (Err(tp), Err(fp)) => Some(BytePred::BinOp {
+            op: Opcode::Or,
+            lhs: Box::new(BytePred::BinOp {
+                op: Opcode::And,
+                lhs: Box::new(cond.clone()),
+                rhs: Box::new(tp),
+            }),
+            rhs: Box::new(BytePred::BinOp {
+                op: Opcode::And,
+                lhs: Box::new(BytePred::Not(Box::new(cond))),
+                rhs: Box::new(fp),
+            }),
+        }),
+        (Ok(_), Ok(_)) => None,
+    }
+}
+
+/// Matches a `{0, 1}`-valued `I8` boolean byte-predicate expression produced by Rust's `bool` ABI
+/// (`ZExt(I1 -> I8)`, `And`/`Or`/`Xor`, `Xor(_, 1)`, and `Select(I1, t, f)`).
+fn match_bool_byte_pred_i8(
+    func: &Function,
+    v: ValueId,
+    loaded_byte: ValueId,
+    body_bb: BlockId,
+    loop_blocks: &FxHashSet<BlockId>,
+    depth: u32,
+) -> Option<BytePred> {
+    if depth > 8 || func.value_type(v) != Some(TypeId::I8) {
+        return None;
+    }
+    let id = defining_inst_id(func, v)?;
+    if func.inst_links[id.index()].block != body_bb {
+        return None;
+    }
+    let inst = func.insts[id.index()];
+    let ops = func.inst_raw_operands(&inst);
+    match inst.op {
+        Opcode::ZExt if ops.len() == 1 => {
+            let src = ValueId::new(ops[0]);
+            if func.value_type(src) == Some(TypeId::I1) {
+                match_bool_byte_pred(func, src, loaded_byte, body_bb, loop_blocks, depth + 1)
+            } else {
+                None
+            }
+        }
+        Opcode::Xor if ops.len() >= 2 => {
+            let (a, b) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+            if const_int_of(func, b).is_some_and(|(c, _)| c == 1) {
+                let inner =
+                    match_bool_byte_pred_i8(func, a, loaded_byte, body_bb, loop_blocks, depth + 1)?;
+                return Some(BytePred::Not(Box::new(inner)));
+            }
+            if const_int_of(func, a).is_some_and(|(c, _)| c == 1) {
+                let inner =
+                    match_bool_byte_pred_i8(func, b, loaded_byte, body_bb, loop_blocks, depth + 1)?;
+                return Some(BytePred::Not(Box::new(inner)));
+            }
+            let lhs =
+                match_bool_byte_pred_i8(func, a, loaded_byte, body_bb, loop_blocks, depth + 1)?;
+            let rhs =
+                match_bool_byte_pred_i8(func, b, loaded_byte, body_bb, loop_blocks, depth + 1)?;
+            Some(BytePred::BinOp {
+                op: Opcode::Xor,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            })
+        }
+        Opcode::And | Opcode::Or if ops.len() >= 2 => {
+            let (a, b) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+            let lhs =
+                match_bool_byte_pred_i8(func, a, loaded_byte, body_bb, loop_blocks, depth + 1)?;
+            let rhs =
+                match_bool_byte_pred_i8(func, b, loaded_byte, body_bb, loop_blocks, depth + 1)?;
+            Some(BytePred::BinOp {
+                op: inst.op,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            })
+        }
+        Opcode::Select if ops.len() >= 3 => {
+            let cond = match_bool_byte_pred(
+                func,
+                ValueId::new(ops[0]),
+                loaded_byte,
+                body_bb,
+                loop_blocks,
+                depth + 1,
+            )?;
+            let arm = |val: ValueId| -> Option<Result<bool, BytePred>> {
+                if let Some((c, _)) = const_int_of(func, val) {
+                    return match c {
+                        0 => Some(Ok(false)),
+                        1 => Some(Ok(true)),
+                        _ => None,
+                    };
+                }
+                match_bool_byte_pred_i8(func, val, loaded_byte, body_bb, loop_blocks, depth + 1)
+                    .map(Err)
+            };
+            fold_bool_select(cond, arm(ValueId::new(ops[1]))?, arm(ValueId::new(ops[2]))?)
+        }
+        _ => None,
+    }
+}
+
 /// Extends `match_byte_pred` with widened range checks (`(zext(b) - c1) <pred> c2`
-/// where `c1 + c2 <= 255`) and `Xor(pred, true)` negation (`b != 9` lowered as `!(b == 9)`).
+/// where `c1 + c2 <= 255`), `Select`, `Trunc(I8 -> I1)`, and `Xor(pred, true)` negation.
 fn match_bool_byte_pred(
     func: &Function,
     v: ValueId,
@@ -53,6 +188,35 @@ fn match_bool_byte_pred(
     let inst = func.insts[id.index()];
     let ops = func.inst_raw_operands(&inst);
     match inst.op {
+        Opcode::Trunc if ops.len() == 1 => match_bool_byte_pred_i8(
+            func,
+            ValueId::new(ops[0]),
+            loaded_byte,
+            body_bb,
+            loop_blocks,
+            depth + 1,
+        ),
+        Opcode::Select if ops.len() >= 3 => {
+            let cond = match_bool_byte_pred(
+                func,
+                ValueId::new(ops[0]),
+                loaded_byte,
+                body_bb,
+                loop_blocks,
+                depth + 1,
+            )?;
+            let arm = |val: ValueId| -> Option<Result<bool, BytePred>> {
+                if let Some((c, _)) = const_int_of(func, val) {
+                    return match c & 1 {
+                        0 => Some(Ok(false)),
+                        _ => Some(Ok(true)),
+                    };
+                }
+                match_bool_byte_pred(func, val, loaded_byte, body_bb, loop_blocks, depth + 1)
+                    .map(Err)
+            };
+            fold_bool_select(cond, arm(ValueId::new(ops[1]))?, arm(ValueId::new(ops[2]))?)
+        }
         Opcode::Not if ops.len() == 1 => {
             let inner = match_bool_byte_pred(
                 func,
@@ -237,27 +401,13 @@ fn match_bool_reduction_kind(
     } else {
         return None;
     };
-    let cond = if acc_ty == TypeId::I1 {
-        rhs
+    let pred = if acc_ty == TypeId::I1 {
+        match_bool_byte_pred(func, rhs, loaded_byte, body_bb, loop_blocks, 0)?
     } else if acc_ty == TypeId::I8 {
-        let rid = defining_inst_id(func, rhs)?;
-        if func.inst_links[rid.index()].block != body_bb {
-            return None;
-        }
-        let rinst = func.insts[rid.index()];
-        let rops = func.inst_raw_operands(&rinst);
-        if rinst.op == Opcode::ZExt
-            && rops.len() == 1
-            && func.value_type(ValueId::new(rops[0])) == Some(TypeId::I1)
-        {
-            ValueId::new(rops[0])
-        } else {
-            return None;
-        }
+        match_bool_byte_pred_i8(func, rhs, loaded_byte, body_bb, loop_blocks, 0)?
     } else {
         return None;
     };
-    let pred = match_bool_byte_pred(func, cond, loaded_byte, body_bb, loop_blocks, 0)?;
     Some((op, pred))
 }
 
@@ -824,6 +974,104 @@ mod tests {
                 run(&m, off, len),
                 "mismatch at off={off}, len={len}"
             );
+        }
+    }
+
+    #[test]
+    fn vectorizes_i8_bool_abi_and_zext_or_reduction_with_parity() {
+        let mut buf = b"lang=en; session=1001; tenant=3\tvalid-ascii-bytes!".to_vec();
+        buf.push(0x7F);
+        buf.extend_from_slice(b"tail-0123456789abcdef");
+        let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let data_id = mb.add_data("hdr_i8", 1, DataSection::Rodata, buf.clone());
+        let kernel = mb.declare_function(
+            "header_has_invalid_i8",
+            vec![TypeId::PTR, TypeId::I64],
+            vec![TypeId::I8],
+            CallingConv::Rust,
+        );
+        let driver = mb.declare_function(
+            "driver_i8",
+            vec![TypeId::I64, TypeId::I64],
+            vec![TypeId::I8],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(kernel);
+            let (base, len) = (fb.param(0), fb.param(1));
+            let entry = fb.create_block();
+            let hdr = fb.create_block();
+            let body = fb.create_block();
+            let exit = fb.create_block();
+
+            fb.switch_to_block(entry);
+            let end = fb.ptr_offset(base, len);
+            let z0 = fb.const_int(TypeId::I8, 0);
+            fb.jump(hdr);
+
+            fb.switch_to_block(hdr);
+            let (p_id, p) = fb.phi(TypeId::PTR, &[(entry, base)]);
+            let (acc_id, acc) = fb.phi(TypeId::I8, &[(entry, z0)]);
+            let done = fb.icmp(ICmpPred::Eq, p, end);
+            fb.branch(done, exit, body);
+
+            fb.switch_to_block(body);
+            let b = fb.load(p, TypeId::I8, 1);
+            let b32 = fb.cast(Opcode::ZExt, b, TypeId::I32);
+            let c32 = fb.const_int(TypeId::I32, 32);
+            let c94 = fb.const_int(TypeId::I32, 94);
+            let d = fb.sub(b32, c32);
+            let out_rng = fb.icmp(ICmpPred::Ugt, d, c94);
+            let out_i8 = fb.cast(Opcode::ZExt, out_rng, TypeId::I8);
+            let c9 = fb.const_int(TypeId::I8, 9);
+            let ne_tab = fb.icmp(ICmpPred::Ne, b, c9);
+            let ne_i8 = fb.cast(Opcode::ZExt, ne_tab, TypeId::I8);
+            let bad = fb.binop(Opcode::And, InstFlags::NONE, out_i8, ne_i8);
+            let acc_next = fb.binop(Opcode::Or, InstFlags::NONE, acc, bad);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let p_next = fb.ptr_offset(p, c1);
+            fb.add_phi_incoming(p_id, body, p_next);
+            fb.add_phi_incoming(acc_id, body, acc_next);
+            fb.jump(hdr);
+
+            fb.switch_to_block(exit);
+            fb.ret(&[acc]);
+            fb.finish();
+        }
+        {
+            let mut fb = mb.build_function(driver);
+            let (off, len) = (fb.param(0), fb.param(1));
+            let entry = fb.create_block();
+            fb.switch_to_block(entry);
+            let base = fb.addr_of_data(data_id);
+            let p = fb.ptr_offset(base, off);
+            let r = fb.call(kernel, &[p, len], TypeId::I8, None, None).unwrap();
+            fb.ret(&[r]);
+            fb.finish();
+        }
+        let mut m = mb.finish();
+        let orig = m.clone();
+        let mut pipe = OptPipeline::empty(OptPipelineConfig::for_level(OptLevel::Aggressive, target));
+        pipe.add_function_pass(ByteReductionsPass);
+        pipe.run_module(&mut m, None).unwrap();
+        verify_module(&m).unwrap();
+        assert!(
+            m.functions[0].blocks.iter().enumerate().any(|(bi, _)| m.functions[0]
+                .block_insts(BlockId::from_usize(bi))
+                .any(|i| m.functions[0].insts[i.index()].op == Opcode::VecMovemask)),
+            "I8 bool-ABI And(ZExt(I1), ZExt(I1)) OR-reduction must vectorize"
+        );
+        for (off, len) in [(0, 0), (0, 15), (0, 16), (0, 50), (0, 51), (35, 16), (0, buf.len() as i64)] {
+            let r0 = Interpreter::new(&orig, InterpConfig::default())
+                .run(driver, &[InterpValue::i64(off), InterpValue::i64(len)])
+                .unwrap()
+                .status;
+            let r1 = Interpreter::new(&m, InterpConfig::default())
+                .run(driver, &[InterpValue::i64(off), InterpValue::i64(len)])
+                .unwrap()
+                .status;
+            assert_eq!(r0, r1, "mismatch at off={off}, len={len}");
         }
     }
 }

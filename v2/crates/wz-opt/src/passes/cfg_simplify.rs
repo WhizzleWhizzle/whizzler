@@ -422,7 +422,7 @@ impl FunctionPass for CfgSimplifyPass {
                             && super::cfg_switch_thread::thread_phi_merge_switches(
                                 func, &mut shared_cfg, &mut shared_dom, &mut shared_val_uses,
                             ))
-                        || (flags.has_switch
+                        || ((flags.has_switch || flags.has_non_const_branch)
                             && super::cfg_load_thread::thread_const_store_switches(
                                 func, &mut shared_cfg, &mut shared_dom, &mut shared_val_uses,
                             ))

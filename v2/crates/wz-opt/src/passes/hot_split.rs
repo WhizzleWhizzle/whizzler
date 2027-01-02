@@ -266,17 +266,12 @@ fn func_passes_fast_gate(func: &Function) -> bool {
     {
         return false;
     }
-    if func.regions.iter().any(|r| matches!(r.kind, RegionKind::EhScope { is_funclet: true, .. })) { return false; }
-
     let mut live_insts = 0usize;
     for bi in 0..func.blocks.len() {
         for iid in func.block_insts(BlockId::from_usize(bi)) {
             live_insts += 1;
             let inst = func.insts[iid.index()];
-            let is_seh = matches!(inst.op, Opcode::CatchSwitch | Opcode::CatchPad | Opcode::CleanupPad | Opcode::CatchRet | Opcode::CleanupRet | Opcode::InlineAsmBr);
-            let has_funclet = matches!(inst.op, Opcode::Call | Opcode::IndirectCall | Opcode::TailCall | Opcode::Invoke)
-                && func.aux_calls.get(inst.aux as usize).is_some_and(|cd| cd.funclet.is_some());
-            if is_seh || has_funclet {
+            if matches!(inst.op, Opcode::CatchSwitch | Opcode::CatchPad | Opcode::CatchRet | Opcode::InlineAsmBr) {
                 return false;
             }
         }
@@ -439,6 +434,7 @@ struct FnPrecomp {
     slot_dyn_offset_blocks: Vec<Vec<BlockId>>,
     /// Per-block flag: block directly calls a cold/noreturn/growth slow-path callee.
     block_has_cold_call: Vec<bool>,
+    block_in_eh_pad: Vec<bool>,
     /// Values used in unreachable blocks (empty when all blocks are reachable).
     unreachable_used_vals: FxHashSet<ValueId>,
     /// Bottom-up dominator-subtree aggregates (indexed by `BlockId::index()`).
@@ -674,6 +670,7 @@ impl FnPrecomp {
             slot_ls_first_blocks,
             slot_dyn_offset_blocks,
             block_has_cold_call,
+            block_in_eh_pad,
             unreachable_used_vals,
             subtree_insts,
             subtree_substantive,
@@ -830,7 +827,7 @@ fn evaluate_candidate(func: &Function, pre: &FnPrecomp, entry_bb: BlockId) -> Op
     let mut outside_preds: Vec<BlockId> = Vec::new();
     for &b in &region_blocks {
         for &p in pre.cfg.preds(b) {
-            if !pre.cfg.is_reachable(p) {
+            if !pre.cfg.is_reachable(p) || pre.block_in_eh_pad[p.index()] {
                 return None;
             }
             if !in_region[p.index()] {

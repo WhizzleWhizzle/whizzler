@@ -1845,3 +1845,101 @@ fn network_update_pattern_splits_fallback_with_dyn_indexed_slots_and_preserves_f
         }
     }
 }
+
+#[test]
+fn hot_split_outlines_cold_arm_in_win64_seh_cleanup_pad_func() {
+    let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+    let cfg_o3 = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+    let mut mb = ModuleBuilder::new(target);
+    let personality = mb.declare_extern(
+        "__CxxFrameHandler3",
+        Signature::new(vec![], vec![TypeId::I32], CallingConv::C),
+    );
+    let may_unwind = mb.declare_extern(
+        "may_unwind",
+        Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::Rust),
+    );
+    let drop_fn = mb.declare_extern(
+        "drop_local",
+        Signature::new(vec![TypeId::PTR], vec![], CallingConv::Rust),
+    );
+    let grow_cold = mb.declare_extern(
+        "alloc_raw_vec_grow_one",
+        Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::Rust),
+    );
+    let sig = Signature::new(vec![TypeId::I64, TypeId::I64], vec![TypeId::I64], CallingConv::Rust);
+    let fid = mb.declare_function_sig("win64_seh_hot_split", sig);
+    let (pad_iid, pad_bb, cold_bb_id);
+    {
+        let mut fb = mb.build_function(fid);
+        let [entry, cold_bb, cont_bb, done_bb, cleanup_bb] = std::array::from_fn(|_| fb.create_block());
+        pad_bb = cleanup_bb;
+        cold_bb_id = cold_bb;
+        let (x, flag) = (fb.param(0), fb.param(1));
+
+        fb.switch_to_block(entry);
+        let slot = fb.create_slot(8, 8);
+        let saddr = fb.addr_of_slot(slot);
+        fb.store(saddr, x, 8);
+        let zero = fb.const_int(TypeId::I64, 0);
+        let one = fb.const_int(TypeId::I64, 1);
+        let hot_sum = emit_arith_chain(&mut fb, x, one, 20);
+        let is_cold = fb.icmp(ICmpPred::Ne, flag, zero);
+        fb.set_branch_weight(entry, 1, 1000);
+        fb.branch(is_cold, cold_bb, cont_bb);
+
+        // Cold non-EH region outside any CleanupPad: eligible for HotFastPathSplitPass.
+        fb.switch_to_block(cold_bb);
+        let c1 = emit_arith_chain(&mut fb, hot_sum, one, 20);
+        let c2 = fb.call(grow_cold, &[c1], TypeId::I64, None, None).unwrap();
+        let c3 = emit_arith_chain(&mut fb, c2, one, 10);
+        fb.jump(done_bb);
+
+        // Normal path has an Invoke unwinding into Win64 SEH CleanupPad.
+        fb.switch_to_block(cont_bb);
+        let (_, inv) = fb.invoke(may_unwind, &[hot_sum], TypeId::I64, done_bb, cleanup_bb, None, None);
+        let inv = inv.unwrap();
+
+        fb.switch_to_block(done_bb);
+        let (_, res) = fb.phi(TypeId::I64, &[(cold_bb, c3), (cont_bb, inv)]);
+        fb.ret(&[res]);
+
+        fb.switch_to_block(cleanup_bb);
+        let (piid, tok) = fb.cleanup_pad(None, &[]);
+        pad_iid = piid;
+        fb.call(drop_fn, &[saddr], TypeId::VOID, None, Some(tok));
+        fb.cleanup_ret(tok, None);
+    }
+    {
+        let f = mb.module_mut().defined_func_mut(fid).unwrap();
+        f.meta.personality = Some(personality);
+        f.blocks[cold_bb_id.index()].cold = true;
+        let rid = wz_ir::RegionId::new(0);
+        f.regions.push(wz_ir::Region {
+            id: rid,
+            parent: wz_ir::RegionId::INVALID,
+            kind: wz_ir::RegionKind::EhScope {
+                pad_inst: pad_iid,
+                is_funclet: true,
+            },
+        });
+        f.blocks[pad_bb.index()].region = rid;
+    }
+    let mut module = mb.finish();
+    verify_module(&module).unwrap();
+
+    let mut cache = AnalysisCache::new();
+    let pres = HotFastPathSplitPass
+        .run(&mut module, &cfg_o3, &mut cache, None)
+        .unwrap();
+    assert_eq!(pres, crate::pipeline::PreservedAnalyses::NONE);
+    verify_module(&module).unwrap();
+    super::verify_cold_fragment_invariants(&module).unwrap();
+
+    let decoded = wz_ir::decode_module(&wz_ir::encode_module(&module)).unwrap();
+    verify_module(&decoded).unwrap();
+    assert_eq!(decoded.functions.len(), 2, "expected cold arm outlined from Win64 SEH function");
+    let caller = decoded.defined_func(fid).unwrap();
+    assert_eq!(caller.meta.personality, Some(personality));
+    assert_eq!(caller.regions.len(), 1, "caller CleanupPad EhScope must stay intact");
+}

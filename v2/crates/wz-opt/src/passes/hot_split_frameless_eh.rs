@@ -29,6 +29,8 @@ fn is_hard_slow_boundary(op: Opcode) -> bool {
             | Opcode::Invoke
             | Opcode::LandingPad
             | Opcode::Resume
+            | Opcode::CleanupPad
+            | Opcode::CleanupRet
     )
 }
 
@@ -236,15 +238,11 @@ pub(super) fn scan_candidate(module: &Module, f: &Function) -> Option<Candidate>
             match inst.op {
                 Opcode::CatchSwitch
                 | Opcode::CatchPad
-                | Opcode::CleanupPad
                 | Opcode::CatchRet
-                | Opcode::CleanupRet
                 | Opcode::InlineAsm
                 | Opcode::InlineAsmBr
                 | Opcode::SveOp => return None,
-                Opcode::Call | Opcode::TailCall | Opcode::Invoke | Opcode::IndirectCall
-                    if f.aux_calls.get(inst.aux as usize)?.funclet.is_some() =>
-                {
+                Opcode::TailCall if f.aux_calls.get(inst.aux as usize)?.funclet.is_some() => {
                     return None;
                 }
                 _ => {}
@@ -678,7 +676,7 @@ pub(super) fn analyze_region(
                     }
                     needs_personality = true;
                 }
-                Opcode::Resume => needs_personality = true,
+                Opcode::Resume | Opcode::CleanupPad | Opcode::CleanupRet => needs_personality = true,
                 Opcode::TailCall => tail_bbs.push(bb),
                 _ => {}
             }
@@ -851,13 +849,27 @@ pub(super) fn clone_special(
             // For indirect calls the callee pointer is the first SSA operand.
             words.extend(args.iter().copied().map(value));
             aux = h.aux_calls.len() as u16;
-            h.aux_calls.push(caller.aux_calls[old.aux as usize].clone());
+            let mut cd = caller.aux_calls[old.aux as usize].clone();
+            cd.funclet = cd.funclet.map(|tok| values[&tok]);
+            h.aux_calls.push(cd);
             h.push_operands(&words)
         }
         Opcode::LandingPad => {
             aux = h.aux_eh.len() as u16;
             h.aux_eh.push(caller.aux_eh[old.aux as usize].clone());
             (0, 0)
+        }
+        Opcode::CleanupPad => {
+            let words: Vec<u32> = ops.iter().copied().map(value).collect();
+            h.push_operands(&words)
+        }
+        Opcode::CleanupRet => {
+            let tok = value(ops[0]);
+            if old.flags.contains(InstFlags::HAS_UNWIND_DEST) {
+                h.push_operands(&[tok, blocks[&BlockId::new(ops[1])].raw()])
+            } else {
+                h.push_operands(&[tok])
+            }
         }
         Opcode::Resume => h.push_operands(&[value(ops[0])]),
         Opcode::AtomicNotify => h.push_operands(&[value(ops[0]), value(ops[1]), ops[2]]),
@@ -1478,11 +1490,14 @@ mod tests {
     }
 
     #[test]
-    fn hot_slot_and_seh_rejected() {
+    fn hot_slot_rejected_and_seh_cleanup_splits() {
         let (hot, _) = small(true);
-        let (seh, _, _) = park(false, true);
-        for m in [hot, seh] {
-            assert_eq!(optimize(&m), m);
+        assert_eq!(optimize(&hot), hot);
+        let (seh, seh_id, _) = park(false, true);
+        let opt = optimize(&seh);
+        assert_frameless(opt.defined_func(seh_id).unwrap(), 1);
+        for state in [0, 1, 2] {
+            assert_eq!(run_park(&seh, seh_id, state), run_park(&opt, seh_id, state));
         }
     }
 

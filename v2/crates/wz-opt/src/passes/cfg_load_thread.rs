@@ -11,7 +11,7 @@
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use wz_ir::{
-    BlockId, ConstData, Function, Inst, InstFlags, InstId, Opcode, ValueFlags, ValueId,
+    BlockId, ConstData, Function, ICmpPred, Inst, InstFlags, InstId, Opcode, ValueFlags, ValueId,
 };
 
 use crate::analysis::{CfgInfo, DomTree, PtrDecomp, decompose_ptr};
@@ -37,7 +37,7 @@ pub(super) fn thread_const_store_switches(
         return false;
     }
 
-    // Cheap O(B) pre-scan: locate Phi-free, non-cold `Switch` blocks with a single integer `Load`.
+    // Cheap O(B) pre-scan: locate Phi-free, non-cold `Switch`/`Branch` blocks with a single integer `Load`.
     let mut candidates: Vec<(BlockId, InstId)> = Vec::new();
     for mi in 1..num_blocks {
         if func.blocks[mi].cold {
@@ -48,8 +48,26 @@ pub(super) fn thread_const_store_switches(
         if first.is_invalid() || last.is_invalid() {
             continue;
         }
-        if func.insts[last.index()].op != Opcode::Switch {
-            continue;
+        let last_inst = func.insts[last.index()];
+        match last_inst.op {
+            Opcode::Switch => {}
+            Opcode::Branch => {
+                let tops = func.inst_raw_operands(&last_inst);
+                if tops.len() < 3 || tops[1] == tops[2] {
+                    continue;
+                }
+                let cond = ValueId::new(tops[0]);
+                let Some(cm) = func.value_meta(cond) else {
+                    continue;
+                };
+                if cm.flags.contains(ValueFlags::IS_PARAM)
+                    || func.inst_links.get(cm.def as usize).map(|l| l.block)
+                        != Some(BlockId::from_usize(mi))
+                {
+                    continue;
+                }
+            }
+            _ => continue,
         }
         if func.insts[first.index()].op == Opcode::Phi {
             continue;
@@ -82,7 +100,7 @@ pub(super) fn thread_const_store_switches(
                         ok = false;
                         break;
                     };
-                    if bits == 0 || bits > 64 || bits % 8 != 0 {
+                    if bits == 0 || bits > 64 || (bits != 1 && bits % 8 != 0) {
                         ok = false;
                         break;
                     }
@@ -105,6 +123,7 @@ pub(super) fn thread_const_store_switches(
                 | Opcode::LShr
                 | Opcode::Add
                 | Opcode::Sub
+                | Opcode::ICmp
                 | Opcode::LifetimeStart
                 | Opcode::LifetimeEnd => {}
                 _ => {
@@ -142,26 +161,51 @@ pub(super) fn thread_const_store_switches(
         let m_last = func.blocks[mi].last_inst;
         let m_term = func.insts[m_last.index()];
         let m_ops = func.inst_raw_operands(&m_term);
-        if m_ops.len() < 2 {
-            continue;
+        let m_region = func.blocks[mi].region;
+        enum TermDispatch {
+            Switch { scrut: ValueId, default_bb: BlockId, sw_aux: usize },
+            Branch { cond: ValueId, t_bb: BlockId, f_bb: BlockId },
         }
-        let scrut = ValueId::new(m_ops[0]);
-        let default_bb = BlockId::new(m_ops[1]);
-        let sw_aux = m_term.aux as usize;
-        let Some(sw_data) = func.aux_switches.get(sw_aux) else {
-            continue;
-        };
         let mut all_tgts: FxHashSet<BlockId> = FxHashSet::default();
-        all_tgts.insert(default_bb);
-        for &(_, tb) in &sw_data.cases {
-            all_tgts.insert(tb);
-        }
+        let dispatch = match m_term.op {
+            Opcode::Switch => {
+                if m_ops.len() < 2 {
+                    continue;
+                }
+                let scrut = ValueId::new(m_ops[0]);
+                let default_bb = BlockId::new(m_ops[1]);
+                let sw_aux = m_term.aux as usize;
+                let Some(sw_data) = func.aux_switches.get(sw_aux) else {
+                    continue;
+                };
+                all_tgts.insert(default_bb);
+                for &(_, tb) in &sw_data.cases {
+                    all_tgts.insert(tb);
+                }
+                TermDispatch::Switch { scrut, default_bb, sw_aux }
+            }
+            Opcode::Branch => {
+                if m_ops.len() < 3 {
+                    continue;
+                }
+                let cond = ValueId::new(m_ops[0]);
+                let (t_bb, f_bb) = (BlockId::new(m_ops[1]), BlockId::new(m_ops[2]));
+                if t_bb == f_bb {
+                    continue;
+                }
+                all_tgts.insert(t_bb);
+                all_tgts.insert(f_bb);
+                TermDispatch::Branch { cond, t_bb, f_bb }
+            }
+            _ => continue,
+        };
         if all_tgts.iter().any(|&tb| {
             tb == m
                 || tb == BlockId::new(0)
                 || tb.index() >= num_blocks
                 || touched[tb.index()]
                 || block_has_eh_pad(func, tb)
+                || func.blocks[tb.index()].region != m_region
         }) {
             continue;
         }
@@ -175,7 +219,7 @@ pub(super) fn thread_const_store_switches(
         let Some(load_bits) = func.value_type(load_val).and_then(|t| t.int_bits()) else {
             continue;
         };
-        let load_sz = u64::from(load_bits / 8);
+        let load_sz = if load_bits == 1 { 1 } else { u64::from(load_bits / 8) };
         let d_load = decompose_ptr(func, None, load_ptr);
         if !d_load.exact_terms {
             continue;
@@ -197,7 +241,10 @@ pub(super) fn thread_const_store_switches(
         let mut threaded_by_tgt: FxHashMap<BlockId, Vec<BlockId>> = FxHashMap::default();
         let mut rem_preds: Vec<BlockId> = Vec::new();
         for &pred in preds {
-            if !cfg.is_reachable(pred) || dom.dominates(m, pred) {
+            if !cfg.is_reachable(pred)
+                || dom.dominates(m, pred)
+                || func.blocks[pred.index()].region != m_region
+            {
                 rem_preds.push(pred);
                 continue;
             }
@@ -214,15 +261,27 @@ pub(super) fn thread_const_store_switches(
             }
             if let Some(loaded_bits) =
                 find_const_store_in_pred(func, pred, &d_load, load_sz)
-                && let Some((scrut_bits, _)) =
-                    eval_scrut_with_load(func, m, load_val, loaded_bits, load_bits, scrut, 0)
             {
-                let tgt = func.aux_switches[sw_aux]
-                    .cases
-                    .iter()
-                    .find_map(|&(ck, tb)| (ck == scrut_bits).then_some(tb))
-                    .unwrap_or(default_bb);
-                if tgt != pred && !cfg.preds(tgt).contains(&pred) {
+                let resolved_tgt = match dispatch {
+                    TermDispatch::Switch { scrut, default_bb, sw_aux } => {
+                        eval_scrut_with_load(func, m, load_val, loaded_bits, load_bits, scrut, 0)
+                            .map(|(scrut_bits, _)| {
+                                func.aux_switches[sw_aux]
+                                    .cases
+                                    .iter()
+                                    .find_map(|&(ck, tb)| (ck == scrut_bits).then_some(tb))
+                                    .unwrap_or(default_bb)
+                            })
+                    }
+                    TermDispatch::Branch { cond, t_bb, f_bb } => {
+                        eval_scrut_with_load(func, m, load_val, loaded_bits, load_bits, cond, 0)
+                            .map(|(c_bits, _)| if (c_bits & 1) != 0 { t_bb } else { f_bb })
+                    }
+                };
+                if let Some(tgt) = resolved_tgt
+                    && tgt != pred
+                    && !cfg.preds(tgt).contains(&pred)
+                {
                     threaded_by_tgt.entry(tgt).or_default().push(pred);
                     continue;
                 }
@@ -576,12 +635,15 @@ fn extract_const_bytes(
         Opcode::ConstZero => Some(0),
         Opcode::ConstInt => {
             let bits = meta.ty.int_bits()?;
-            if u64::from(bits) != st_sz * 8 || st_sz > 16 {
-                return None;
-            }
             let ConstData::Int(raw) = *func.aux_consts.get(inst.ops_start as usize)? else {
                 return None;
             };
+            if bits == 1 && st_sz == 1 && rel == 0 && load_sz == 1 {
+                return Some(raw & 1);
+            }
+            if u64::from(bits) != st_sz * 8 || st_sz > 16 {
+                return None;
+            }
             let masked = mask_bits(raw, bits);
             let src_le = masked.to_le_bytes();
             let mut dst_le = [0u8; 16];
@@ -687,6 +749,45 @@ fn eval_scrut_with_load(
             };
             Some((mask_bits(res, w), w))
         }
+        Opcode::ICmp if ops.len() >= 2 => {
+            let pred = ICmpPred::from_u16(inst.aux)?;
+            let (a, aw) = eval_scrut_with_load(
+                func,
+                m,
+                load_val,
+                loaded_bits,
+                load_bits,
+                ValueId::new(ops[0]),
+                depth + 1,
+            )?;
+            let (b, bw) = eval_scrut_with_load(
+                func,
+                m,
+                load_val,
+                loaded_bits,
+                load_bits,
+                ValueId::new(ops[1]),
+                depth + 1,
+            )?;
+            if aw != bw || aw == 0 {
+                return None;
+            }
+            let (au, bu) = (mask_bits(a, aw), mask_bits(b, aw));
+            let (as_, bs) = (sign_extend_bits(au, aw), sign_extend_bits(bu, aw));
+            let hit = match pred {
+                ICmpPred::Eq => au == bu,
+                ICmpPred::Ne => au != bu,
+                ICmpPred::Ult => au < bu,
+                ICmpPred::Ule => au <= bu,
+                ICmpPred::Ugt => au > bu,
+                ICmpPred::Uge => au >= bu,
+                ICmpPred::Slt => as_ < bs,
+                ICmpPred::Sle => as_ <= bs,
+                ICmpPred::Sgt => as_ > bs,
+                ICmpPred::Sge => as_ >= bs,
+            };
+            Some((u128::from(hit), 1))
+        }
         _ => None,
     }
 }
@@ -791,6 +892,99 @@ mod tests {
                     Opcode::Switch,
                     "bb_init must thread directly past the Switch into bb_arm0"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn threads_cow_borrowed_const_store_past_load_icmp_branch() {
+        let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "cow_borrowed_thread",
+            vec![TypeId::I1, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(fid);
+            let (is_borrowed, dyn_tag) = (fb.param(0), fb.param(1));
+            let cow_slot = fb.create_slot(24, 8);
+            let bb0 = fb.create_block();
+            let bb_bor = fb.create_block();
+            let bb_dyn = fb.create_block();
+            let bb_chk = fb.create_block();
+            let bb_owned = fb.create_block();
+            let bb_fast = fb.create_block();
+
+            fb.switch_to_block(bb0);
+            let base = fb.addr_of_slot(cow_slot);
+            fb.branch(is_borrowed, bb_bor, bb_dyn);
+
+            fb.switch_to_block(bb_bor);
+            let neg1 = fb.const_int(TypeId::I64, u64::MAX as u128);
+            fb.store(base, neg1, 8);
+            fb.jump(bb_chk);
+
+            fb.switch_to_block(bb_dyn);
+            fb.store(base, dyn_tag, 8);
+            fb.jump(bb_chk);
+
+            fb.switch_to_block(bb_chk);
+            let tag = fb.load(base, TypeId::I64, 8);
+            let k_neg1 = fb.const_int(TypeId::I64, u64::MAX as u128);
+            let is_owned = fb.icmp(wz_ir::ICmpPred::Ne, tag, k_neg1);
+            fb.branch(is_owned, bb_owned, bb_fast);
+
+            fb.switch_to_block(bb_owned);
+            let r_own = fb.const_int(TypeId::I64, 11);
+            fb.ret(&[r_own]);
+
+            fb.switch_to_block(bb_fast);
+            let r_bor = fb.const_int(TypeId::I64, 22);
+            fb.ret(&[r_bor]);
+            fb.finish();
+        }
+        let m = mb.finish();
+        verify_module(&m).unwrap();
+        let mut pipe = OptPipeline::empty(OptPipelineConfig::for_level(OptLevel::Aggressive, target));
+        pipe.config_mut().verify_each = true;
+        pipe.add_function_pass(CfgSimplifyPass);
+        for bor in [false, true] {
+            for dt in [0u128, 7, u64::MAX as u128] {
+                let after = crate::fuzz::diff_check_pipeline(
+                    &m,
+                    &pipe,
+                    fid,
+                    &[
+                        wz_ir::InterpValue::bool_val(bor),
+                        wz_ir::InterpValue::int(dt, 64),
+                    ],
+                    wz_ir::InterpConfig::default(),
+                )
+                .unwrap();
+                verify_module(&after).unwrap();
+                let f = after.defined_func(fid).unwrap();
+                let loads = (0..f.blocks.len())
+                    .flat_map(|bi| f.block_insts(wz_ir::BlockId::from_usize(bi)))
+                    .filter(|iid| f.insts[iid.index()].op == Opcode::Load)
+                    .count();
+                assert!(loads <= 1);
+                // `bb_bor` must thread directly past `bb_chk` to `bb_fast` (which returns 22).
+                let bb_bor_term = f.insts[f.blocks[1].last_inst.index()];
+                match bb_bor_term.op {
+                    Opcode::Return => {}
+                    Opcode::Jump => {
+                        let tgt = wz_ir::BlockId::new(f.inst_raw_operands(&bb_bor_term)[0]);
+                        let tgt_term = f.insts[f.blocks[tgt.index()].last_inst.index()];
+                        assert_eq!(
+                            tgt_term.op,
+                            Opcode::Return,
+                            "bb_bor must thread past bb_chk directly to bb_fast (Return)"
+                        );
+                    }
+                    other => panic!("unexpected terminator in bb_bor: {other:?}"),
+                }
             }
         }
     }

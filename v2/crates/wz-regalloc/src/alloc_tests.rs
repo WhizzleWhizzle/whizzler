@@ -881,3 +881,105 @@ fn a_wanted_register_is_still_taken_when_it_is_the_only_free_one() {
     assert_eq!(f.inst_data(crate::types::Inst(2)).ops, vec![Use(busy, AnyReg)]);
     assert_eq!(out.inst_allocs(crate::types::Inst(2)), &[PReg(0)]);
 }
+
+#[test]
+fn split_fragment_drops_stale_caller_hint_and_stays_in_group_reg() {
+    // `x` enters in caller-saved `PReg(0)` and is live across a call in the loop cold arm,
+    // while hot loop blocks use `x` without touching `PReg(0)`'s reservation. When split
+    // around the call, the call-free fragment must drop the stale `PReg(0)` hint and reuse
+    // `group_reg` (the callee-saved reg) instead of bouncing to `PReg(0)` and back.
+    let mut t = TFunc::new();
+    let b0 = t.block(0);
+    let hdr = t.block(1);
+    let b_fast = t.block(1);
+    let b_call = t.block(1);
+    let b_back = t.block(1);
+    let b_latch = t.block(1);
+    let exit = t.block(0);
+    t.edge(b0, hdr);
+    t.edge(hdr, b_fast);
+    t.edge(hdr, b_call);
+    t.edge(b_fast, b_back);
+    t.edge(b_call, b_back);
+    t.edge(b_back, b_latch);
+    t.edge(b_latch, hdr);
+    t.edge(b_back, exit);
+
+    let x = t.vreg(Gpr64);
+    t.inst(b0, vec![Def(x, Fixed(PReg(0)))]);
+    t.inst(b0, vec![]);
+    t.inst(hdr, vec![Use(x, AnyReg)]);
+    t.inst(hdr, vec![]);
+    t.inst(b_fast, vec![Use(x, AnyReg)]);
+    t.inst(b_fast, vec![]);
+    t.call(b_call, vec![crate::types::Operand::CallClobberSet(PRegSet::from_iter([PReg(0), PReg(1)]))]);
+    t.inst(b_call, vec![Use(x, AnyReg)]);
+    t.inst(b_call, vec![]);
+    t.inst(b_back, vec![Use(x, AnyReg)]);
+    t.inst(b_back, vec![]);
+    t.inst(b_latch, vec![]);
+    t.inst(exit, vec![Use(x, AnyReg)]);
+    t.inst(exit, vec![]);
+
+    let f = t.finish();
+    let env = test_env();
+    let out = crate::allocate(&f, &env).unwrap();
+    crate::verify(&f, &env, &out).unwrap();
+    // All uses of `x` across entry and loop should stay in the same CSR without
+    // bouncing back to `PReg(0)` inside the loop.
+    let hdr_reg = out.inst_allocs(crate::types::Inst(2))[0];
+    let fast_reg = out.inst_allocs(crate::types::Inst(4))[0];
+    let back_reg = out.inst_allocs(crate::types::Inst(9))[0];
+    assert_eq!(hdr_reg, fast_reg);
+    assert_eq!(hdr_reg, back_reg);
+}
+
+#[test]
+fn depth0_dense_entry_prefix_peels_before_spanned_loop() {
+    // `x` is defined and used 4 times in `b0` (depth 0), spans a high-pressure loop `lp`
+    // (depth 1) with zero uses inside `lp`, and has one use in `exit` (depth 0).
+    // Rather than globally spilling `x` and reloading 4 times in `b0`, regalloc should peel
+    // the call-free `b0` prefix into a register and only spill across `lp`.
+    let mut t = TFunc::new();
+    let b0 = t.block(0);
+    let lp = t.block(1);
+    let latch = t.block(1);
+    let exit = t.block(0);
+    t.edge(b0, lp);
+    t.edge(lp, latch);
+    t.edge(latch, lp);
+    t.edge(lp, exit);
+
+    let x = t.vreg(Gpr64);
+    let l0 = t.vreg(Gpr64);
+    let l1 = t.vreg(Gpr64);
+    let l2 = t.vreg(Gpr64);
+    let l3 = t.vreg(Gpr64);
+    t.inst(b0, vec![Def(x, Fixed(PReg(0)))]);
+    t.inst(b0, vec![Use(x, AnyReg)]);
+    t.inst(b0, vec![Use(x, AnyReg)]);
+    t.inst(b0, vec![Use(x, AnyReg)]);
+    t.inst(b0, vec![Use(x, AnyReg)]);
+    t.inst(b0, vec![Def(l0, AnyReg), Def(l1, AnyReg), Def(l2, AnyReg), Def(l3, AnyReg)]);
+    t.inst(b0, vec![]);
+    // Keep all 4 regs busy inside the loop so `x` cannot hold a register across `lp`.
+    t.inst(lp, vec![Use(l0, AnyReg), Use(l1, AnyReg), Use(l2, AnyReg), Use(l3, AnyReg)]);
+    t.inst(lp, vec![Use(l0, AnyReg), Use(l1, AnyReg), Use(l2, AnyReg), Use(l3, AnyReg)]);
+    t.inst(lp, vec![]);
+    t.inst(latch, vec![]);
+    t.inst(exit, vec![Use(x, AnyReg)]);
+    t.inst(exit, vec![]);
+
+    let f = t.finish();
+    let env = test_env(); // 4 total GPRs (2 caller, 2 callee)
+    let out = crate::allocate(&f, &env).unwrap();
+    crate::verify(&f, &env, &out).unwrap();
+    let reloads_in_b0 = out
+        .edits
+        .iter()
+        .filter(|e| {
+            matches!(e.edit, crate::output::Edit::Reload { .. }) && e.point.0 / 2 <= 5
+        })
+        .count();
+    assert_eq!(reloads_in_b0, 0, "entry-block uses of `x` must not reload from spill slot: {:?}", out.edits);
+}
