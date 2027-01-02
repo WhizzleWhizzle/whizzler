@@ -317,4 +317,33 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn parses_candle_core_fp16_and_bf16_neon_templates() {
+        let slots = [
+            ArgSlot::Vec { op_idx: 0, default_mod: VecMod::V },
+            ArgSlot::Vec { op_idx: 1, default_mod: VecMod::V },
+            ArgSlot::Vec { op_idx: 2, default_mod: VecMod::V },
+            ArgSlot::Vec { op_idx: 3, default_mod: VecMod::V },
+            ArgSlot::Gpr { op_idx: 4, default_size: Size::X },
+        ];
+        for tmpl in [
+            "fcvtl ${2:v}.4s, ${0:v}.4h\n\
+             fcvtl2 ${1:v}.4s, ${0:v}.8h\n\
+             fadd ${2:v}.4s, ${2:v}.4s, ${1:v}.4s\n\
+             faddp ${2:v}.4s, ${2:v}.4s, ${2:v}.4s\n\
+             faddp ${2:v}.4s, ${2:v}.4s, ${2:v}.4s\n\
+             mov ${3:s}, ${2:v}.s[0]",
+            "movi ${0:v}.8h, #0",
+            "fadd ${0:v}.8h, ${1:v}.8h, ${2:v}.8h",
+            "fmla ${0:v}.8h, ${1:v}.8h, ${2:v}.8h",
+            "fcvt ${1:h}, ${0:s}\nfmov ${4:w}, ${1:h}\ndup ${2:v}.8h, ${4:w}",
+            "st1 { ${0:v}.8h }, [${4}]",
+            "fcvtn ${0:v}.4h, ${1:v}.4s",
+            "bfdot ${0:v}.4s, ${1:v}.8h, ${2:v}.8h",
+        ] {
+            parse_template(tmpl, &slots)
+                .unwrap_or_else(|e| panic!("failed to parse candle-core asm `{tmpl}`: {e:?}"));
+        }
+    }
 }

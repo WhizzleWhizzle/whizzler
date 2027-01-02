@@ -56,6 +56,14 @@ fn lane(s: &str) -> Option<(u32, u32, u32)> {
 fn movement(m: &str, d: &str, n: &str) -> Option<u32> {
     if m == "dup" {
         let (rd, Shape { size, kind }) = operand(d, None)?;
+        if let Some((rn, w, i)) = lane(n) {
+            let base = if kind == SCALAR {
+                0x5e000400
+            } else {
+                0x0e000400 | kind
+            };
+            return (w == size).then_some(base | ((2 * i + 1) << size) << 16 | rn << 5 | rd);
+        }
         let (rn, sf) = reg(n)?;
         return (kind != SCALAR && sf == u32::from(size == 3))
             .then_some(0x0e000c00 | kind | 1 << (size + 16) | rn << 5 | rd);
@@ -69,6 +77,13 @@ fn movement(m: &str, d: &str, n: &str) -> Option<u32> {
         }
         let (rn, sf) = reg(n)?;
         return (sf == u32::from(size == 3)).then_some(0x4e001c00 | field | rn << 5);
+    }
+    if m == "mov"
+        && let Some((rd, size)) = fp(d)
+        && size < 4
+        && let Some((rn, w, i)) = lane(n)
+    {
+        return (w == size).then_some(0x5e000400 | ((2 * i + 1) << size) << 16 | rn << 5 | rd);
     }
     let (rd, sf) = reg(d)?;
     let (rn, size, i) = lane(n)?;
@@ -276,5 +291,35 @@ mod tests {
         assert_eq!(encode("fmaxnmp", &["s0", "v1.2s"]), Some(0x7e30c820));
         assert_eq!(encode("fminnmp", &["d0", "v1.2d"]), Some(0x7ef0c820));
         assert_eq!(encode("faddp", &["d0", "v1.2s"]), None);
+    }
+
+    #[test]
+    fn scalar_lane_mov_dup_and_movi_match_apple_assembler() {
+        assert_eq!(encode("mov", &["b0", "v1.b[0]"]), Some(0x5e010420));
+        assert_eq!(encode("mov", &["b7", "v12.b[15]"]), Some(0x5e1f0587));
+        assert_eq!(encode("mov", &["h0", "v1.h[3]"]), Some(0x5e0e0420));
+        assert_eq!(encode("mov", &["s0", "v1.s[0]"]), Some(0x5e040420));
+        assert_eq!(encode("mov", &["s3", "v4.s[2]"]), Some(0x5e140483));
+        assert_eq!(encode("mov", &["d0", "v1.d[1]"]), Some(0x5e180420));
+        assert_eq!(encode("dup", &["s0", "v1.s[0]"]), Some(0x5e040420));
+        assert_eq!(encode("dup", &["v0.4s", "v1.s[2]"]), Some(0x4e140420));
+        assert_eq!(encode("dup", &["v0.8h", "v1.h[5]"]), Some(0x4e160420));
+        assert_eq!(encode("dup", &["v0.2d", "v1.d[1]"]), Some(0x4e180420));
+        assert_eq!(encode("mov", &["s0", "v1.h[0]"]), None);
+        assert_eq!(encode("mov", &["q0", "v1.d[0]"]), None);
+
+        assert_eq!(encode("movi", &["v0.8b", "#0xff"]), Some(0x0f07e7e0));
+        assert_eq!(encode("movi", &["v15.16b", "#15"]), Some(0x4f00e5ef));
+        assert_eq!(encode("movi", &["v2.4h", "#0x12"]), Some(0x0f008642));
+        assert_eq!(encode("movi", &["v2.8h", "#0"]), Some(0x4f008402));
+        assert_eq!(encode("movi", &["v2.8h", "#0xab", "lsl #8"]), Some(0x4f05a562));
+        assert_eq!(encode("movi", &["v3.2s", "#0x34", "lsl #16"]), Some(0x0f014683));
+        assert_eq!(encode("movi", &["v3.4s", "#0"]), Some(0x4f000403));
+        assert_eq!(encode("movi", &["v3.4s", "#0x12", "lsl #24"]), Some(0x4f006643));
+        assert_eq!(encode("movi", &["d0", "#0x00ff00ff00ff00ff"]), Some(0x2f02e6a0));
+        assert_eq!(encode("movi", &["v4.2d", "#0x00ff00ff00ff00ff"]), Some(0x6f02e6a4));
+        assert_eq!(encode("movi", &["v2.8h", "#256"]), None);
+        assert_eq!(encode("movi", &["v2.8h", "#1", "lsl #16"]), None);
+        assert_eq!(encode("movi", &["s0", "#0"]), None);
     }
 }
