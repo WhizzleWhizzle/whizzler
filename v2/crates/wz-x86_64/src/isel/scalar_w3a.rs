@@ -1108,7 +1108,7 @@ pub(in super::super) fn find_fusible_branch_cmp(
     let mut non_const_mids = 0usize;
     for &mid_id in &inst_ids[cond_pos + 1..term_idx] {
         let mid = ctx.func.insts[mid_id.index()];
-        if !is_pure_non_mem_mid_op(ctx, mid) {
+        if !(is_pure_non_mem_mid_op(ctx, mid) || (mid.op == Opcode::ICmp && !ctx.fused_select_conds.contains(&mid.result))) {
             return None;
         }
         if !matches!(

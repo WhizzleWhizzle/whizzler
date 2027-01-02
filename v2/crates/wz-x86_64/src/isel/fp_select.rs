@@ -1197,6 +1197,7 @@ fn peel_lshr_const_test(
 /// `And`/`Or`/`Xor` (all signed/eq preds, since `OF=0`) or `Add`/`Sub` (`Eq`/`Ne`) on `Cmp(_, 0)`.
 pub(super) fn try_emit_icmp_zero_flags(
     ctx: &mut LowerCtx<'_>,
+    icmp_res: ValueId,
     lhs_v: ValueId,
     rhs_v: ValueId,
     ty: TypeId,
@@ -1312,8 +1313,60 @@ pub(super) fn try_emit_icmp_zero_flags(
                                 return Ok(Some(if pred == ICmpPred::Eq { Cc::Ae } else { Cc::B }));
                             }
                         } else {
+                            // Peel `Select(in_rng, x, _)` inside `bt mask, shift` when `icmp_res`
+                            // (`pred == Ne`) is solely consumed by `And(in_rng, icmp_res)` where
+                            // `in_rng` proves `x < width_bits`: x86-64 `bt r32/r64, r` masks `x`
+                            // mod 32/64 in hardware (never faults), and out-of-range bits are
+                            // masked out by `And(in_rng, _)`, letting VCode DCE delete `cmov` + `0`.
+                            let mut bt_sh_v = sh_v;
+                            if pred == ICmpPred::Ne
+                                && icmp_res.is_valid()
+                                && ctx.total_uses.get(icmp_res.index()).copied().unwrap_or(2) == 1
+                                && let Some(sel) = ctx.same_block_def(sh_v)
+                                && sel.op == Opcode::Select
+                            {
+                                let sel_ops = ctx.func.inst_raw_operands(&sel);
+                                if sel_ops.len() >= 3 {
+                                    let (in_rng, x_v) =
+                                        (ValueId::new(sel_ops[0]), ValueId::new(sel_ops[1]));
+                                    let rng_ok = ctx.same_block_def(in_rng).is_some_and(|rc| {
+                                        if rc.op != Opcode::ICmp {
+                                            return false;
+                                        }
+                                        let Some(rp) = ICmpPred::from_u16(rc.aux) else {
+                                            return false;
+                                        };
+                                        let rops = ctx.func.inst_raw_operands(&rc);
+                                        rops.len() >= 2
+                                            && ValueId::new(rops[0]) == x_v
+                                            && ctx.const_int_val(ValueId::new(rops[1])).is_some_and(
+                                                |lim| match rp {
+                                                    ICmpPred::Ult => lim <= width_bits,
+                                                    ICmpPred::Ule => lim < width_bits,
+                                                    _ => false,
+                                                },
+                                            )
+                                    });
+                                    let guarded_by_and = rng_ok
+                                        && ctx.func.block_insts(ctx.cur_ir_bb).any(|iid| {
+                                            let u = &ctx.func.insts[iid.index()];
+                                            if u.op != Opcode::And {
+                                                return false;
+                                            }
+                                            let uops = ctx.func.inst_raw_operands(u);
+                                            uops.len() >= 2
+                                                && ((uops[0] == in_rng.raw()
+                                                    && uops[1] == icmp_res.raw())
+                                                    || (uops[0] == icmp_res.raw()
+                                                        && uops[1] == in_rng.raw()))
+                                        });
+                                    if guarded_by_and {
+                                        bt_sh_v = x_v;
+                                    }
+                                }
+                            }
                             let br = ctx.val_reg(base_v)?;
-                            let sr = ctx.val_reg(sh_v)?;
+                            let sr = ctx.val_reg(bt_sh_v)?;
                             ctx.vcode.push_inst(
                                 MKind::Bt { size, imm: None },
                                 &[use_any(br), use_any(sr)],

@@ -2768,7 +2768,7 @@ pub(super) fn emit_scalar_icmp_flags(ctx: &mut LowerCtx<'_>, inst: Inst) -> Resu
         };
     }
     if let Some(cc) = fp_select::try_emit_folded_cmp_flags(ctx, lhs_v, rhs_v, ty, size, pred)? { return Ok(cc); }
-    if let Some(cc) = fp_select::try_emit_icmp_zero_flags(ctx, lhs_v, rhs_v, ty, size, pred)? { return Ok(cc); }
+    if let Some(cc) = fp_select::try_emit_icmp_zero_flags(ctx, inst.result, lhs_v, rhs_v, ty, size, pred)? { return Ok(cc); }
     let lhs = ctx.val_reg(lhs_v)?;
     if let Some(imm) = ctx.const_imm32(rhs_v, ty) {
         // Reuse flags from an immediately preceding `sub lhs, imm` in the same block.
@@ -4535,13 +4535,9 @@ fn lower_mem_intrinsic(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), Codegen
                         let gtmp = ctx.vcode.new_vreg(RegClass::Gpr64);
                         mops.push(Operand::EarlyClobber(gtmp, Constraint::AnyReg));
                     } else if len >= 16 {
-                        let num_vecs = if is_memmove {
-                            len.div_ceil(16).min(4)
-                        } else if len == 16 {
-                            1
-                        } else {
-                            2
-                        };
+                        let exact = matches!(len % 16, 1 | 2 | 4 | 8);
+                        let num_vecs = if is_memmove { if exact { len / 16 } else { len.div_ceil(16) }.min(4) }
+                            else if len == 16 || (exact && len < 32) { 1 } else { 2 };
                         for _ in 0..num_vecs {
                             let vtmp = ctx.vcode.new_vreg(RegClass::Vec128);
                             mops.push(Operand::EarlyClobber(vtmp, Constraint::AnyReg));

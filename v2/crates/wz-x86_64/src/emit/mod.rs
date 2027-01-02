@@ -11,6 +11,7 @@
 //! - Dispatching SIMD instructions to [`simd`] and scalar/control-flow
 //!   instructions to [`scalar`]
 
+mod copy;
 mod probe;
 mod remat;
 mod scalar;
