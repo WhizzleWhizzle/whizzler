@@ -1428,18 +1428,9 @@ fn lower_vec_store(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenErro
     Ok(())
 }
 
-fn supports_evex_masked_mem(width: VecWidth, lane: LaneType, f: X86_64Features) -> bool {
-    f.supports_avx512()
-        && (width == VecWidth::V512 || f.avx512vl)
-        && (lane.bytes() >= 4 || f.avx512bw)
-}
-
 fn lower_vec_masked_load(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> {
     let ops = ctx.func.inst_raw_operands(&inst);
     let (width, lane, _) = vec_type_info(ctx.result_ty(inst), ctx.features, false)?;
-    if !supports_evex_masked_mem(width, lane, ctx.features) {
-        return Err(CodegenError::unsupported("vec_masked_load"));
-    }
     if matches!(width, VecWidth::V256 | VecWidth::V512) {
         ctx.vcode.uses_wide_avx = true;
     }
@@ -1447,10 +1438,19 @@ fn lower_vec_masked_load(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), Codeg
     let mask = ctx.val_reg(ValueId::new(ops[1]))?;
     let passthru = ctx.val_reg(ValueId::new(ops[2]))?;
     let dst = ctx.val_reg(inst.result)?;
-    ctx.vcode.push_inst(
-        MKind::VecMaskedLoad { width, lane },
-        &[use_any(ptr), use_any(mask), use_any(passthru), def_any(dst)],
-    );
+    if crate::emit::simd::simd_masked::needs_scalar_masked_tmp(width, lane, ctx.features) {
+        let t1 = ctx.vcode.new_vreg(RegClass::Gpr64);
+        let t2 = ctx.vcode.new_vreg(RegClass::Gpr64);
+        ctx.vcode.push_inst(
+            MKind::VecMaskedLoad { width, lane },
+            &[use_any(ptr), use_any(mask), use_any(passthru), def_any(dst), early_clobber_any(t1), early_clobber_any(t2)],
+        );
+    } else {
+        ctx.vcode.push_inst(
+            MKind::VecMaskedLoad { width, lane },
+            &[use_any(ptr), use_any(mask), use_any(passthru), def_any(dst)],
+        );
+    }
     Ok(())
 }
 
@@ -1458,19 +1458,25 @@ fn lower_vec_masked_store(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), Code
     let ops = ctx.func.inst_raw_operands(&inst);
     let val_v = ValueId::new(ops[2]);
     let (width, lane, _) = vec_type_info(ctx.val_ty(val_v), ctx.features, false)?;
-    if !supports_evex_masked_mem(width, lane, ctx.features) {
-        return Err(CodegenError::unsupported("vec_masked_store"));
-    }
     if matches!(width, VecWidth::V256 | VecWidth::V512) {
         ctx.vcode.uses_wide_avx = true;
     }
     let ptr = ctx.val_reg(ValueId::new(ops[0]))?;
     let mask = ctx.val_reg(ValueId::new(ops[1]))?;
     let val = ctx.val_reg(val_v)?;
-    ctx.vcode.push_inst(
-        MKind::VecMaskedStore { width, lane },
-        &[use_any(ptr), use_any(mask), use_any(val)],
-    );
+    if crate::emit::simd::simd_masked::needs_scalar_masked_tmp(width, lane, ctx.features) {
+        let t1 = ctx.vcode.new_vreg(RegClass::Gpr64);
+        let t2 = ctx.vcode.new_vreg(RegClass::Gpr64);
+        ctx.vcode.push_inst(
+            MKind::VecMaskedStore { width, lane },
+            &[use_any(ptr), use_any(mask), use_any(val), early_clobber_any(t1), early_clobber_any(t2)],
+        );
+    } else {
+        ctx.vcode.push_inst(
+            MKind::VecMaskedStore { width, lane },
+            &[use_any(ptr), use_any(mask), use_any(val)],
+        );
+    }
     Ok(())
 }
 

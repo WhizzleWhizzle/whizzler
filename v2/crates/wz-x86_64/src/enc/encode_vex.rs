@@ -886,6 +886,102 @@ impl Encoder {
             None,
         )
     }
+
+    /// AVX `vmaskmovps dst, mask, mem` (`VEX.128/256.66.0F38.W0 2C /r`).
+    pub fn vmaskmovps_load(
+        &mut self,
+        width: VecWidth,
+        dst: VecReg,
+        mask: VecReg,
+        mem: Mem,
+    ) -> Result<(), EncodeError> {
+        let l = vex_l(width)?;
+        self.emit_vex_vec_rm(
+            VexSpec {
+                map: 2,
+                pp: 1,
+                l,
+                w: false,
+                opcode: 0x2C,
+            },
+            dst,
+            mask,
+            VecRm::Mem(mem),
+            None,
+        )
+    }
+
+    /// AVX `vmaskmovpd dst, mask, mem` (`VEX.128/256.66.0F38.W0 2D /r`).
+    pub fn vmaskmovpd_load(
+        &mut self,
+        width: VecWidth,
+        dst: VecReg,
+        mask: VecReg,
+        mem: Mem,
+    ) -> Result<(), EncodeError> {
+        let l = vex_l(width)?;
+        self.emit_vex_vec_rm(
+            VexSpec {
+                map: 2,
+                pp: 1,
+                l,
+                w: false,
+                opcode: 0x2D,
+            },
+            dst,
+            mask,
+            VecRm::Mem(mem),
+            None,
+        )
+    }
+
+    /// AVX `vmaskmovps mem, mask, src` (`VEX.128/256.66.0F38.W0 2E /r`).
+    pub fn vmaskmovps_store(
+        &mut self,
+        width: VecWidth,
+        mem: Mem,
+        mask: VecReg,
+        src: VecReg,
+    ) -> Result<(), EncodeError> {
+        let l = vex_l(width)?;
+        self.emit_vex_vec_rm(
+            VexSpec {
+                map: 2,
+                pp: 1,
+                l,
+                w: false,
+                opcode: 0x2E,
+            },
+            src,
+            mask,
+            VecRm::Mem(mem),
+            None,
+        )
+    }
+
+    /// AVX `vmaskmovpd mem, mask, src` (`VEX.128/256.66.0F38.W0 2F /r`).
+    pub fn vmaskmovpd_store(
+        &mut self,
+        width: VecWidth,
+        mem: Mem,
+        mask: VecReg,
+        src: VecReg,
+    ) -> Result<(), EncodeError> {
+        let l = vex_l(width)?;
+        self.emit_vex_vec_rm(
+            VexSpec {
+                map: 2,
+                pp: 1,
+                l,
+                w: false,
+                opcode: 0x2F,
+            },
+            src,
+            mask,
+            VecRm::Mem(mem),
+            None,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -1020,5 +1116,21 @@ mod tests {
         let mut e = Encoder::new();
         e.vpmuldq(VecWidth::V256, VecReg(0), VecReg(1), VecRm::Reg(VecReg(2))).unwrap();
         assert_eq!(e.bytes(), &[0xC4, 0xE2, 0x75, 0x28, 0xC2]);
+
+        let mut e = Encoder::new();
+        e.vmaskmovps_load(VecWidth::V256, VecReg(1), VecReg(2), Mem::base(Gpr::Rax, 0)).unwrap();
+        assert_eq!(e.bytes(), &[0xC4, 0xE2, 0x6D, 0x2C, 0x08]);
+
+        let mut e = Encoder::new();
+        e.vmaskmovpd_load(VecWidth::V256, VecReg(1), VecReg(2), Mem::base(Gpr::Rax, 0)).unwrap();
+        assert_eq!(e.bytes(), &[0xC4, 0xE2, 0x6D, 0x2D, 0x08]);
+
+        let mut e = Encoder::new();
+        e.vmaskmovps_store(VecWidth::V256, Mem::base(Gpr::Rax, 0), VecReg(2), VecReg(1)).unwrap();
+        assert_eq!(e.bytes(), &[0xC4, 0xE2, 0x6D, 0x2E, 0x08]);
+
+        let mut e = Encoder::new();
+        e.vmaskmovpd_store(VecWidth::V128, Mem::base(Gpr::Rax, 0), VecReg(2), VecReg(1)).unwrap();
+        assert_eq!(e.bytes(), &[0xC4, 0xE2, 0x69, 0x2F, 0x08]);
     }
 }

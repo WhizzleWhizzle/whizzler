@@ -344,7 +344,24 @@ fn needs_split_v256(func: &Function, features: X86_64Features) -> bool {
             if !touches_v256 {
                 continue;
             }
+            let masked_avx1_legal = match inst.op {
+                Opcode::VecMaskedLoad => matches!(
+                    res_ty.vec_info().map(|(_, l, _)| l),
+                    Some(LaneType::I32 | LaneType::F32 | LaneType::I64 | LaneType::F64)
+                ),
+                Opcode::VecMaskedStore => inst
+                    .ops_len
+                    .ge(&3)
+                    .then(|| func.inst_raw_operands(&inst)[2])
+                    .and_then(|raw| func.value_type(ValueId::new(raw)))
+                    .and_then(|t| t.vec_info().map(|(_, l, _)| l))
+                    .is_some_and(|l| {
+                        matches!(l, LaneType::I32 | LaneType::F32 | LaneType::I64 | LaneType::F64)
+                    }),
+                _ => false,
+            };
             let avx1_legal = (inst.op == Opcode::Fma && features.fma)
+                || masked_avx1_legal
                 || matches!(
                 inst.op,
                 Opcode::Load

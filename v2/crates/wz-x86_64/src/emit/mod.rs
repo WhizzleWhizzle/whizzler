@@ -14,7 +14,7 @@
 mod probe;
 mod remat;
 mod scalar;
-mod simd;
+pub(crate) mod simd;
 mod tls;
 mod variadic;
 

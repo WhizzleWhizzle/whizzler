@@ -7,6 +7,8 @@ mod shuffle;
 mod simd_const;
 #[path = "simd_ext.rs"]
 mod simd_ext;
+#[path = "simd_masked.rs"]
+pub(crate) mod simd_masked;
 
 use wz_ir::{FCmpPred, ICmpPred, LaneType};
 use wz_regalloc::{AllocOutput, Inst};
@@ -51,14 +53,8 @@ pub(super) fn emit_simd_inst(
         MKind::ScalarFpCmpMask { imm, double, rhs_bits } => { simd_ext::emit_scalar_fp_cmp_mask(asm, inst_id, alloc, *imm, *double, *rhs_bits, f)?; Ok(true) }
         MKind::ScalarFpBlend { double, zero_arm } => { simd_ext::emit_scalar_fp_blend(asm, inst_id, alloc, *double, *zero_arm, f)?; Ok(true) }
         MKind::VecStore { width, aligned, fp, addr } => { let mem = resolve_vaddr(*addr, alloc, inst_id, frame)?; let (src, _) = vec_op(alloc, inst_id, addr_op_count(*addr))?; simd_ext::emit_vec_store(asm, *width, *aligned, *fp, mem, src, f)?; Ok(true) }
-        MKind::VecMaskedLoad { width, lane } => { let (ptr, (mask, _), (passthru, _), (dst, _)) = (gpr_op(alloc, inst_id, 0)?, vec_op(alloc, inst_id, 1)?, vec_op(alloc, inst_id, 2)?, vec_op(alloc, inst_id, 3)?); emit_vec_masked_load(asm, *width, *lane, dst, ptr, mask, passthru, f)?; Ok(true) }
-        MKind::VecMaskedStore { width, lane } => {
-            let ptr = gpr_op(alloc, inst_id, 0)?;
-            let (mask, _) = vec_op(alloc, inst_id, 1)?;
-            let (val, _) = vec_op(alloc, inst_id, 2)?;
-            emit_vec_masked_store(asm, *width, *lane, ptr, mask, val, f)?;
-            Ok(true)
-        }
+        MKind::VecMaskedLoad { width, lane } => { simd_masked::emit_vec_masked_load(asm, inst_id, alloc, *width, *lane, f)?; Ok(true) }
+        MKind::VecMaskedStore { width, lane } => { simd_masked::emit_vec_masked_store(asm, inst_id, alloc, *width, *lane, f)?; Ok(true) }
         MKind::VecSplat { width, lane } => {
             let (dst, _) = vec_op(alloc, inst_id, 1)?;
             emit_vec_splat(asm, inst_id, alloc, *width, *lane, dst, f)?;
@@ -565,7 +561,7 @@ fn emit_mask_vec_to_kreg(
     let evex = EvexConfig::new(width);
     match lane {
         LaneType::I8 if f.avx512bw => asm.evex_vpmovb2m(evex, SCRATCH_KREG, mask)?,
-        LaneType::I16 if f.avx512bw => asm.evex_vpmovw2m(evex, SCRATCH_KREG, mask)?,
+        LaneType::I16 | LaneType::F16 if f.avx512bw => asm.evex_vpmovw2m(evex, SCRATCH_KREG, mask)?,
         LaneType::I32 | LaneType::F32 => {
             emit_vec_zero(asm, width, VEC_SCRATCH, f)?;
             asm.evex_vpcmpd(evex, SCRATCH_KREG, mask, VecRm::Reg(VEC_SCRATCH), 1)?;
@@ -575,56 +571,6 @@ fn emit_mask_vec_to_kreg(
             asm.evex_vpcmpq(evex, SCRATCH_KREG, mask, VecRm::Reg(VEC_SCRATCH), 1)?;
         }
         _ => return Err(CodegenError::unsupported("EVEX mask conversion lane")),
-    }
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_vec_masked_load(
-    asm: &mut Assembler,
-    width: VecWidth,
-    lane: LaneType,
-    dst: VecReg,
-    ptr: crate::enc::regs::Gpr,
-    mask: VecReg,
-    passthru: VecReg,
-    f: X86_64Features,
-) -> Result<(), CodegenError> {
-    // Convert `mask` to `k7` before overwriting `dst` in case `dst == mask`.
-    emit_mask_vec_to_kreg(asm, width, lane, mask, f)?;
-    if dst != passthru {
-        emit_vec_mov(asm, width, dst, passthru, f)?;
-    }
-    let mcfg = EvexConfig::new(width).with_mask(EvexMask::merge(SCRATCH_KREG));
-    let rm = VecRm::Mem(Mem::base(ptr, 0));
-    match lane {
-        LaneType::I8 => asm.evex_vmovdqu8_rm(mcfg, dst, rm)?,
-        LaneType::I16 => asm.evex_vmovdqu16_rm(mcfg, dst, rm)?,
-        LaneType::I32 | LaneType::F32 => asm.evex_vmovdqu32_rm(mcfg, dst, rm)?,
-        LaneType::I64 | LaneType::F64 => asm.evex_vmovdqu64_rm(mcfg, dst, rm)?,
-        LaneType::F16 => return Err(CodegenError::unsupported("f16 VecMaskedLoad")),
-    }
-    Ok(())
-}
-
-fn emit_vec_masked_store(
-    asm: &mut Assembler,
-    width: VecWidth,
-    lane: LaneType,
-    ptr: crate::enc::regs::Gpr,
-    mask: VecReg,
-    val: VecReg,
-    f: X86_64Features,
-) -> Result<(), CodegenError> {
-    emit_mask_vec_to_kreg(asm, width, lane, mask, f)?;
-    let mcfg = EvexConfig::new(width).with_mask(EvexMask::merge(SCRATCH_KREG));
-    let mem = Mem::base(ptr, 0);
-    match lane {
-        LaneType::I8 => asm.evex_vmovdqu8_mr(mcfg, mem, val)?,
-        LaneType::I16 => asm.evex_vmovdqu16_mr(mcfg, mem, val)?,
-        LaneType::I32 | LaneType::F32 => asm.evex_vmovdqu32_mr(mcfg, mem, val)?,
-        LaneType::I64 | LaneType::F64 => asm.evex_vmovdqu64_mr(mcfg, mem, val)?,
-        LaneType::F16 => return Err(CodegenError::unsupported("f16 VecMaskedStore")),
     }
     Ok(())
 }
