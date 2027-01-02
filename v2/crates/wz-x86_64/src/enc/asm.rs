@@ -75,6 +75,8 @@ pub struct Assembler {
     label_align_epoch: Vec<u32>,
     /// Requested post-relaxation multi-byte NOP code alignments `(orig_off, align)`.
     code_aligns: Vec<(u32, u32)>,
+    /// Minimum required function alignment raised by explicit inline-asm alignment directives.
+    min_code_align: u32,
     /// Symbol relocations emitted directly by `Assembler` helpers (e.g. TLS Local-Exec).
     extra_sym_relocs: Vec<RelocFixup>,
     /// RIP-relative local-label fixups emitted directly by `Assembler` extension helpers.
@@ -117,6 +119,7 @@ impl Assembler {
             marker_labels: Vec::new(),
             label_align_epoch: Vec::new(),
             code_aligns: Vec::new(),
+            min_code_align: 0,
             extra_sym_relocs: Vec::new(),
             extra_rip_label_fixups: Vec::new(),
             const_pool: Vec::new(),
@@ -218,6 +221,15 @@ impl Assembler {
             self.code_aligns.push((self.enc.offset(), align));
         }
         self.bind_label(label);
+    }
+
+    /// Explicit inline-asm code alignment (`.p2align` / `.balign`, power-of-two `<= 4096`):
+    /// pads with canonical multi-byte NOPs and raises the function's required alignment.
+    pub fn align_code(&mut self, align: u32) {
+        if align > 1 && align <= 4096 && align.is_power_of_two() {
+            self.code_aligns.push((self.enc.offset(), align));
+            self.min_code_align = self.min_code_align.max(align);
+        }
     }
 
     /// Emits `mov dst, qword ptr fs:[0]` (`64 [REX.W+R] 8B /r 25 00 00 00 00`)
@@ -557,7 +569,7 @@ impl Assembler {
         run_branch_peephole(&mut relaxables, &mut saved, &self.labels, &self.code_aligns);
 
         let apply_aligns = !self.code_aligns.is_empty()
-            && !opt_size
+            && (!opt_size || self.min_code_align > 0)
             && self.min_patchable_prefix == 0
             && !raw_fixups
                 .iter()
@@ -959,7 +971,8 @@ impl Assembler {
                 .max()
                 .unwrap_or(16)
                 .max(16)
-        };
+        }
+        .max(self.min_code_align);
 
         let out_pool = if external_const_pool {
             self.const_pool

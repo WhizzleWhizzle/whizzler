@@ -4660,16 +4660,8 @@ impl Emitter<'_> {
                         None => self.a.b(target),
                     }
                 }
-                AsmStep::Adr { rd, label_slot } => {
-                    let rd = self.resolve_asm_gpr(i, rd);
-                    let target = asm_labels[label_slot as usize];
-                    self.a.adr(rd, target);
-                }
-                AsmStep::Bl { label_slot } => {
-                    let target = asm_labels[label_slot as usize];
-                    self.record_non_invoke_call();
-                    self.a.bl(target);
-                }
+                AsmStep::Adr { rd, label_slot } => self.a.adr(self.resolve_asm_gpr(i, rd), asm_labels[label_slot as usize]),
+                AsmStep::Bl { label_slot } => { self.record_non_invoke_call(); self.a.bl(asm_labels[label_slot as usize]); }
                 AsmStep::Cbz { size, nonzero, rt, label_slot } => {
             let (rt, target) = (self.resolve_asm_gpr(i, rt), asm_labels[label_slot as usize]);
             if nonzero { self.a.cbnz(size, rt, target); } else { self.a.cbz(size, rt, target); }
@@ -4677,6 +4669,7 @@ impl Emitter<'_> {
         AsmStep::AdrpSym { rd, sym } => self.a.adrp_sym(self.resolve_asm_gpr(i, rd), sym, 0),
         AsmStep::AddPageOffSym { rd, rn, sym } => self.a.add_pageoff(self.resolve_asm_gpr(i, rd), self.resolve_asm_gpr(i, rn), sym, 0),
         AsmStep::ReferenceSym(_) => {}
+        AsmStep::Align(align) => if align > 4 { self.a.align(align); }
         AsmStep::Deferred(ref def) => {
             let inst = crate::isel::asm::asm_late::emit_deferred_step(def, |k| self.op_reg(i, usize::from(k)))?;
             if is_a64_call(&inst) { self.record_non_invoke_call(); }

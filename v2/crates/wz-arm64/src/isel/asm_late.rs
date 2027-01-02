@@ -437,8 +437,68 @@ pub(super) fn try_parse_sym_page_op(
             };
             Some(Ok(AsmStep::ReferenceSym(sym)))
         }
+        (".p2align" | ".balign" | ".align", [align_tok, rest @ ..]) if rest.len() <= 2 => {
+            Some(parse_arm64_align_directive(mnemonic, align_tok, rest, slots))
+        }
         _ => None,
     }
+}
+
+fn parse_align_const_u32(tok: &str, slots: &[ArgSlot]) -> Result<u32, CodegenError> {
+    let t = tok.trim();
+    if let Some((idx, None)) = parse_placeholder(t) {
+        if let Some(ArgSlot::Const(v)) = slots.get(idx) {
+            return u32::try_from(*v)
+                .map_err(|_| CodegenError::unsupported("inline asm alignment out of range"));
+        }
+        return Err(CodegenError::unsupported(
+            "inline asm alignment placeholder requires a `const` operand",
+        ));
+    }
+    let val = if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16)
+    } else {
+        t.parse::<u32>()
+    };
+    val.map_err(|_| CodegenError::unsupported(&format!("invalid inline asm alignment `{t}`")))
+}
+
+fn parse_arm64_align_directive(
+    mnemonic: &str,
+    align_tok: &str,
+    rest: &[&str],
+    slots: &[ArgSlot],
+) -> Result<AsmStep, CodegenError> {
+    let raw = parse_align_const_u32(align_tok, slots)?;
+    let bytes = match mnemonic {
+        // On AArch64 (both ELF and Mach-O), `.align N` and `.p2align N` specify 2^N bytes.
+        ".p2align" | ".align" => {
+            if raw > 12 {
+                return Err(CodegenError::unsupported(&format!(
+                    "inline asm `{mnemonic} {raw}` exceeds 4096-byte alignment"
+                )));
+            }
+            1u32 << raw
+        }
+        ".balign" => {
+            if raw == 0 {
+                1
+            } else if !raw.is_power_of_two() || raw > 4096 {
+                return Err(CodegenError::unsupported(&format!(
+                    "inline asm `{mnemonic} {raw}` must be a power of two <= 4096"
+                )));
+            } else {
+                raw
+            }
+        }
+        _ => unreachable!(),
+    };
+    if bytes > 4 && rest.iter().any(|s| !s.trim().is_empty()) {
+        return Err(CodegenError::unsupported(&format!(
+            "inline asm `{mnemonic}` custom fill or max-skip is not supported"
+        )));
+    }
+    Ok(AsmStep::Align(bytes))
 }
 
 /// Scans module inline-assembly templates for Mach-O `.reference` / `.lazy_reference`
@@ -1499,5 +1559,49 @@ mod tests {
         let compiled = compile_module(&m, &ctx).expect(".reference directive must compile");
         assert!(compiled.functions[0].relocs.is_empty(), "expected 0 relocs for .reference");
         assert_eq!(compiled.inline_asm_retained, vec![SymRef(10)]);
+    }
+
+    #[test]
+    fn p2align_directive_pads_with_nops_and_raises_function_alignment() {
+        let mut m = Module::new(TargetSpec::parse("aarch64-apple-darwin").unwrap());
+        let void_sig = Signature::new(vec![], vec![], CallingConv::AppleAapcs64);
+        let fid = m.define_function("aligned_dispatch", void_sig, None);
+        {
+            let f = m.defined_func_mut(fid).unwrap();
+            let bb = f.create_block();
+            let mut fb = FunctionBuilder::new(f);
+            fb.switch_to_block(bb);
+            fb.inline_asm(
+                AsmData {
+                    template: "nop\n.p2align 6\n.balign 4\n.align 2".into(),
+                    operands: vec![],
+                    clobbers: vec![],
+                    options: AsmOptions::default(),
+                },
+                TypeId::VOID,
+            );
+            fb.ret(&[]);
+        }
+        verify_module(&m).unwrap();
+        let func_syms = [SymRef(10)];
+        let ctx = ModuleCtx {
+            func_syms: &func_syms,
+            data_syms: &[],
+            extern_data: &[],
+            first_free_sym: 11,
+            pic: true,
+            emit_debug: false,
+            verify_regalloc: true,
+            force_dwarf_unwind: false,
+            patchable_min_prefix: 0,
+            outline_size_opt: false,
+        };
+        let compiled = compile_module(&m, &ctx).expect(".p2align 6 must compile");
+        assert_eq!(compiled.functions[0].align, 64);
+        assert!(
+            compiled.functions[0].bytes.len() >= 68,
+            "expected >= 64B aligned pad + ret, got {} bytes",
+            compiled.functions[0].bytes.len()
+        );
     }
 }

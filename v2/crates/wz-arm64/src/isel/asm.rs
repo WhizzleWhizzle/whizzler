@@ -3901,7 +3901,7 @@ fn validate_asm_step(step: &AsmStep, stmt: &str) -> Result<(), CodegenError> {
         AsmStep::Blr(rn) => check(&A64Inst::Blr { rn: dummy_g(rn) }),
         AsmStep::AdrpSym { rd, .. } => check(&A64Inst::Adrp { rd: dummy_g(rd), pages: 0 }),
         AsmStep::AddPageOffSym { rd, rn, .. } => check(&A64Inst::add_imm(AddSubOp::Add, Size::X, dummy_g(rd), dummy_g(rn), 0)),
-        AsmStep::Deferred(_) | AsmStep::ReferenceSym(_) => Ok(()),
+        AsmStep::Deferred(_) | AsmStep::ReferenceSym(_) | AsmStep::Align(_) => Ok(()),
     }
 }
 

@@ -20,6 +20,8 @@ use super::asm_x86_ext::{emit_mem_modrm, emit_rex_if_needed, emit_vex3, require_
 pub enum SysAsmInst {
     /// `vzeroall` (`C5 FC 77`).
     Vzeroall,
+    /// Inline-asm code alignment directive (`.p2align` / `.balign`), in power-of-two bytes.
+    Align(u32),
     /// `xsetbv` (`0F 01 D1`).
     Xsetbv,
     /// `xend` (`0F 01 D5`).
@@ -174,7 +176,7 @@ pub(super) fn collect_sys_literal_fixed_regs(
             out_gprs.insert(preg_gpr(Gpr::Rcx));
             out_gprs.insert(preg_gpr(Gpr::Rdx));
         }
-        SysAsmInst::Xend | SysAsmInst::Xtest | SysAsmInst::Xabort(_) => {}
+        SysAsmInst::Align(_) | SysAsmInst::Xend | SysAsmInst::Xtest | SysAsmInst::Xabort(_) => {}
         SysAsmInst::XbeginNext => {
             out_gprs.insert(preg_gpr(Gpr::Rax));
         }
@@ -276,6 +278,10 @@ pub(super) fn try_parse_sys_statement(
         if let Some(inst) = dedicated {
             return Ok(Some(inst));
         }
+    }
+
+    if matches!(mnem, ".p2align" | ".balign") && (1..=3).contains(&raw_operands.len()) {
+        return parse_x86_align_directive(mnem, raw_operands, slots).map(Some);
     }
 
     // 1-operand instructions.
@@ -802,8 +808,13 @@ pub(super) fn emit_sys_asm(
     resolve_vec: &mut dyn FnMut(AsmVecRegRef) -> Result<VecReg, CodegenError>,
     inst: &SysAsmInst,
 ) -> Result<(), CodegenError> {
+    if let SysAsmInst::Align(align) = inst {
+        asm.align_code(*align);
+        return Ok(());
+    }
     let enc = asm.encoder_mut();
     match inst {
+        SysAsmInst::Align(_) => unreachable!(),
         SysAsmInst::Vzeroall => enc.emit_raw(&[0xC5, 0xFC, 0x77]),
         SysAsmInst::Xsetbv => enc.emit_raw(&[0x0F, 0x01, 0xD1]),
         SysAsmInst::Xend => enc.emit_raw(&[0x0F, 0x01, 0xD5]),
@@ -1071,6 +1082,59 @@ pub(super) fn emit_sys_asm(
         }
     }
     Ok(())
+}
+
+fn parse_x86_align_directive(
+    mnem: &str,
+    raw_operands: &[&str],
+    slots: &[ArgSlot],
+) -> Result<SysAsmInst, CodegenError> {
+    let tok = raw_operands[0].trim();
+    let raw = if let Some((idx, None)) = super::asm::parse_placeholder(tok) {
+        match slots.get(idx) {
+            Some(ArgSlot::Const(v)) => u32::try_from(*v)
+                .map_err(|_| CodegenError::unsupported("inline asm alignment out of range"))?,
+            _ => {
+                return Err(CodegenError::unsupported(
+                    "inline asm alignment placeholder requires a `const` operand",
+                ));
+            }
+        }
+    } else if let Some(hex) = tok.strip_prefix("0x").or_else(|| tok.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16)
+            .map_err(|_| CodegenError::unsupported(&format!("invalid inline asm alignment `{tok}`")))?
+    } else {
+        tok.parse::<u32>()
+            .map_err(|_| CodegenError::unsupported(&format!("invalid inline asm alignment `{tok}`")))?
+    };
+    let bytes = match mnem {
+        ".p2align" => {
+            if raw > 12 {
+                return Err(CodegenError::unsupported(&format!(
+                    "inline asm `.p2align {raw}` exceeds 4096-byte alignment"
+                )));
+            }
+            1u32 << raw
+        }
+        ".balign" => {
+            if raw == 0 {
+                1
+            } else if !raw.is_power_of_two() || raw > 4096 {
+                return Err(CodegenError::unsupported(&format!(
+                    "inline asm `.balign {raw}` must be a power of two <= 4096"
+                )));
+            } else {
+                raw
+            }
+        }
+        _ => unreachable!(),
+    };
+    if bytes > 1 && raw_operands[1..].iter().any(|s| !s.trim().is_empty()) {
+        return Err(CodegenError::unsupported(&format!(
+            "inline asm `{mnem}` custom fill or max-skip is not supported"
+        )));
+    }
+    Ok(SysAsmInst::Align(bytes))
 }
 
 #[cfg(test)]
@@ -1578,5 +1642,30 @@ mod tests {
         if let SysAsmInst::TableEncoded { usage, .. } = avx512_sys {
             assert!(usage.uses_kreg, "masked EVEX instruction must set uses_kreg");
         }
+    }
+
+    #[test]
+    fn p2align_and_balign_parse_and_emit_nop_alignment() {
+        use super::{SysAsmInst, emit_sys_asm, try_parse_sys_statement};
+
+        let p2 = try_parse_sys_statement(".p2align", None, &["6"], false, &[])
+            .unwrap()
+            .expect(".p2align 6 must parse");
+        assert_eq!(p2, SysAsmInst::Align(64));
+        let ba = try_parse_sys_statement(".balign", None, &["32"], true, &[])
+            .unwrap()
+            .expect(".balign 32 must parse in AT&T syntax");
+        assert_eq!(ba, SysAsmInst::Align(32));
+
+        let mut asm = Assembler::new();
+        asm.nop_len(1);
+        let mut no_gpr = |_| unreachable!();
+        let mut no_vec = |_| unreachable!();
+        emit_sys_asm(&mut asm, &mut no_gpr, &mut no_vec, &p2).unwrap();
+        asm.ret();
+        let out = asm.finish(wz_target::ObjectFormat::Elf).unwrap();
+        assert_eq!(out.align, 64);
+        assert_eq!(out.bytes.len(), 65);
+        assert_eq!(out.bytes[64], 0xC3);
     }
 }

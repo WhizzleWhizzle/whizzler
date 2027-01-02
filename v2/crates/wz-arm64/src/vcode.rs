@@ -182,6 +182,8 @@ pub enum AsmStep {
     AddPageOffSym { rd: AsmGpr, rn: AsmGpr, sym: SymRef },
     /// Mach-O `.reference sym` / `.lazy_reference sym`: emits no code, keeps `sym` (`N_NO_DEAD_STRIP`).
     ReferenceSym(SymRef),
+    /// Code alignment directive (`.p2align` / `.balign` / `.align`), in power-of-two bytes.
+    Align(u32),
     /// Post-regalloc concrete assembly step targeting `asm_neon_ext` / `asm_forms` / `isa_tables`.
     Deferred(Box<AsmDeferred>),
 }
