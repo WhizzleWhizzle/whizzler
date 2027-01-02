@@ -622,7 +622,7 @@ impl Assembler {
                                     counts[target.index() as usize].saturating_add(1);
                             }
                         }
-                        Item::JumpTable { base, targets } => {
+                        Item::JumpTable { base, targets, .. } => {
                             if (base.index() as usize) < counts.len() {
                                 counts[base.index() as usize] =
                                     counts[base.index() as usize].saturating_add(1);
