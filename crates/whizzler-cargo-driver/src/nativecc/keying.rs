@@ -415,7 +415,11 @@ pub(crate) fn embeds_debug_comp_dir(line: &CcLine) -> bool {
             || tok.starts_with("-gdwarf")
             || tok.starts_with("-ggdb")
             || tok.starts_with("-gline-tables-only")
-            || matches!(tok.as_str(), "-g1" | "-g2" | "-g3")
+            || tok.starts_with("-gline-directives-only")
+            || matches!(
+                tok.as_str(),
+                "-g1" | "-g2" | "-g3" | "-gfull" | "-gused" | "-glldb" | "-gmlt" | "-gsce" | "-gdbx"
+            )
         {
             debug_on = true;
         } else if tok.starts_with("-fdebug-prefix-map=")
@@ -815,5 +819,41 @@ mod tests {
         .unwrap();
         assert_ne!(k_remapped.shared, k_plain.shared);
         assert_ne!(k_remapped.exact, k_plain.exact);
+    }
+
+    #[test]
+    fn nativecc_embeds_debug_comp_dir_recognizes_gfull_and_debug_aliases() {
+        let parse = |words: &str| {
+            let args: Vec<OsString> = words.split_whitespace().map(OsString::from).collect();
+            read_cc_line("cc", &args).unwrap()
+        };
+        let clang = ToolPrint {
+            text: "invoked /usr/bin/clang\nresolved /usr/bin/clang\nstat 0\nbanner\nApple clang version 17.0.0\n".into(),
+            sdk_roots: Vec::new(),
+            gnu: false,
+        };
+        let env = ConductorEnv::seeded_with([
+            (OsString::from(names::CARGO_MANIFEST_DIR), OsString::from("/work/cargo-home/ring-0.17.14")),
+            (OsString::from(names::OUT_DIR), OsString::from("/work/target/debug/build/ring-1/out")),
+        ]);
+        let cwd = Path::new("/work/cargo-home/ring-0.17.14");
+
+        for flag in ["-gfull", "-gused", "-glldb", "-gmlt", "-gline-directives-only", "-gsce", "-gdbx"] {
+            let c_line = parse(&format!("-O2 {flag} -c crypto/montgomery.c -o out/montgomery.o"));
+            assert!(embeds_debug_comp_dir(&c_line), "{flag} should mark C compile as embedding comp_dir");
+            assert!(
+                !plan_debug_remaps(&c_line, &clang, &env, cwd).flags.is_empty(),
+                "{flag} should trigger -fdebug-prefix-map injection"
+            );
+            assert!(
+                !embeds_debug_comp_dir(&parse(&format!("-O2 {flag} -g0 -c crypto/montgomery.c -o out/montgomery.o"))),
+                "{flag} overridden by -g0 should not embed comp_dir"
+            );
+        }
+
+        // Preprocessed assembly (.S) with Darwin's `-gfull` (e.g. `ring` under `CARGO_PROFILE_DEV_DEBUG=0`).
+        let asm_line = parse("-O2 -gfull -c pregenerated/aesv8-armx-ios64.S -o out/aesv8.o");
+        assert!(embeds_debug_comp_dir(&asm_line));
+        assert!(!plan_debug_remaps(&asm_line, &clang, &env, cwd).flags.is_empty());
     }
 }
