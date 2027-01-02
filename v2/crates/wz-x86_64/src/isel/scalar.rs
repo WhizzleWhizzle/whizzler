@@ -675,10 +675,11 @@ fn lower_int_binop(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenErro
                 }
             }
         }
-        if inst.op == Opcode::And && scalar_peep::try_lower_clear_lsb_ctz(ctx, lhs_v, rhs_v, size, dst)? {
-            return Ok(());
-        }
-        if inst.op == Opcode::And && fp_select::try_lower_and_zext_mask(ctx, lhs_v, rhs_v, size, dst)? {
+        if inst.op == Opcode::And
+            && (scalar_peep::try_lower_not_and_one(ctx, lhs_v, rhs_v, size, dst)?
+                || scalar_peep::try_lower_clear_lsb_ctz(ctx, lhs_v, rhs_v, size, dst)?
+                || fp_select::try_lower_and_zext_mask(ctx, lhs_v, rhs_v, size, dst)?)
+        {
             return Ok(());
         }
     } else if matches!(inst.op, Opcode::And | Opcode::Or | Opcode::Xor)
@@ -1337,6 +1338,9 @@ fn lower_int_overflow(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenE
             ctx.live_overflow_flags = Some((inst.result, cc));
         }
         Opcode::MulOverflow => {
+            if scalar_peep::try_lower_pow2_mul_overflow(ctx, lhs_v, rhs_v, size, signed, res_val, ovf_val, inst.result)? {
+                return Ok(());
+            }
             let lhs = ctx.val_reg(lhs_v)?;
             let rhs = ctx.val_reg(rhs_v)?;
             match size {
@@ -2747,25 +2751,17 @@ pub(super) fn emit_alu_ri(ctx: &mut LowerCtx<'_>, op: AluOp, size: GprSize, a: V
 // Comparisons, Select & Integer Conversions
 // ---------------------------------------------------------------------------
 
-pub(super) fn emit_scalar_icmp_flags(
-    ctx: &mut LowerCtx<'_>,
-    inst: Inst,
-) -> Result<Cc, CodegenError> {
+pub(super) fn emit_scalar_icmp_flags(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<Cc, CodegenError> {
     ctx.flush_carry_before_clobber();
     let ops = ctx.func.inst_raw_operands(&inst);
-    let lhs_v = ValueId::new(ops[0]);
-    let rhs_v = ValueId::new(ops[1]);
+    let (mut lhs_v, mut rhs_v) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
     let ty = ctx.val_ty(lhs_v);
-    let pred = ICmpPred::from_u16(inst.aux)
-        .ok_or_else(|| CodegenError::new("wz-x86_64: invalid ICmpPred".to_owned()))?;
-    let pred = scalar_i1::canonicalize_icmp_pred(ty, pred);
+    let raw_pred = ICmpPred::from_u16(inst.aux).ok_or_else(|| CodegenError::new("wz-x86_64: invalid ICmpPred".to_owned()))?;
+    let mut pred = scalar_i1::canonicalize_icmp_pred(ty, raw_pred);
     let size = int_gpr_size(ty)?;
-    if let Some(cc) = fp_select::try_emit_folded_cmp_flags(ctx, lhs_v, rhs_v, ty, size, pred)? {
-        return Ok(cc);
-    }
-    if let Some(cc) = fp_select::try_emit_icmp_zero_flags(ctx, lhs_v, rhs_v, ty, size, pred)? {
-        return Ok(cc);
-    }
+    scalar_peep::maybe_swap_icmp_const_lhs(ctx, inst, ty, &mut lhs_v, &mut rhs_v, &mut pred);
+    if let Some(cc) = fp_select::try_emit_folded_cmp_flags(ctx, lhs_v, rhs_v, ty, size, pred)? { return Ok(cc); }
+    if let Some(cc) = fp_select::try_emit_icmp_zero_flags(ctx, lhs_v, rhs_v, ty, size, pred)? { return Ok(cc); }
     let lhs = ctx.val_reg(lhs_v)?;
     if let Some(imm) = ctx.const_imm32(rhs_v, ty) {
         // Reuse flags from an immediately preceding `sub lhs, imm` in the same block.
@@ -3116,40 +3112,7 @@ fn producer_already_zero_extended(ctx: &LowerCtx<'_>, v: ValueId, src_ty: TypeId
     match src_ty {
         TypeId::I1 => matches!(def.op, Opcode::ICmp | Opcode::FCmp | Opcode::ConstZero | Opcode::ConstInt),
         TypeId::I8 | TypeId::I16 => scalar_peep::is_subword_zero_extended(ctx, v, src_ty, 4),
-        TypeId::I32 => matches!(
-            def.op,
-            Opcode::Load
-                | Opcode::AtomicLoad
-                | Opcode::ICmp
-                | Opcode::FCmp
-                | Opcode::VecExtractLane
-                | Opcode::VecMovemask
-                | Opcode::Popcnt
-                | Opcode::Clz
-                | Opcode::Ctz
-                | Opcode::ConstInt
-                | Opcode::ConstZero
-                | Opcode::ZExt
-                | Opcode::Add
-                | Opcode::Sub
-                | Opcode::Mul
-                | Opcode::UDiv
-                | Opcode::SDiv
-                | Opcode::URem
-                | Opcode::SRem
-                | Opcode::And
-                | Opcode::Or
-                | Opcode::Xor
-                | Opcode::Shl
-                | Opcode::LShr
-                | Opcode::AShr
-                | Opcode::Rotl
-                | Opcode::Rotr
-                | Opcode::Neg
-                | Opcode::Not
-                | Opcode::Bswap
-                | Opcode::BitRev
-        ),
+        TypeId::I32 => scalar_peep::producer_i32_zero_extended(ctx, v, 2),
         TypeId::I64 => true,
         _ => false,
     }

@@ -396,6 +396,34 @@ impl Encoder {
         )
     }
 
+    /// `vmovss dst, src1, src2` (`VEX.LIG.F3.0F.WIG 10 /r`): copies lane 0 from `src2` and lanes 1..3 from `src1`.
+    pub fn vmovss_rr(&mut self, dst: VecReg, src1: VecReg, src2: VecReg) -> Result<(), EncodeError> {
+        self.emit_vex_vec_rm(
+            VexSpec { map: 1, pp: 2, l: false, w: false, opcode: 0x10 },
+            dst,
+            src1,
+            VecRm::Reg(src2),
+            None,
+        )
+    }
+
+    /// `vinsertps dst, src1, src2, imm8` (`VEX.128.66.0F3A.WIG 21 /r ib`).
+    pub fn vinsertps(
+        &mut self,
+        dst: VecReg,
+        src1: VecReg,
+        src2: VecRm,
+        imm8: u8,
+    ) -> Result<(), EncodeError> {
+        self.emit_vex_vec_rm(
+            VexSpec { map: 3, pp: 1, l: false, w: false, opcode: 0x21 },
+            dst,
+            src1,
+            src2,
+            Some(imm8),
+        )
+    }
+
     /// `vmovsd xmm, m64` (`VEX.LIG.F2.0F.WIG 10 /r`, `vvvv = 0`).
     pub fn vmovsd_rm(&mut self, dst: VecReg, src: Mem) -> Result<(), EncodeError> {
         self.emit_vex_vec_rm(

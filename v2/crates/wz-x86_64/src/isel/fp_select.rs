@@ -1282,6 +1282,46 @@ pub(super) fn try_emit_icmp_zero_flags(
                     );
                     return Ok(Some(icmp_to_cc(pred)));
                 }
+                // `((x >> shift) & 1) ==/!= 0` -> `bt x, shift` (`B32`/`B64`),
+                // `((x >> (bits - 1)) & 1) ==/!= 0` -> `test x, x; jns/js`,
+                // `((x >> k) & 1) ==/!= 0` (`31..=62` on `B64`) -> `bt x, k`.
+                if raw_mask == 1
+                    && matches!(size, GprSize::B32 | GprSize::B64)
+                    && let Some(sdef) = ctx.same_block_def(src_v)
+                    && sdef.op == Opcode::LShr
+                {
+                    let sops = ctx.func.inst_raw_operands(&sdef);
+                    if sops.len() >= 2 {
+                        let (base_v, sh_v) = (ValueId::new(sops[0]), ValueId::new(sops[1]));
+                        let width_bits = if size == GprSize::B64 { 64u128 } else { 32u128 };
+                        if let Some(k) = ctx.const_int_val(sh_v) {
+                            if k == width_bits - 1 {
+                                let br = ctx.val_reg(base_v)?;
+                                ctx.vcode.push_inst(
+                                    MKind::Test { size, imm: None },
+                                    &[use_any(br), use_any(br)],
+                                );
+                                return Ok(Some(if pred == ICmpPred::Eq { Cc::Ns } else { Cc::S }));
+                            }
+                            if size == GprSize::B64 && (31..=62).contains(&k) {
+                                let br = ctx.val_reg(base_v)?;
+                                ctx.vcode.push_inst(
+                                    MKind::Bt { size: GprSize::B64, imm: Some(k as u8) },
+                                    &[use_any(br)],
+                                );
+                                return Ok(Some(if pred == ICmpPred::Eq { Cc::Ae } else { Cc::B }));
+                            }
+                        } else {
+                            let br = ctx.val_reg(base_v)?;
+                            let sr = ctx.val_reg(sh_v)?;
+                            ctx.vcode.push_inst(
+                                MKind::Bt { size, imm: None },
+                                &[use_any(br), use_any(sr)],
+                            );
+                            return Ok(Some(if pred == ICmpPred::Eq { Cc::Ae } else { Cc::B }));
+                        }
+                    }
+                }
                 let narrow = match (size, raw_mask) {
                     (GprSize::B64, 0xFFFF_FFFF) => Some(GprSize::B32),
                     (GprSize::B32 | GprSize::B64, 0xFFFF) => Some(GprSize::B16),
@@ -1310,6 +1350,83 @@ pub(super) fn try_emit_icmp_zero_flags(
                     );
                     return Ok(Some(icmp_to_cc(pred)));
                 }
+                // High-bit 64-bit masks that don't fit in `imm32` (e.g. `GLOBAL_PANIC_COUNT &
+                // 0x7FFF_FFFF_FFFF_FFFF != 0` in `Mutex::lock/unlock`): avoid 10-byte `movabs`!
+                if size == GprSize::B64
+                    && ctx.total_uses.get(lhs_v.index()).copied().unwrap_or(2) == 1
+                {
+                    let mask64 = raw_mask as u64;
+                    if mask64 == (1u64 << 63) {
+                        let sr = ctx.val_reg(src_v)?;
+                        ctx.vcode.push_inst(
+                            MKind::Test {
+                                size: GprSize::B64,
+                                imm: None,
+                            },
+                            &[use_any(sr), use_any(sr)],
+                        );
+                        return Ok(Some(if pred == ICmpPred::Eq { Cc::Ns } else { Cc::S }));
+                    }
+                    if mask64.is_power_of_two() && (31..=62).contains(&mask64.trailing_zeros()) {
+                        let sr = ctx.val_reg(src_v)?;
+                        ctx.vcode.push_inst(
+                            MKind::Bt {
+                                size: GprSize::B64,
+                                imm: Some(mask64.trailing_zeros() as u8),
+                            },
+                            &[use_any(sr)],
+                        );
+                        return Ok(Some(if pred == ICmpPred::Eq { Cc::Ae } else { Cc::B }));
+                    }
+                    if mask64 == u64::MAX >> 1 {
+                        let sr = ctx.val_reg(src_v)?;
+                        let tmp = ctx.vcode.new_vreg(RegClass::Gpr64);
+                        ctx.vcode.push_inst(
+                            MKind::AluRR {
+                                op: AluOp::Add,
+                                size: GprSize::B64,
+                            },
+                            &[use_any(sr), use_any(sr), def_tied(tmp, 0)],
+                        );
+                        return Ok(Some(icmp_to_cc(pred)));
+                    }
+                    if let Some(p1) = mask64.checked_add(1)
+                        && p1.is_power_of_two()
+                    {
+                        let k = p1.trailing_zeros();
+                        if (33..=62).contains(&k) {
+                            let sr = ctx.val_reg(src_v)?;
+                            let tmp = ctx.vcode.new_vreg(RegClass::Gpr64);
+                            ctx.vcode.push_inst(
+                                MKind::AluRI {
+                                    op: AluOp::Shl,
+                                    size: GprSize::B64,
+                                    imm: (64 - k) as i32,
+                                },
+                                &[use_any(sr), def_tied(tmp, 0)],
+                            );
+                            return Ok(Some(icmp_to_cc(pred)));
+                        }
+                    }
+                    if let Some(np1) = (!mask64).checked_add(1)
+                        && np1.is_power_of_two()
+                    {
+                        let k = np1.trailing_zeros();
+                        if (32..=62).contains(&k) {
+                            let sr = ctx.val_reg(src_v)?;
+                            let tmp = ctx.vcode.new_vreg(RegClass::Gpr64);
+                            ctx.vcode.push_inst(
+                                MKind::AluRI {
+                                    op: AluOp::Shr,
+                                    size: GprSize::B64,
+                                    imm: k as i32,
+                                },
+                                &[use_any(sr), def_tied(tmp, 0)],
+                            );
+                            return Ok(Some(icmp_to_cc(pred)));
+                        }
+                    }
+                }
             } else if ctx.total_uses.get(lhs_v.index()).copied().unwrap_or(2) == 1 {
                 let ar = ctx.val_reg(a)?;
                 let br = ctx.val_reg(b)?;
@@ -1319,6 +1436,20 @@ pub(super) fn try_emit_icmp_zero_flags(
                 );
                 return Ok(Some(icmp_to_cc(pred)));
             }
+        }
+    }
+    // 1b. `(x >> (bits - 1)) ==/!= 0` (sign-bit extraction) -> `test x, x; jns/js`.
+    if matches!(pred, ICmpPred::Eq | ICmpPred::Ne)
+        && matches!(size, GprSize::B32 | GprSize::B64)
+        && let Some(def) = ctx.same_block_def(lhs_v)
+        && def.op == Opcode::LShr
+    {
+        let ops = ctx.func.inst_raw_operands(&def);
+        let top = if size == GprSize::B64 { 63u128 } else { 31u128 };
+        if ops.len() >= 2 && ctx.const_int_val(ValueId::new(ops[1])) == Some(top) {
+            let br = ctx.val_reg(ValueId::new(ops[0]))?;
+            ctx.vcode.push_inst(MKind::Test { size, imm: None }, &[use_any(br), use_any(br)]);
+            return Ok(Some(if pred == ICmpPred::Eq { Cc::Ns } else { Cc::S }));
         }
     }
     // 2. Reuse flags from an immediately preceding `And`/`Or`/`Xor` (ZF/SF/OF=0 exact for

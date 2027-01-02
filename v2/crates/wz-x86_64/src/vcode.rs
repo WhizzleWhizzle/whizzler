@@ -700,6 +700,8 @@ pub enum MKind {
     CmpMemReg { size: GprSize, addr: VAddr, reg_lhs: bool },
     /// Bitwise test (`test r, r` or `test r, imm32`) setting `EFLAGS`.
     Test { size: GprSize, imm: Option<i32> },
+    /// Bit test (`bt r, r` or `bt r, imm8`) setting `EFLAGS.CF`.
+    Bt { size: GprSize, imm: Option<u8> },
     /// Scalar SSE floating-point compare (`ucomiss`/`ucomisd`) setting `(ZF, PF, CF)`.
     Ucomi { double: bool },
     /// Conditional byte set (`setcc r8` + zero-extend).
@@ -1653,7 +1655,7 @@ fn overwrites_eflags_without_reading(kind: &MKind) -> bool {
     match kind {
         MKind::Cmp { .. }
         | MKind::CmpMemImm { .. } | MKind::CmpMemReg { .. }
-        | MKind::Test { .. } | MKind::VecTestZero { .. }
+        | MKind::Test { .. } | MKind::Bt { .. } | MKind::VecTestZero { .. }
         | MKind::Ucomi { .. } | MKind::UcomiImm { .. } | MKind::UcomiMem { .. }
         | MKind::InlineFillDyn { .. }
         | MKind::InlineCopyDyn { .. }
@@ -1661,9 +1663,9 @@ fn overwrites_eflags_without_reading(kind: &MKind) -> bool {
         | MKind::UnaryR { op: UnaryOp::Neg, .. } => true,
         MKind::AddCarry { carry_in, .. } => carry_in.is_none(),
         MKind::SubBorrow { borrow_in, .. } => borrow_in.is_none(),
-        MKind::AluRR { op, .. } | MKind::AluRI { op, .. } => {
-            matches!(op, AluOp::Add | AluOp::Sub | AluOp::And | AluOp::Or | AluOp::Xor)
-        }
+        MKind::AluRR { op, .. } => matches!(op, AluOp::Add | AluOp::Sub | AluOp::And | AluOp::Or | AluOp::Xor),
+        MKind::AluRI { op, size, imm } => matches!(op, AluOp::Add | AluOp::Sub | AluOp::And | AluOp::Or | AluOp::Xor)
+            || (matches!(op, AluOp::Shl | AluOp::Shr | AluOp::Sar) && ((*imm as u32) & if *size == GprSize::B64 { 63 } else { 31 }) != 0),
         _ => false,
     }
 }

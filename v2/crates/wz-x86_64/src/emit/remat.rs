@@ -39,6 +39,9 @@ pub(super) fn eflags_dead_from(vcode: &VCode, start_idx: u32, blk_end: u32) -> b
             | MKind::CmpMemImm { .. }
             | MKind::CmpMemReg { .. }
             | MKind::Test { .. }
+            | MKind::Bt { .. }
+            | MKind::LockCmpXchg { .. }
+            | MKind::LockCmpXchg16B { .. }
             | MKind::VecTestZero { .. }
             | MKind::Ucomi { .. }
             | MKind::UcomiImm { .. }
@@ -50,8 +53,13 @@ pub(super) fn eflags_dead_from(vcode: &VCode, start_idx: u32, blk_end: u32) -> b
             | MKind::AluRI {
                 op: AluOp::Add | AluOp::Sub | AluOp::And | AluOp::Or | AluOp::Xor,
                 ..
-            }
-            | MKind::AluMem {
+            } => return true,
+            MKind::AluRI {
+                op: AluOp::Shl | AluOp::Shr | AluOp::Sar,
+                size,
+                imm,
+            } if ((*imm as u32) & if *size == GprSize::B64 { 63 } else { 31 }) != 0 => return true,
+            MKind::AluMem {
                 op: AluOp::Add | AluOp::Sub | AluOp::And | AluOp::Or | AluOp::Xor,
                 ..
             }
@@ -275,6 +283,30 @@ impl LeaRematTracker {
     }
 
     pub(super) fn apply_inst(&mut self, vcode: &VCode, alloc: &AllocOutput, inst: Inst) {
+        let kind = &vcode.insts[inst.index()].kind;
+        if matches!(
+            kind,
+            MKind::InlineAsm(_)
+                | MKind::InlineAsmBr(_)
+                | MKind::InlineFill { .. }
+                | MKind::InlineFillDyn { .. }
+                | MKind::InlineCopy { .. }
+                | MKind::InlineCopyDyn { .. }
+                | MKind::CpuidXgetbvProbe { .. }
+                | MKind::SwitchJumpTable(_)
+                | MKind::Switch128(_)
+                | MKind::TlsAddr { .. }
+                | MKind::VaStart
+                | MKind::DivRem { .. }
+                | MKind::DivRem128 { .. }
+                | MKind::ImulWide { .. }
+                | MKind::Atomic128MinMaxLibcall { .. }
+                | MKind::LockRmw { .. }
+                | MKind::LockRmw128 { .. }
+                | MKind::LockStore16B { .. }
+        ) {
+            self.gpr_vreg = [None; 16];
+        }
         let ops = vcode.inst_ops(inst);
         let regs = alloc.inst_allocs(inst);
         for op in ops {
@@ -286,6 +318,18 @@ impl LeaRematTracker {
         }
         for (op, &r) in ops.iter().zip(regs) {
             if let Operand::Def(v, _) | Operand::EarlyClobber(v, _) = *op {
+                // Invalidate any stale copies of `v` in other GPRs or spill slots before recording
+                // the new definition (keeps tracker sound even if a VReg is redefined mid-block).
+                for cell in &mut self.gpr_vreg {
+                    if *cell == Some(v) {
+                        *cell = None;
+                    }
+                }
+                for cell in &mut self.slot_vreg {
+                    if *cell == Some(v) {
+                        *cell = None;
+                    }
+                }
                 self.write_gpr(r, Some(v));
             }
         }
@@ -366,30 +410,55 @@ pub(super) fn emit_edits(
     for placed in edits {
         match placed.edit {
             Edit::Move { from, to, class } => {
-                emit_reg_move(asm, cfg, from, to, class)?;
-                if let Some(tr) = tracker.as_deref_mut()
-                    && class == RegClass::Gpr64
+                if class == RegClass::Gpr64
+                    && let Some(tr) = tracker.as_deref_mut()
                 {
                     let val = gpr_of(from).and_then(|g| tr.gpr_vreg[g.enc() as usize]);
+                    let dst_val = gpr_of(to).and_then(|g| tr.gpr_vreg[g.enc() as usize]);
+                    if val.is_some() && val == dst_val {
+                        continue;
+                    }
+                    emit_reg_move(asm, cfg, from, to, class)?;
                     tr.write_gpr(to, val);
+                } else {
+                    emit_reg_move(asm, cfg, from, to, class)?;
                 }
             }
             Edit::Spill { src, slot, class } => {
-                let mem = spill_slot_mem(frame, slot)?;
-                emit_spill(asm, cfg, frame, src, mem, class)?;
                 if let Some(tr) = tracker.as_deref_mut() {
                     let val = if class == RegClass::Gpr64 {
                         gpr_of(src).and_then(|g| tr.gpr_vreg[g.enc() as usize])
                     } else {
                         None
                     };
+                    if val.is_some()
+                        && tr.slot_vreg.get(slot.index()).copied().flatten() == val
+                    {
+                        continue;
+                    }
+                    let mem = spill_slot_mem(frame, slot)?;
+                    emit_spill(asm, cfg, frame, src, mem, class)?;
                     tr.write_slot(slot, val);
+                } else {
+                    let mem = spill_slot_mem(frame, slot)?;
+                    emit_spill(asm, cfg, frame, src, mem, class)?;
                 }
             }
             Edit::Reload { slot, dst, class } => {
                 if class == RegClass::Gpr64
                     && let Some(tr) = tracker.as_deref_mut()
                 {
+                    let slot_val = tr.slot_vreg.get(slot.index()).copied().flatten();
+                    if let Some(v) = slot_val
+                        && let Some(live_gpr) = tr.find_gpr(v)
+                    {
+                        let d = gpr_from_preg(dst)?;
+                        if d != live_gpr {
+                            asm.mov_rr(GprSize::B64, d, live_gpr)?;
+                            tr.write_gpr(dst, Some(v));
+                        }
+                        continue;
+                    }
                     if let Some((v, lea_mem)) = tr.try_remat_lea(vcode, slot) {
                         let d = gpr_from_preg(dst)?;
                         asm.lea(GprSize::B64, d, lea_mem)?;
@@ -398,8 +467,7 @@ pub(super) fn emit_edits(
                     }
                     let mem = spill_slot_mem(frame, slot)?;
                     emit_reload(asm, cfg, frame, dst, mem, class)?;
-                    let val = tr.slot_vreg.get(slot.index()).copied().flatten();
-                    tr.write_gpr(dst, val);
+                    tr.write_gpr(dst, slot_val);
                 } else {
                     let mem = spill_slot_mem(frame, slot)?;
                     emit_reload(asm, cfg, frame, dst, mem, class)?;

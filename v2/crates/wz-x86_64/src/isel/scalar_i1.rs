@@ -68,6 +68,19 @@ pub(super) fn lower_int_unop(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), C
     let dst = ctx.val_reg(inst.result)?;
     if ty == TypeId::I1 {
         if inst.op == Opcode::Not {
+            if is_canonical_i1_byte(ctx, src_v, 4)
+                && super::scalar_peep::all_uses_byte_only_in_block(ctx, inst.result)
+            {
+                ctx.vcode.push_inst(
+                    MKind::AluRI {
+                        op: AluOp::Xor,
+                        size: GprSize::B8,
+                        imm: 1,
+                    },
+                    &[use_any(src), def_tied(dst, 0)],
+                );
+                return Ok(());
+            }
             let inv = ctx.vcode.new_vreg(RegClass::Gpr64);
             ctx.vcode.push_inst(
                 MKind::UnaryR {
