@@ -180,6 +180,8 @@ pub enum AsmStep {
     AdrpSym { rd: AsmGpr, sym: SymRef },
     /// `add rd, rn, sym@PAGEOFF` (`RelocKind::PageOff12`) for inline-asm `sym` operands.
     AddPageOffSym { rd: AsmGpr, rn: AsmGpr, sym: SymRef },
+    /// Mach-O `.reference sym` / `.lazy_reference sym`: emits no code, keeps `sym` (`N_NO_DEAD_STRIP`).
+    ReferenceSym(SymRef),
     /// Post-regalloc concrete assembly step targeting `asm_neon_ext` / `asm_forms` / `isa_tables`.
     Deferred(Box<AsmDeferred>),
 }

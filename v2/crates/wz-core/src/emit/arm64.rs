@@ -311,7 +311,11 @@ impl Arm64Emitter {
                     local_vars: Vec::new(),
                 })
                 .collect();
-            let mut global_asm_retained = Vec::new();
+            let mut global_asm_retained: Vec<ObjSymbolId> = compiled
+                .inline_asm_retained
+                .into_iter()
+                .map(|s| ObjSymbolId(s.0))
+                .collect();
             let global_asm_data = compiled
                 .global_asm_data
                 .into_iter()

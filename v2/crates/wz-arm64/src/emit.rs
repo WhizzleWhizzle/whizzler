@@ -4670,22 +4670,13 @@ impl Emitter<'_> {
                     self.record_non_invoke_call();
                     self.a.bl(target);
                 }
-                AsmStep::Cbz {
-                    size,
-                    nonzero,
-                    rt,
-                    label_slot,
-                } => {
-                    let rt = self.resolve_asm_gpr(i, rt);
-                    let target = asm_labels[label_slot as usize];
-                    if nonzero {
-                        self.a.cbnz(size, rt, target);
-                    } else {
-                        self.a.cbz(size, rt, target);
-                    }
-                }
+                AsmStep::Cbz { size, nonzero, rt, label_slot } => {
+            let (rt, target) = (self.resolve_asm_gpr(i, rt), asm_labels[label_slot as usize]);
+            if nonzero { self.a.cbnz(size, rt, target); } else { self.a.cbz(size, rt, target); }
+        }
         AsmStep::AdrpSym { rd, sym } => self.a.adrp_sym(self.resolve_asm_gpr(i, rd), sym, 0),
         AsmStep::AddPageOffSym { rd, rn, sym } => self.a.add_pageoff(self.resolve_asm_gpr(i, rd), self.resolve_asm_gpr(i, rn), sym, 0),
+        AsmStep::ReferenceSym(_) => {}
         AsmStep::Deferred(ref def) => {
             let inst = crate::isel::asm::asm_late::emit_deferred_step(def, |k| self.op_reg(i, usize::from(k)))?;
             if is_a64_call(&inst) { self.record_non_invoke_call(); }

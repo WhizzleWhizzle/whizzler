@@ -430,8 +430,61 @@ pub(super) fn try_parse_sym_page_op(
             }
             Some(Ok(AsmStep::AddPageOffSym { rd, rn, sym }))
         }
+        (".reference" | ".lazy_reference", [sym_tok]) => {
+            let sym = match resolve_sym_token(sym_tok.trim())? {
+                Ok(s) => s,
+                Err(e) => return Some(Err(e)),
+            };
+            Some(Ok(AsmStep::ReferenceSym(sym)))
+        }
         _ => None,
     }
+}
+
+/// Scans module inline-assembly templates for Mach-O `.reference` / `.lazy_reference`
+/// symbol directives so the object emitter marks those symbols `N_NO_DEAD_STRIP`
+/// (even when a function body is served from the monomorphization cache).
+pub(crate) fn collect_inline_asm_retained(mi: &crate::isel::ModuleInfo<'_>) -> Vec<crate::enc::SymRef> {
+    let mut out = Vec::new();
+    for f in &mi.m.functions {
+        for asm in &f.aux_asm {
+            if !asm.template.contains(".reference") && !asm.template.contains(".lazy_reference") {
+                continue;
+            }
+            let Ok(cleaned) = super::strip_asm_comments(&asm.template) else {
+                continue;
+            };
+            for raw_stmt in cleaned.split(['\n', ';']) {
+                let mut stmt = raw_stmt.trim();
+                while let Some((_, rest)) = strip_any_leading_label(stmt) {
+                    stmt = rest.trim();
+                }
+                let mut split = stmt.splitn(2, |c: char| c.is_ascii_whitespace());
+                let mn = split.next().unwrap_or("").to_ascii_lowercase();
+                if !matches!(mn.as_str(), ".reference" | ".lazy_reference") {
+                    continue;
+                }
+                let tok = split.next().unwrap_or("").trim();
+                let sym = if let Some((idx, None)) = parse_placeholder(tok) {
+                    match asm.operands.get(idx) {
+                        Some(wz_ir::AsmOperandKind::Sym(wz_ir::GlobalRef::Func(id))) => {
+                            mi.func_syms.get(id.index()).copied()
+                        }
+                        Some(wz_ir::AsmOperandKind::Sym(wz_ir::GlobalRef::Data(id))) => {
+                            mi.data_syms.get(id.index()).copied()
+                        }
+                        _ => None,
+                    }
+                } else {
+                    resolve_module_sym(mi, tok)
+                };
+                if let Some(s) = sym && !out.contains(&s) {
+                    out.push(s);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Attempts to parse an instruction containing `${...}` placeholders into an
@@ -1405,5 +1458,46 @@ mod tests {
                 "unexpected GPR<->FP fmov in {words:x?}"
             );
         }
+    }
+
+    #[test]
+    fn macho_reference_directive_emits_zero_code_and_retains_extern_sym() {
+        let mut m = Module::new(TargetSpec::parse("aarch64-apple-darwin").unwrap());
+        let void_sig = Signature::new(vec![], vec![], CallingConv::AppleAapcs64);
+        let ext_id = m.declare_extern_func("__dtrace_typedefs$nextest$v2", void_sig.clone());
+        let fid = m.define_function("fire_probe", void_sig, None);
+        {
+            let f = m.defined_func_mut(fid).unwrap();
+            let bb = f.create_block();
+            let mut fb = FunctionBuilder::new(f);
+            fb.switch_to_block(bb);
+            fb.inline_asm(
+                AsmData {
+                    template: ".reference ${0}".into(),
+                    operands: vec![AsmOperandKind::Sym(wz_ir::GlobalRef::Func(ext_id))],
+                    clobbers: vec![],
+                    options: AsmOptions::default(),
+                },
+                TypeId::VOID,
+            );
+            fb.ret(&[]);
+        }
+        verify_module(&m).unwrap();
+        let func_syms = [SymRef(10), SymRef(11)];
+        let ctx = ModuleCtx {
+            func_syms: &func_syms,
+            data_syms: &[],
+            extern_data: &[],
+            first_free_sym: 12,
+            pic: true,
+            emit_debug: false,
+            verify_regalloc: true,
+            force_dwarf_unwind: false,
+            patchable_min_prefix: 0,
+            outline_size_opt: false,
+        };
+        let compiled = compile_module(&m, &ctx).expect(".reference directive must compile");
+        assert!(compiled.functions[0].relocs.is_empty(), "expected 0 relocs for .reference");
+        assert_eq!(compiled.inline_asm_retained, vec![SymRef(10)]);
     }
 }

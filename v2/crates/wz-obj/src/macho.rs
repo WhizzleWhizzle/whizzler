@@ -286,7 +286,7 @@ fn build_macho_writer<'a>(
             &mut writer,
             ext,
             true,
-            false,
+            retained_set.contains(&ext.id),
             emit_debug,
             strip_local_symbols,
             true,

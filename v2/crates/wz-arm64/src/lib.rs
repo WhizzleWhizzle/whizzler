@@ -308,6 +308,9 @@ pub struct CompiledModule {
     /// Existing IR symbol IDs marked `.weak`/`.weak_reference` (without being defined in
     /// `global_asm!`) so the object driver can set `weak_import = true` on them.
     pub global_asm_weak_externs: Vec<SymRef>,
+    /// Existing IR symbol IDs marked `.reference`/`.lazy_reference` in inline assembly
+    /// so the Mach-O emitter marks them `N_NO_DEAD_STRIP`.
+    pub inline_asm_retained: Vec<SymRef>,
 }
 
 pub use isel::ElfTlsModel;
@@ -1014,6 +1017,7 @@ pub fn compile_module_with_opt_mono_cache_threads_nounwind_tls_and_dllimport(
             });
         }
     }
+    let inline_asm_retained = isel::asm::asm_late::collect_inline_asm_retained(&mi);
     Ok(CompiledModule {
         functions,
         helper_externs,
@@ -1022,6 +1026,7 @@ pub fn compile_module_with_opt_mono_cache_threads_nounwind_tls_and_dllimport(
         global_asm_data: global_asm_out.data,
         global_asm_externs: global_asm_out.externs,
         global_asm_weak_externs: global_asm_out.weak_extern_syms,
+        inline_asm_retained,
     })
 }
 
