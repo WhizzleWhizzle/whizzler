@@ -983,6 +983,7 @@ fn compile_one(
     let mut lowered = lower_function(mi, f)?;
     if f.meta.opt_level.is_optimized() {
         vcode_hoist::hoist_loop_movabs(&mut lowered.vcode);
+        vcode_hoist::propagate_copy_remat(&mut lowered.vcode);
     }
     lowered.vcode.sink_spills = matches!(
         f.meta.opt_level,

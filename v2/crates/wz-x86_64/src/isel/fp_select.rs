@@ -1305,6 +1305,72 @@ pub(super) fn try_emit_icmp_zero_flags(
                     );
                     return Ok(Some(icmp_to_cc(pred)));
                 }
+                // High-bit 64-bit masks that don't fit in `imm32` (e.g. `GLOBAL_PANIC_COUNT &
+                // 0x7FFF_FFFF_FFFF_FFFF != 0` in `Mutex::lock/unlock`): avoid 10-byte `movabs`!
+                if size == GprSize::B64
+                    && ctx.total_uses.get(lhs_v.index()).copied().unwrap_or(2) == 1
+                {
+                    let mask64 = raw_mask as u64;
+                    if mask64 == (1u64 << 63) {
+                        let sr = ctx.val_reg(src_v)?;
+                        ctx.vcode.push_inst(
+                            MKind::Test {
+                                size: GprSize::B64,
+                                imm: None,
+                            },
+                            &[use_any(sr), use_any(sr)],
+                        );
+                        return Ok(Some(if pred == ICmpPred::Eq { Cc::Ns } else { Cc::S }));
+                    }
+                    if mask64 == u64::MAX >> 1 {
+                        let sr = ctx.val_reg(src_v)?;
+                        let tmp = ctx.vcode.new_vreg(RegClass::Gpr64);
+                        ctx.vcode.push_inst(
+                            MKind::AluRR {
+                                op: AluOp::Add,
+                                size: GprSize::B64,
+                            },
+                            &[use_any(sr), use_any(sr), def_tied(tmp, 0)],
+                        );
+                        return Ok(Some(icmp_to_cc(pred)));
+                    }
+                    if let Some(p1) = mask64.checked_add(1)
+                        && p1.is_power_of_two()
+                    {
+                        let k = p1.trailing_zeros();
+                        if (33..=62).contains(&k) {
+                            let sr = ctx.val_reg(src_v)?;
+                            let tmp = ctx.vcode.new_vreg(RegClass::Gpr64);
+                            ctx.vcode.push_inst(
+                                MKind::AluRI {
+                                    op: AluOp::Shl,
+                                    size: GprSize::B64,
+                                    imm: (64 - k) as i32,
+                                },
+                                &[use_any(sr), def_tied(tmp, 0)],
+                            );
+                            return Ok(Some(icmp_to_cc(pred)));
+                        }
+                    }
+                    if let Some(np1) = (!mask64).checked_add(1)
+                        && np1.is_power_of_two()
+                    {
+                        let k = np1.trailing_zeros();
+                        if (32..=62).contains(&k) {
+                            let sr = ctx.val_reg(src_v)?;
+                            let tmp = ctx.vcode.new_vreg(RegClass::Gpr64);
+                            ctx.vcode.push_inst(
+                                MKind::AluRI {
+                                    op: AluOp::Shr,
+                                    size: GprSize::B64,
+                                    imm: k as i32,
+                                },
+                                &[use_any(sr), def_tied(tmp, 0)],
+                            );
+                            return Ok(Some(icmp_to_cc(pred)));
+                        }
+                    }
+                }
             } else if ctx.total_uses.get(lhs_v.index()).copied().unwrap_or(2) == 1 {
                 let ar = ctx.val_reg(a)?;
                 let br = ctx.val_reg(b)?;

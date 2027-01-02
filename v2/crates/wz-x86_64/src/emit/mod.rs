@@ -610,8 +610,8 @@ pub(crate) fn emit_function_detailed(
     }
     let mut emit_pos_of = vec![0usize; num_blocks];
     for (pos, &bi) in emit_order.iter().enumerate() { emit_pos_of[bi] = pos; }
-    let has_lea_remat = vcode.lea_remat.iter().any(Option::is_some);
-    let mut lea_tracker = has_lea_remat.then(|| LeaRematTracker::new(&alloc.spill_slots));
+    let need_tracker = vcode.lea_remat.iter().any(Option::is_some) || !alloc.spill_slots.slots.is_empty();
+    let mut lea_tracker = need_tracker.then(|| LeaRematTracker::new(&alloc.spill_slots));
 
     for (emit_pos, &bi) in emit_order.iter().enumerate() {
         let blk = &vcode.blocks[bi];

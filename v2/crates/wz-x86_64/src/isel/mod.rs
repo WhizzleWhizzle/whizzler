@@ -1822,6 +1822,9 @@ impl<'a> LowerCtx<'a> {
             let off = ValueId::new(ops[1]);
             let off_ty = self.val_ty(off);
             if let Some(disp) = self.const_imm32(off, off_ty) {
+                if let Some(chained) = scalar::scalar_peep::try_fold_cross_block_ptr_offset_disp(self, base, disp)? {
+                    return Ok(chained);
+                }
                 if is_same_block
                     && let Some(bdef) = self.same_block_def(base)
                     && bdef.op == Opcode::PtrOffset
@@ -1829,21 +1832,6 @@ impl<'a> LowerCtx<'a> {
                         let bops = self.func.inst_raw_operands(&bdef);
                         let inner_base = ValueId::new(bops[0]);
                         let inner_off = ValueId::new(bops[1]);
-                        // Fold chained constant displacements `PtrOffset(PtrOffset(base, d1), d2)`
-                        // directly into `[base + (d1 + d2)]` when the sum fits in `disp32`.
-                        if let Some(d1) = self.const_imm32(inner_off, self.val_ty(inner_off))
-                            && let Some(total_disp) = d1.checked_add(disp)
-                        {
-                            let base_r = self.val_reg(inner_base)?;
-                            return Ok((
-                                VAddr::BaseDisp {
-                                    base_op: 0,
-                                    disp: total_disp,
-                                    seg: None,
-                                },
-                                vec![use_any(base_r)],
-                            ));
-                        }
                         if let Some(folded) = scalar::scalar_peep::try_fold_inner_ptr_offset_addr(
                             self, base, inner_base, inner_off, disp, def_bb,
                         )? {
