@@ -1008,3 +1008,172 @@ fn tiny_const_loop_unroll_peels_2_trip_outer_loop_with_inner_loop_and_call() {
     );
 }
 
+#[test]
+fn peel_const_backedge_preserves_dominance_on_multi_exit_and_unreachable_uses() {
+    let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
+    // Case 1: header exits to `normal_exit` (`succs = [done]`, sole normal exit), while body
+    // defines `%v_body` (does NOT dominate `hdr`) and uses it in an unreachable block outside
+    // the loop. Previously `single_normal` blindly inserted an LCSSA PHI for `%v_body` in
+    // `normal_exit`, failing dominance on predecessor `hdr`.
+    {
+        let mut mb = ModuleBuilder::new(target);
+        let k = mb.declare_function(
+            "peel_unreachable_body_use",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(k);
+            let seed = fb.param(0);
+            let ph = fb.create_block();
+            let hdr = fb.create_block();
+            let body = fb.create_block();
+            let normal_exit = fb.create_block();
+            let done = fb.create_block();
+            let dead_user = fb.create_block();
+
+            fb.switch_to_block(ph);
+            let c0 = fb.const_int(TypeId::I64, 0);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let c3 = fb.const_int(TypeId::I64, 3);
+            fb.jump(hdr);
+
+            fb.switch_to_block(hdr);
+            let (i_id, i) = fb.phi(TypeId::I64, &[(ph, c0)]);
+            let (acc_id, acc) = fb.phi(TypeId::I64, &[(ph, seed)]);
+            let at_end = fb.icmp(ICmpPred::Uge, i, c3);
+            fb.branch(at_end, normal_exit, body);
+
+            fb.switch_to_block(body);
+            let v_body = fb.binop(Opcode::Add, InstFlags::NONE, acc, i);
+            let i_next = fb.binop(Opcode::Add, InstFlags::NONE, i, c1);
+            fb.jump(hdr);
+            fb.add_phi_incoming(i_id, body, i_next);
+            fb.add_phi_incoming(acc_id, body, v_body);
+
+            fb.switch_to_block(normal_exit);
+            fb.jump(done);
+
+            fb.switch_to_block(done);
+            fb.ret(&[acc]);
+
+            fb.switch_to_block(dead_user);
+            let dead_sum = fb.binop(Opcode::Add, InstFlags::NONE, v_body, c1);
+            fb.ret(&[dead_sum]);
+            fb.finish();
+        }
+        let entry = mb.declare_function("main", vec![], vec![TypeId::I64], CallingConv::C);
+        {
+            let mut fb = mb.build_function(entry);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            let s = fb.const_int(TypeId::I64, 10);
+            let r = fb.call(k, &[s], TypeId::I64, None, None).unwrap();
+            fb.ret(&[r]);
+            fb.finish();
+        }
+        let m = mb.finish();
+        wz_ir::verify_module(&m).unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let after = diff_check_pass(
+            &m,
+            &TinyConstLoopUnrollPass,
+            entry,
+            &[],
+            cfg,
+            InterpConfig::default(),
+        )
+        .expect("peeling with unreachable outside use of body value must preserve dominance");
+        wz_ir::verify_module(&after).unwrap();
+        assert!(after.defined_func(k).unwrap().blocks.len() > m.defined_func(k).unwrap().blocks.len());
+    }
+
+    // Case 2: body defines `%v_body` (does NOT dominate `hdr -> normal_exit`) and escapes
+    // through a shared non-pure side exit (`side_exit` with `succs == []` and an unreachable
+    // outside pred). Must NEVER insert an undominated LCSSA PHI in `normal_exit`.
+    {
+        let mut mb = ModuleBuilder::new(target);
+        let k = mb.declare_function(
+            "peel_shared_side_exit",
+            vec![TypeId::I64, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(k);
+            let seed = fb.param(0);
+            let stop_at = fb.param(1);
+            let ph = fb.create_block();
+            let hdr = fb.create_block();
+            let body = fb.create_block();
+            let latch = fb.create_block();
+            let normal_exit = fb.create_block();
+            let done = fb.create_block();
+            let dead_pred = fb.create_block();
+            let shared_ret = fb.create_block();
+
+            fb.switch_to_block(ph);
+            let c0 = fb.const_int(TypeId::I64, 0);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let c3 = fb.const_int(TypeId::I64, 3);
+            fb.jump(hdr);
+
+            fb.switch_to_block(hdr);
+            let (i_id, i) = fb.phi(TypeId::I64, &[(ph, c0)]);
+            let (acc_id, acc) = fb.phi(TypeId::I64, &[(ph, seed)]);
+            let at_end = fb.icmp(ICmpPred::Uge, i, c3);
+            fb.branch(at_end, normal_exit, body);
+
+            fb.switch_to_block(body);
+            let v_body = fb.binop(Opcode::Add, InstFlags::NONE, acc, i);
+            let hit = fb.icmp(ICmpPred::Eq, i, stop_at);
+            fb.branch(hit, shared_ret, latch);
+
+            fb.switch_to_block(latch);
+            let i_next = fb.binop(Opcode::Add, InstFlags::NONE, i, c1);
+            fb.jump(hdr);
+            fb.add_phi_incoming(i_id, latch, i_next);
+            fb.add_phi_incoming(acc_id, latch, v_body);
+
+            fb.switch_to_block(normal_exit);
+            fb.jump(done);
+
+            fb.switch_to_block(done);
+            fb.ret(&[acc]);
+
+            fb.switch_to_block(dead_pred);
+            fb.jump(shared_ret);
+
+            fb.switch_to_block(shared_ret);
+            fb.ret(&[v_body]);
+            fb.finish();
+        }
+        let entry = mb.declare_function("main", vec![], vec![TypeId::I64], CallingConv::C);
+        {
+            let mut fb = mb.build_function(entry);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            let s = fb.const_int(TypeId::I64, 10);
+            let st = fb.const_int(TypeId::I64, 1);
+            let r = fb.call(k, &[s, st], TypeId::I64, None, None).unwrap();
+            fb.ret(&[r]);
+            fb.finish();
+        }
+        let m = mb.finish();
+        wz_ir::verify_module(&m).unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let after = diff_check_pass(
+            &m,
+            &TinyConstLoopUnrollPass,
+            entry,
+            &[],
+            cfg,
+            InterpConfig::default(),
+        )
+        .expect("peeling with non-pure side exit using body value must preserve dominance");
+        wz_ir::verify_module(&after).unwrap();
+    }
+}
+
+
