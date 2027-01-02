@@ -47,20 +47,25 @@ SOURCE_EXTENSIONS = {
 COMPILER_PREFIXES = (
     "v2/",
     "crates/",
-    "bench/paired200/",
-    "bench/systems100/",
-    "bench/assembly/",
-    "bench/workloads/",
+    "bench/runtime/algorithms200/",
+    "bench/runtime/systems100/",
+    "bench/internal/micro/assembly/",
+    "bench/live/fixtures/",
+    "bench/lib/",
 )
 COMPILER_EXACT = {
     "Cargo.toml",
     "Cargo.lock",
-    "bench/crates.py",
-    "bench/hw_metrics.py",
-    "bench/hw_counters.rs",
+    "bench/compile/workspaces25/crates.py",
+    "bench/lib/hw_metrics.py",
+    "bench/lib/hw_counters.rs",
     "scripts/pr_gate.py",
     ".github/workflows/pr-gate.yml",
 }
+
+COMPLETENESS_PREFIXES = (
+    "tools/opcode_audit/",
+)
 
 
 def is_source_file(rel_path: str) -> bool:
@@ -69,7 +74,7 @@ def is_source_file(rel_path: str) -> bool:
 
 def touches_compiler_scope(files: list[str]) -> bool:
     for f in files:
-        if f in COMPILER_EXACT or f.startswith(COMPILER_PREFIXES):
+        if f in COMPILER_EXACT or f.startswith(COMPILER_PREFIXES) or f.startswith(COMPLETENESS_PREFIXES):
             return True
     return False
 
@@ -665,6 +670,119 @@ def write_step_summary(lines: list[str]) -> None:
         fh.write("\n".join(lines) + "\n")
 
 
+def check_completeness_report(
+    report_path: Path, *, allow_skipped: bool = False
+) -> tuple[list[str], dict]:
+    """Validate a tools.opcode_audit JSON report against zero regressions."""
+    errors: list[str] = []
+    summary: dict = {"rows": [], "regressions": 0, "newly_fixed": 0}
+    if not report_path.is_file():
+        return [f"Missing completeness report: {report_path}"], summary
+    try:
+        doc = json.loads(report_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return [f"Invalid completeness report {report_path}: {exc}"], summary
+    if (
+        not isinstance(doc, dict)
+        or type(doc.get("schema_version")) is not int
+        or doc.get("schema_version") != 1
+    ):
+        return [f"Unsupported completeness report schema in {report_path}"], summary
+
+    layers = doc.get("layers")
+    if not isinstance(layers, dict) or not layers:
+        return [f"Completeness report {report_path} has no evaluated layers"], summary
+
+    def _fmt_cov(passed: int, total: int) -> str:
+        if total <= 0:
+            return "—"
+        return f"{passed}/{total} ({(100.0 * passed / total):.1f}%)"
+
+    if isinstance(layers.get("ir_matrix"), dict):
+        for arch, info in sorted(layers["ir_matrix"].get("arches", {}).items()):
+            if not isinstance(info, dict):
+                continue
+            summary["rows"].append(
+                {
+                    "layer": "IR Matrix",
+                    "scope": arch,
+                    "coverage": _fmt_cov(int(info.get("passed", 0)), int(info.get("total_cells", 0))),
+                    "known_gaps": len(info.get("known_gaps", [])),
+                    "regressions": len(info.get("regressions", [])),
+                    "status": str(info.get("status", "UNKNOWN")),
+                }
+            )
+    if isinstance(layers.get("intrinsics"), dict):
+        info = layers["intrinsics"]
+        summary["rows"].append(
+            {
+                "layer": "Intrinsics",
+                "scope": "core::arch + simd_*",
+                "coverage": _fmt_cov(
+                    int(info.get("total_passed", 0)), int(info.get("total_intrinsics", 0))
+                ),
+                "known_gaps": len(info.get("known_gaps", [])),
+                "regressions": len(info.get("regressions", [])),
+                "status": str(info.get("status", "UNKNOWN")),
+            }
+        )
+        for sym in info.get("undefined_llvm_syms", []):
+            errors.append(f"completeness intrinsics undefined llvm symbol: {sym}")
+        for enc in info.get("invalid_disasm", []):
+            errors.append(f"completeness intrinsics invalid encoding: {enc}")
+        tiers = info.get("tiers")
+        if isinstance(tiers, dict):
+            for tname, tinfo in sorted(tiers.items()):
+                if not isinstance(tinfo, dict):
+                    continue
+                tstatus = str(tinfo.get("status", "ok"))
+                if tstatus == "error":
+                    errors.append(
+                        f"completeness intrinsics.{tname} error: {tinfo.get('error', 'compile error')}"
+                    )
+                elif not allow_skipped and tstatus.startswith("skipped"):
+                    errors.append(f"completeness intrinsics.{tname} was skipped ({tstatus})")
+    if isinstance(layers.get("isa_diff"), dict):
+        for arch, info in sorted(layers["isa_diff"].get("arches", {}).items()):
+            if not isinstance(info, dict):
+                continue
+            summary["rows"].append(
+                {
+                    "layer": "ISA Diff",
+                    "scope": f"{arch} ({info.get('oracle', '')})".strip(),
+                    "coverage": _fmt_cov(
+                        int(info.get("supported_forms", 0)), int(info.get("total_valid_forms", 0))
+                    ),
+                    "known_gaps": len(info.get("known_gaps", [])),
+                    "regressions": len(info.get("regressions", [])),
+                    "status": str(info.get("status", "UNKNOWN")),
+                }
+            )
+            for panic in info.get("panics", []):
+                errors.append(f"completeness isa_diff.{arch} encoder panic: {panic}")
+            if not allow_skipped and str(info.get("status", "")).startswith("skipped"):
+                errors.append(f"completeness isa_diff.{arch} was skipped ({info.get('status')})")
+
+    regressions = doc.get("regressions", [])
+    newly_fixed = doc.get("newly_fixed", [])
+    hard_errors = doc.get("errors", [])
+    if not isinstance(regressions, list) or not isinstance(newly_fixed, list) or not isinstance(hard_errors, list):
+        return [f"Invalid completeness report list fields in {report_path}"], summary
+    summary["regressions"] = len(regressions)
+    summary["newly_fixed"] = len(newly_fixed)
+
+    for hard in hard_errors:
+        errors.append(f"completeness error: {hard}")
+    for reg in regressions[:30]:
+        errors.append(f"completeness regression: {reg}")
+    if len(regressions) > 30:
+        errors.append(f"completeness regression: ... and {len(regressions) - 30} more")
+    if doc.get("status") != "PASS" and not errors:
+        errors.append(f"completeness report status is {doc.get('status')!r}, expected 'PASS'")
+
+    return errors, summary
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Whizzler PR size, line-cap, and benchmark gate.")
     p.add_argument("--repo", type=Path, default=Path("."), help="Path to git repository root.")
@@ -713,7 +831,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--fallback-min-wins", type=int)
     p.add_argument("--fallback-min-speedup", type=float)
     p.add_argument("--fallback-min-geomean", type=float)
-    p.add_argument("--check-crates", type=Path, default=None, help="Validate bench/crates.py JSON report.")
+    p.add_argument("--check-crates", type=Path, default=None, help="Validate bench/compile/workspaces25/crates.py JSON report.")
+    p.add_argument(
+        "--check-completeness",
+        type=Path,
+        default=None,
+        help="Validate tools.opcode_audit JSON report against zero ratchet regressions.",
+    )
     p.add_argument("--crates-profile", choices=["release", "debug"], default="release")
     p.add_argument("--expected-projects", type=str, default="serde_json,ripgrep,just,bat")
     p.add_argument("--min-compile-speedup", type=float, default=1.0, help="Minimum aggregate compile speedup vs Cargo.")
@@ -905,6 +1029,30 @@ def main(argv: list[str] | None = None) -> int:
                 "",
             ]
         )
+
+    if args.check_completeness is not None:
+        comp_errs, comp_sum = check_completeness_report(args.check_completeness)
+        errors.extend(comp_errs)
+        status = "PASS" if not comp_errs else "FAIL"
+        print(
+            f"[pr-gate] completeness{tag} layers={len(comp_sum['rows'])} "
+            f"regressions={comp_sum['regressions']} newly_fixed={comp_sum['newly_fixed']} "
+            f"status={status}"
+        )
+        summary_lines.extend(
+            [
+                f"### PR Gate — Opcode, Intrinsic & ISA Completeness{tag}",
+                "",
+                "| Layer | Scope | Coverage | Known gaps | Regressions | Status |",
+                "| --- | --- | ---: | ---: | ---: | --- |",
+            ]
+        )
+        for row in comp_sum["rows"]:
+            summary_lines.append(
+                f"| {row['layer']} | `{row['scope']}` | {row['coverage']} | "
+                f"{row['known_gaps']} | {row['regressions']} | {row['status']} |"
+            )
+        summary_lines.append("")
 
     if args.check_crates is not None:
         expected = [p.strip() for p in args.expected_projects.split(",") if p.strip()]

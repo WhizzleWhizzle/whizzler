@@ -51,7 +51,7 @@ class PrGateTests(unittest.TestCase):
         self.assertTrue(pr_gate.touches_compiler_scope(["v2/crates/wz-mir/src/abi.rs"]))
         self.assertTrue(pr_gate.touches_compiler_scope(["crates/whizzler-cargo-driver/src/lib.rs"]))
         self.assertTrue(pr_gate.touches_compiler_scope(["Cargo.lock"]))
-        for path in ("bench/hw_metrics.py", "bench/hw_counters.rs"):
+        for path in ("bench/lib/hw_metrics.py", "bench/lib/hw_counters.rs"):
             self.assertIn(path, pr_gate.COMPILER_EXACT)
             self.assertTrue(pr_gate.touches_compiler_scope([path]))
 
@@ -706,6 +706,123 @@ class InstructionGateTests(unittest.TestCase):
         self.check(1, "--allow-insn-increase")
         self.assertIn("missing baseline cases in PR: c1", self.errors)
         self.assertIsNone(self.payload)
+
+
+class CompletenessGateTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.report_path = self.root / "completeness.json"
+        self.summary_path = self.root / "summary.md"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _sample_report(self, **overrides):
+        doc = {
+            "schema_version": 1,
+            "generated_at": "2027-01-02T00:00:00+00:00",
+            "elapsed_s": 12.4,
+            "status": "PASS",
+            "regressions": [],
+            "newly_fixed": ["ir_matrix.x86_64: x86_64|avx1_only|O0|VecMaskedLoad|V256_F32"],
+            "errors": [],
+            "layers": {
+                "ir_matrix": {
+                    "status": "PASS",
+                    "arches": {
+                        "x86_64": {
+                            "status": "PASS",
+                            "total_cells": 500,
+                            "passed": 495,
+                            "known_gaps": ["a", "b"],
+                            "regressions": [],
+                        }
+                    },
+                },
+                "intrinsics": {
+                    "status": "PASS",
+                    "total_intrinsics": 1000,
+                    "total_passed": 998,
+                    "known_gaps": ["x", "y"],
+                    "regressions": [],
+                    "undefined_llvm_syms": [],
+                    "invalid_disasm": [],
+                },
+                "isa_diff": {
+                    "status": "PASS",
+                    "arches": {
+                        "arm64": {
+                            "status": "PASS",
+                            "oracle": "arm_a64_xml",
+                            "total_valid_forms": 1200,
+                            "supported_forms": 1150,
+                            "known_gaps": ["k"],
+                            "regressions": [],
+                            "panics": [],
+                        }
+                    },
+                },
+            },
+        }
+        doc.update(overrides)
+        return doc
+
+    def test_completeness_pass_and_summary(self):
+        self.report_path.write_text(json.dumps(self._sample_report()), encoding="utf-8")
+        with (
+            mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(self.summary_path)}),
+            mock.patch("sys.stdout", new_callable=io.StringIO) as out,
+            mock.patch("sys.stderr", new_callable=io.StringIO) as err,
+        ):
+            rc = pr_gate.main(["--check-completeness", str(self.report_path), "--label", "macos-arm64"])
+        self.assertEqual(rc, 0, err.getvalue())
+        self.assertIn("layers=3 regressions=0 newly_fixed=1 status=PASS", out.getvalue())
+        summary = self.summary_path.read_text(encoding="utf-8")
+        self.assertIn("Opcode, Intrinsic & ISA Completeness (macos-arm64)", summary)
+        self.assertIn("495/500 (99.0%)", summary)
+
+    def test_completeness_regression_and_invalid_encoding_fail(self):
+        doc = self._sample_report(
+            status="FAIL",
+            regressions=["ir_matrix.x86_64: x86_64|x86_64_v3|O0|Add|I32"],
+        )
+        doc["layers"]["intrinsics"]["undefined_llvm_syms"] = ["x86_64_v3:llvm.x86.foo"]
+        doc["layers"]["isa_diff"]["arches"]["arm64"]["panics"] = ["bad_inst"]
+        self.report_path.write_text(json.dumps(doc), encoding="utf-8")
+        errs, summary = pr_gate.check_completeness_report(self.report_path)
+        self.assertEqual(summary["regressions"], 1)
+        self.assertTrue(any("x86_64|x86_64_v3|O0|Add|I32" in e for e in errs))
+        self.assertTrue(any("llvm.x86.foo" in e for e in errs))
+        self.assertTrue(any("bad_inst" in e for e in errs))
+
+    def test_completeness_missing_or_bad_schema_fails(self):
+        errs, _ = pr_gate.check_completeness_report(self.root / "missing.json")
+        self.assertTrue(errs)
+        for bad in (
+            {"schema_version": 99},
+            {"schema_version": True, "layers": {"ir_matrix": {"arches": {}}}},
+            {**self._sample_report(), "regressions": "not-a-list"},
+            {**self._sample_report(), "errors": 42},
+        ):
+            self.report_path.write_text(json.dumps(bad), encoding="utf-8")
+            errs, _ = pr_gate.check_completeness_report(self.report_path)
+            self.assertTrue(errs, f"expected error for {bad!r}")
+
+    def test_completeness_rejects_skipped_unless_allowed(self):
+        doc = self._sample_report()
+        doc["layers"]["isa_diff"]["arches"]["arm64"]["status"] = "skipped_no_cache"
+        doc["layers"]["intrinsics"]["tiers"] = {
+            "arm64_sve2": {"status": "skipped_missing_target"}
+        }
+        self.report_path.write_text(json.dumps(doc), encoding="utf-8")
+        errs, _ = pr_gate.check_completeness_report(self.report_path)
+        self.assertTrue(any("isa_diff.arm64" in e for e in errs))
+        self.assertTrue(any("intrinsics.arm64_sve2" in e for e in errs))
+        errs_allowed, _ = pr_gate.check_completeness_report(
+            self.report_path, allow_skipped=True
+        )
+        self.assertEqual(errs_allowed, [])
 
 
 if __name__ == "__main__":
