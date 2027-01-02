@@ -309,7 +309,7 @@ pub(super) struct LowerCtx<'a> {
     /// Same-block scalar `ICmp`/`FCmp` results fused directly into `Select`s in `cur_ir_bb`.
     pub fused_select_conds: FxHashSet<ValueId>,
     /// Live EFLAGS condition `(cond_v, cc)` and cached XMM FP compare masks in `cur_ir_bb`.
-    pub live_select_flags: Option<(ValueId, Cc)>,
+    pub live_select_flags: Option<(ValueId, Cc)>, pub live_overflow_flags: Option<(ValueId, Cc)>,
     pub fp_cmp_mask_cache: FxHashMap<(ValueId, bool), VReg>,
     /// Same-block cache of signed power-of-2 bias-adjusted dividends `(lhs, size, k) -> adj`.
     pub sdiv_pow2_adj_cache: FxHashMap<(ValueId, GprSize, u32), VReg>,
@@ -324,7 +324,7 @@ pub(super) struct LowerCtx<'a> {
     /// Single-use `Load` results consumed by a folded `IncMem`/`BitMem`/`AluMem`.
     pub(crate) folded_rmw_loads: FxHashSet<ValueId>,
     /// Immediate dominators in RPO, or empty when only same-block reuse is safe.
-    idom: Vec<MBlock>,
+    pub(super) idom: Vec<MBlock>,
     /// Dominator-scoped cache of scaled `(index, factor)` (`factor` in `{3, 5, 9}`) LEA results
     /// shared across chained `PtrOffset(..., Mul(idx, factor << k))` accesses across blocks.
     pub scaled_mul_cache: FxHashMap<(ValueId, u8), (MBlock, VReg)>,
@@ -441,7 +441,7 @@ pub(crate) fn lower_function_with_cfg(
         cur_mblock: 0,
         fused_branch_cc: None, fused_branch_cc_pair: None,
         fused_select_conds: FxHashSet::default(),
-        live_select_flags: None, fp_cmp_mask_cache: FxHashMap::default(),
+        live_select_flags: None, live_overflow_flags: None, fp_cmp_mask_cache: FxHashMap::default(),
         sdiv_pow2_adj_cache: FxHashMap::default(),
         folded_cmp_loads: FxHashSet::default(), folded_fp_loads: FxHashSet::default(),
         folded_sext_loads: FxHashSet::default(),
@@ -886,7 +886,7 @@ impl<'a> LowerCtx<'a> {
             self.cur_mblock = mb;
             self.fused_branch_cc = None; self.fused_branch_cc_pair = None;
             self.fused_select_conds.clear();
-            self.live_select_flags = None; self.fp_cmp_mask_cache.clear();
+            self.live_select_flags = None; self.live_overflow_flags = None; self.fp_cmp_mask_cache.clear();
             self.sdiv_pow2_adj_cache.clear();
             self.folded_cmp_loads.clear(); self.folded_fp_loads.clear();
             self.folded_trunc_stores.clear();
@@ -1024,7 +1024,7 @@ impl<'a> LowerCtx<'a> {
                         continue;
                     }
                     if pos == term_idx {
-                        if !deferred_pure_inc.is_empty() || fused_branch_cond_pos.is_some() { self.live_select_flags = None; }
+                        if !deferred_pure_inc.is_empty() || fused_branch_cond_pos.is_some() { self.live_select_flags = None; self.live_overflow_flags = None; }
                         for &dpos in &deferred_pure_inc {
                             let d_iid = inst_ids[dpos];
                             let d_inst = self.func.insts[d_iid.index()];
@@ -1039,13 +1039,14 @@ impl<'a> LowerCtx<'a> {
                         }
                     }
                     let prev_vlen = self.vcode.insts.len();
+                    let (prev_sel, prev_ovf) = (self.live_select_flags, self.live_overflow_flags);
                     self.vcode.set_cur_ir_inst(Some(iid.raw()));
                     self.lower_inst(inst)?;
-                    if inst.op != Opcode::Select
-                        && self.live_select_flags.is_some()
-                        && !scalar::scalar_w3a::all_preserve_eflags(&self.vcode.insts[prev_vlen..])
+                    if (self.live_select_flags.is_some() || self.live_overflow_flags.is_some())
+                        && !scalar::scalar_peep::all_preserve_eflags_with_slots(&self.vcode.insts[prev_vlen..], &self.func.slots)
                     {
-                        self.live_select_flags = None;
+                        if self.live_select_flags == prev_sel { self.live_select_flags = None; }
+                        if self.live_overflow_flags == prev_ovf { self.live_overflow_flags = None; }
                     }
                 }
                 self.vcode.set_cur_ir_inst(None);
@@ -1427,11 +1428,10 @@ impl<'a> LowerCtx<'a> {
                         .unwrap_or(0)
                         == 1
                 {
-                    let ty = self.result_ty(load_inst);
                     let cops = self.func.inst_raw_operands(&next_inst);
                     if cops.len() >= 2
-                        && ValueId::new(cops[0]) == load_inst.result
-                        && self.const_imm32(ValueId::new(cops[1]), ty).is_some()
+                        && (ValueId::new(cops[0]) == load_inst.result
+                            || ValueId::new(cops[1]) == load_inst.result)
                     {
                         i += 1;
                         continue;
@@ -1898,30 +1898,9 @@ impl<'a> LowerCtx<'a> {
                                             2 => Scale::S4,
                                             _ => Scale::S8,
                                         };
-                                        let scaled_r = if let Some(&(def_mb, cached)) =
-                                            self.scaled_mul_cache.get(&(idx_v, f_u8))
-                                            && self.dominates(def_mb, self.cur_mblock)
-                                        {
-                                            cached
-                                        } else {
-                                            let idx_r = self.val_reg(idx_v)?;
-                                            let tmp = self.vcode.new_vreg(RegClass::Gpr64);
-                                            self.vcode.push_inst(
-                                                MKind::LeaMem {
-                                                    addr: VAddr::BaseIndexDisp {
-                                                        base_op: 1,
-                                                        index_op: 2,
-                                                        scale: f_scale,
-                                                        disp: 0,
-                                                        seg: None,
-                                                    },
-                                                },
-                                                &[def_any(tmp), use_any(idx_r), use_any(idx_r)],
-                                            );
-                                            self.scaled_mul_cache
-                                                .insert((idx_v, f_u8), (self.cur_mblock, tmp));
-                                            tmp
-                                        };
+                                        let scaled_r = scalar::scalar_peep::get_or_emit_scaled_mul(
+                                            self, idx_v, f_u8, f_scale,
+                                        )?;
                                         let base_r = self.val_reg(inner_base)?;
                                         return Ok((
                                             VAddr::BaseIndexDisp {

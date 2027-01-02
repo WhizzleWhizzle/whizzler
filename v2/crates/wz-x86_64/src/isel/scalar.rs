@@ -24,6 +24,8 @@ use super::{LowerCtx, PendingCarry, SehLowerMode, ValRep};
 pub(super) mod fp_select;
 #[path = "scalar_i1.rs"]
 pub(super) mod scalar_i1;
+#[path = "scalar_peep.rs"]
+pub(super) mod scalar_peep;
 
 pub(super) fn lower_scalar_inst(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> {
     match inst.op {
@@ -495,8 +497,10 @@ fn lower_extract_result(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), Codege
         ValRep::Pair(a, b) => {
             let src = if idx == 0 { a } else { b };
             let dst = ctx.val_reg(inst.result)?;
-            ctx.vcode
-                .push_inst(MKind::Copy, &[use_any(src), def_any(dst)]);
+            ctx.vcode.push_inst(MKind::Copy, &[use_any(src), def_any(dst)]);
+            if idx == 1 && let Some((ovf_pair, cc)) = ctx.live_overflow_flags && ovf_pair == pair_val {
+                ctx.live_select_flags = Some((inst.result, cc));
+            }
         }
         ValRep::Triple(lo, hi, flag) => {
             if ctx.val_ty(pair_val).multi_elements().is_some() {
@@ -508,6 +512,9 @@ fn lower_extract_result(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), Codege
                 ctx.vcode.push_inst(MKind::Copy, &[use_any(hi), def_any(dhi)]);
             } else {
                 let dst = ctx.val_reg(inst.result)?; ctx.vcode.push_inst(MKind::Copy, &[use_any(flag), def_any(dst)]);
+                if idx == 1 && let Some((ovf_pair, cc)) = ctx.live_overflow_flags && ovf_pair == pair_val {
+                    ctx.live_select_flags = Some((inst.result, cc));
+                }
             }
         }
         other => {
@@ -668,9 +675,14 @@ fn lower_int_binop(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenErro
                 }
             }
         }
+        if inst.op == Opcode::And && scalar_peep::try_lower_clear_lsb_ctz(ctx, lhs_v, rhs_v, size, dst)? {
+            return Ok(());
+        }
         if inst.op == Opcode::And && fp_select::try_lower_and_zext_mask(ctx, lhs_v, rhs_v, size, dst)? {
             return Ok(());
         }
+    } else if inst.op == Opcode::And && scalar_peep::try_lower_subword_and_imm(ctx, lhs_v, rhs_v, ty, dst)? {
+        return Ok(());
     }
 
     let op = if ty == TypeId::I1 {
@@ -890,9 +902,12 @@ fn lower_int_binop(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenErro
                 return Ok(());
             }
         }
-        if scalar_i1::try_lower_const_mul64(ctx, lhs, c, dst) {
+        if scalar_i1::try_lower_const_mul64(ctx, Some(lhs_v), lhs, c, dst) {
             return Ok(());
         }
+    }
+    if inst.op == Opcode::Sub && scalar_peep::try_lower_sub_imm_lea(ctx, inst, lhs, rhs_v, ty, size, dst) {
+        return Ok(());
     }
     if let Some(imm) = ctx.const_imm32(rhs_v, ty) {
         ctx.vcode.push_inst(
@@ -1227,6 +1242,7 @@ fn lower_div_rem(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError>
 
 fn lower_int_overflow(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> {
     ctx.flush_carry_before_clobber();
+    ctx.live_select_flags = None; ctx.live_overflow_flags = None;
     let ops = ctx.func.inst_raw_operands(&inst);
     let lhs_v = ValueId::new(ops[0]);
     let rhs_v = ValueId::new(ops[1]);
@@ -1256,12 +1272,9 @@ fn lower_int_overflow(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenE
                     },
                     &[use_any(ahi), use_any(bhi), def_tied(dhi, 0)],
                 );
-                ctx.vcode.push_inst(
-                    MKind::SetCc {
-                        cc: if signed { Cc::O } else { Cc::B },
-                    },
-                    &[def_any(ovf)],
-                );
+                let cc = if signed { Cc::O } else { Cc::B };
+                ctx.vcode.push_inst(MKind::SetCc { cc }, &[def_any(ovf)]);
+                ctx.live_overflow_flags = Some((inst.result, cc));
                 return Ok(());
             }
             Opcode::SubOverflow => {
@@ -1281,12 +1294,9 @@ fn lower_int_overflow(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenE
                     },
                     &[use_any(ahi), use_any(bhi), def_tied(dhi, 0)],
                 );
-                ctx.vcode.push_inst(
-                    MKind::SetCc {
-                        cc: if signed { Cc::O } else { Cc::B },
-                    },
-                    &[def_any(ovf)],
-                );
+                let cc = if signed { Cc::O } else { Cc::B };
+                ctx.vcode.push_inst(MKind::SetCc { cc }, &[def_any(ovf)]);
+                ctx.live_overflow_flags = Some((inst.result, cc));
                 return Ok(());
             }
             Opcode::MulOverflow => {
@@ -1298,29 +1308,30 @@ fn lower_int_overflow(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenE
     }
 
     let size = int_gpr_size(op_ty)?;
-    let lhs = ctx.val_reg(lhs_v)?;
-    let rhs = ctx.val_reg(rhs_v)?;
     let (res_val, ovf_val) = ctx.val_pair(inst.result)?;
 
     match inst.op {
         Opcode::AddOverflow | Opcode::SubOverflow => {
-            let alu = if inst.op == Opcode::AddOverflow {
-                AluOp::Add
+            let alu = if inst.op == Opcode::AddOverflow { AluOp::Add } else { AluOp::Sub };
+            let (lv, rv) = if inst.op == Opcode::AddOverflow
+                && ctx.const_imm32(rhs_v, op_ty).is_none()
+                && ctx.const_imm32(lhs_v, op_ty).is_some()
+            { (rhs_v, lhs_v) } else { (lhs_v, rhs_v) };
+            let lhs = ctx.val_reg(lv)?;
+            if let Some(imm) = ctx.const_imm32(rv, op_ty) {
+                ctx.vcode.push_inst(MKind::AluRI { op: alu, size, imm }, &[use_any(lhs), def_tied(res_val, 0)]);
             } else {
-                AluOp::Sub
-            };
-            ctx.vcode.push_inst(
-                MKind::AluRR { op: alu, size },
-                &[use_any(lhs), use_any(rhs), def_tied(res_val, 0)],
-            );
-            ctx.vcode.push_inst(
-                MKind::SetCc {
-                    cc: if signed { Cc::O } else { Cc::B },
-                },
-                &[def_any(ovf_val)],
-            );
+                let rhs = ctx.val_reg(rv)?;
+                ctx.vcode.push_inst(MKind::AluRR { op: alu, size }, &[use_any(lhs), use_any(rhs), def_tied(res_val, 0)]);
+            }
+            let cc = if signed { Cc::O } else { Cc::B };
+            ctx.vcode.push_inst(MKind::SetCc { cc }, &[def_any(ovf_val)]);
+            ctx.live_overflow_flags = Some((inst.result, cc));
         }
-        Opcode::MulOverflow => match size {
+        Opcode::MulOverflow => {
+            let lhs = ctx.val_reg(lhs_v)?;
+            let rhs = ctx.val_reg(rhs_v)?;
+            match size {
             GprSize::B32 | GprSize::B64 => {
                 let lo = ctx.vcode.new_vreg(RegClass::Gpr64);
                 let hi = ctx.vcode.new_vreg(RegClass::Gpr64);
@@ -1333,57 +1344,24 @@ fn lower_int_overflow(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenE
                         def_fixed(hi, preg_gpr(Gpr::Rdx)),
                     ],
                 );
-                ctx.vcode
-                    .push_inst(MKind::SetCc { cc: Cc::O }, &[def_any(ovf_val)]);
-                ctx.vcode
-                    .push_inst(MKind::Copy, &[use_any(lo), def_any(res_val)]);
+                ctx.vcode.push_inst(MKind::SetCc { cc: Cc::O }, &[def_any(ovf_val)]);
+                ctx.vcode.push_inst(MKind::Copy, &[use_any(lo), def_any(res_val)]);
+                ctx.live_overflow_flags = Some((inst.result, Cc::O));
             }
             GprSize::B8 | GprSize::B16 => {
                 let l32 = ctx.vcode.new_vreg(RegClass::Gpr64);
                 let r32 = ctx.vcode.new_vreg(RegClass::Gpr64);
-                ctx.vcode.push_inst(
-                    MKind::MovExtend {
-                        src_size: size,
-                        dst_size: GprSize::B32,
-                        signed,
-                    },
-                    &[use_any(lhs), def_any(l32)],
-                );
-                ctx.vcode.push_inst(
-                    MKind::MovExtend {
-                        src_size: size,
-                        dst_size: GprSize::B32,
-                        signed,
-                    },
-                    &[use_any(rhs), def_any(r32)],
-                );
-                ctx.vcode.push_inst(
-                    MKind::AluRR {
-                        op: AluOp::Imul,
-                        size: GprSize::B32,
-                    },
-                    &[use_any(l32), use_any(r32), def_tied(res_val, 0)],
-                );
+                ctx.vcode.push_inst(MKind::MovExtend { src_size: size, dst_size: GprSize::B32, signed }, &[use_any(lhs), def_any(l32)]);
+                ctx.vcode.push_inst(MKind::MovExtend { src_size: size, dst_size: GprSize::B32, signed }, &[use_any(rhs), def_any(r32)]);
+                ctx.vcode.push_inst(MKind::AluRR { op: AluOp::Imul, size: GprSize::B32 }, &[use_any(l32), use_any(r32), def_tied(res_val, 0)]);
                 let re_ext = ctx.vcode.new_vreg(RegClass::Gpr64);
-                ctx.vcode.push_inst(
-                    MKind::MovExtend {
-                        src_size: size,
-                        dst_size: GprSize::B32,
-                        signed,
-                    },
-                    &[use_any(res_val), def_any(re_ext)],
-                );
-                ctx.vcode.push_inst(
-                    MKind::Cmp {
-                        size: GprSize::B32,
-                        imm: None,
-                    },
-                    &[use_any(res_val), use_any(re_ext)],
-                );
-                ctx.vcode
-                    .push_inst(MKind::SetCc { cc: Cc::Ne }, &[def_any(ovf_val)]);
+                ctx.vcode.push_inst(MKind::MovExtend { src_size: size, dst_size: GprSize::B32, signed }, &[use_any(res_val), def_any(re_ext)]);
+                ctx.vcode.push_inst(MKind::Cmp { size: GprSize::B32, imm: None }, &[use_any(res_val), use_any(re_ext)]);
+                ctx.vcode.push_inst(MKind::SetCc { cc: Cc::Ne }, &[def_any(ovf_val)]);
+                ctx.live_overflow_flags = Some((inst.result, Cc::Ne));
             }
-        },
+        }
+        }
         _ => unreachable!(),
     }
     Ok(())
@@ -2255,53 +2233,6 @@ fn lower_i128_shift(
     Ok(())
 }
 
-/// Returns `true` if `v` is statically guaranteed non-zero (allowing baseline `bsr`/`bsf`
-/// to skip the `cmovz` zero-input fallback).
-fn is_known_nonzero(ctx: &LowerCtx<'_>, v: ValueId) -> bool {
-    let ty = ctx.val_ty(v);
-    let mask = match ty {
-        TypeId::I8 => 0xFFu64,
-        TypeId::I16 => 0xFFFFu64,
-        TypeId::I32 => 0xFFFF_FFFFu64,
-        TypeId::I64 => u64::MAX,
-        _ => return false,
-    };
-    if let Some(c) = ctx.const_int_val(v) {
-        return ((c as u64) & mask) != 0;
-    }
-    if let Some((_, range)) = ctx.func.value_ranges.iter().find(|&&(rv, _)| rv == v)
-        && range.lo > 0
-    {
-        return true;
-    }
-    let meta = &ctx.func.values[v.index()];
-    if meta.flags.contains(wz_ir::ValueFlags::IS_PARAM) || meta.def == u32::MAX {
-        return false;
-    }
-    let def = ctx.func.insts[meta.def as usize];
-    match def.op {
-        Opcode::Or => {
-            let ops = ctx.func.inst_raw_operands(&def);
-            let a = ValueId::new(ops[0]);
-            let b = ValueId::new(ops[1]);
-            ctx.const_int_val(a).is_some_and(|c| ((c as u64) & mask) != 0)
-                || ctx.const_int_val(b).is_some_and(|c| ((c as u64) & mask) != 0)
-        }
-        Opcode::Add if def.flags.contains(wz_ir::InstFlags::NUW) => {
-            let ops = ctx.func.inst_raw_operands(&def);
-            let a = ValueId::new(ops[0]);
-            let b = ValueId::new(ops[1]);
-            ctx.const_int_val(a).is_some_and(|c| ((c as u64) & mask) != 0)
-                || ctx.const_int_val(b).is_some_and(|c| ((c as u64) & mask) != 0)
-        }
-        Opcode::ZExt | Opcode::SExt => {
-            let ops = ctx.func.inst_raw_operands(&def);
-            is_known_nonzero(ctx, ValueId::new(ops[0]))
-        }
-        _ => false,
-    }
-}
-
 fn emit_clz_gpr(
     ctx: &mut LowerCtx<'_>,
     src: VReg,
@@ -2497,31 +2428,15 @@ fn lower_clz(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> {
     }
     let dst = ctx.val_reg(inst.result)?;
     let (src, op_size, bits, sub_bias) = match ty {
-        TypeId::I8 => {
+        TypeId::I8 | TypeId::I16 => {
             let s = ctx.val_reg(src_v)?;
-            let ext = ctx.vcode.new_vreg(RegClass::Gpr64);
-            ctx.vcode.push_inst(
-                MKind::MovExtend {
-                    src_size: GprSize::B8,
-                    dst_size: GprSize::B32,
-                    signed: false,
-                },
-                &[use_any(s), def_any(ext)],
-            );
-            (ext, GprSize::B32, 32i32, 24i32)
-        }
-        TypeId::I16 => {
-            let s = ctx.val_reg(src_v)?;
-            let ext = ctx.vcode.new_vreg(RegClass::Gpr64);
-            ctx.vcode.push_inst(
-                MKind::MovExtend {
-                    src_size: GprSize::B16,
-                    dst_size: GprSize::B32,
-                    signed: false,
-                },
-                &[use_any(s), def_any(ext)],
-            );
-            (ext, GprSize::B32, 32i32, 16i32)
+            let ext = if producer_already_zero_extended(ctx, src_v, ty) { s } else {
+                let e = ctx.vcode.new_vreg(RegClass::Gpr64);
+                let src_size = if ty == TypeId::I8 { GprSize::B8 } else { GprSize::B16 };
+                ctx.vcode.push_inst(MKind::MovExtend { src_size, dst_size: GprSize::B32, signed: false }, &[use_any(s), def_any(e)]);
+                e
+            };
+            (ext, GprSize::B32, 32i32, if ty == TypeId::I8 { 24i32 } else { 16i32 })
         }
         TypeId::I32 => (ctx.val_reg(src_v)?, GprSize::B32, 32i32, 0i32),
         TypeId::I64 => (ctx.val_reg(src_v)?, GprSize::B64, 64i32, 0i32),
@@ -2533,7 +2448,7 @@ fn lower_clz(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> {
     } else {
         ctx.vcode.new_vreg(RegClass::Gpr64)
     };
-    let known_nz = is_known_nonzero(ctx, src_v);
+    let known_nz = scalar_peep::is_known_nonzero(ctx, src_v);
     emit_clz_gpr(ctx, src, op_size, bits, known_nz, raw_dst);
     if sub_bias != 0 {
         ctx.vcode.push_inst(
@@ -2578,57 +2493,32 @@ fn lower_ctz(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> {
         return Ok(());
     }
     let dst = ctx.val_reg(inst.result)?;
+    let src_known_nz = scalar_peep::is_known_nonzero(ctx, src_v);
     let (src, op_size, bits) = match ty {
-        TypeId::I8 => {
+        TypeId::I8 | TypeId::I16 => {
             let s = ctx.val_reg(src_v)?;
-            let ext = ctx.vcode.new_vreg(RegClass::Gpr64);
-            let marked = ctx.vcode.new_vreg(RegClass::Gpr64);
-            ctx.vcode.push_inst(
-                MKind::MovExtend {
-                    src_size: GprSize::B8,
-                    dst_size: GprSize::B32,
-                    signed: false,
-                },
-                &[use_any(s), def_any(ext)],
-            );
-            ctx.vcode.push_inst(
-                MKind::AluRI {
-                    op: AluOp::Or,
-                    size: GprSize::B32,
-                    imm: 0x100,
-                },
-                &[use_any(ext), def_tied(marked, 0)],
-            );
-            (marked, GprSize::B32, 8u64)
-        }
-        TypeId::I16 => {
-            let s = ctx.val_reg(src_v)?;
-            let ext = ctx.vcode.new_vreg(RegClass::Gpr64);
-            let marked = ctx.vcode.new_vreg(RegClass::Gpr64);
-            ctx.vcode.push_inst(
-                MKind::MovExtend {
-                    src_size: GprSize::B16,
-                    dst_size: GprSize::B32,
-                    signed: false,
-                },
-                &[use_any(s), def_any(ext)],
-            );
-            ctx.vcode.push_inst(
-                MKind::AluRI {
-                    op: AluOp::Or,
-                    size: GprSize::B32,
-                    imm: 0x1_0000,
-                },
-                &[use_any(ext), def_tied(marked, 0)],
-            );
-            (marked, GprSize::B32, 16u64)
+            let ext = if producer_already_zero_extended(ctx, src_v, ty) { s } else {
+                let e = ctx.vcode.new_vreg(RegClass::Gpr64);
+                let src_size = if ty == TypeId::I8 { GprSize::B8 } else { GprSize::B16 };
+                ctx.vcode.push_inst(MKind::MovExtend { src_size, dst_size: GprSize::B32, signed: false }, &[use_any(s), def_any(e)]);
+                e
+            };
+            let bits = if ty == TypeId::I8 { 8u64 } else { 16u64 };
+            if src_known_nz {
+                (ext, GprSize::B32, bits)
+            } else {
+                let marked = ctx.vcode.new_vreg(RegClass::Gpr64);
+                let sentinel = if ty == TypeId::I8 { 0x100 } else { 0x1_0000 };
+                ctx.vcode.push_inst(MKind::AluRI { op: AluOp::Or, size: GprSize::B32, imm: sentinel }, &[use_any(ext), def_tied(marked, 0)]);
+                (marked, GprSize::B32, bits)
+            }
         }
         TypeId::I32 => (ctx.val_reg(src_v)?, GprSize::B32, 32u64),
         TypeId::I64 => (ctx.val_reg(src_v)?, GprSize::B64, 64u64),
         other => return Err(CodegenError::unsupported(&format!("ctz on {other}"))),
     };
 
-    let known_nz = matches!(ty, TypeId::I8 | TypeId::I16) || is_known_nonzero(ctx, src_v);
+    let known_nz = matches!(ty, TypeId::I8 | TypeId::I16) || src_known_nz;
     emit_ctz_gpr(ctx, src, op_size, bits, known_nz, dst);
     Ok(())
 }
@@ -2877,7 +2767,11 @@ pub(super) fn emit_scalar_icmp_flags(
             ctx.vcode.insts[last_idx].kind == MKind::AluRI { op: AluOp::Sub, size, imm }
                 && ctx.vcode.inst_ops(wz_regalloc::Inst(last_idx as u32)).first().is_some_and(|op| op.vreg() == Some(lhs))
         };
-        if !reuse_sub { ctx.vcode.push_inst(MKind::Cmp { size, imm: Some(imm) }, &[use_any(lhs)]); }
+        if !reuse_sub {
+            let cmp_size = if size == GprSize::B16 && imm == 0 && matches!(pred, ICmpPred::Eq | ICmpPred::Ne)
+                && producer_already_zero_extended(ctx, lhs_v, ty) { GprSize::B32 } else { size };
+            ctx.vcode.push_inst(MKind::Cmp { size: cmp_size, imm: Some(imm) }, &[use_any(lhs)]);
+        }
     } else {
         let rhs = ctx.val_reg(rhs_v)?;
         // Reuse flags from an immediately preceding `sub lhs, rhs` in the same block
@@ -2907,6 +2801,7 @@ pub(super) fn emit_scalar_icmp_flags(
 }
 
 fn lower_icmp(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> {
+    ctx.live_select_flags = None; ctx.live_overflow_flags = None;
     let ops = ctx.func.inst_raw_operands(&inst);
     let lhs_v = ValueId::new(ops[0]);
     let rhs_v = ValueId::new(ops[1]);
@@ -2974,6 +2869,7 @@ fn lower_icmp(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> {
 
     let cc = emit_scalar_icmp_flags(ctx, inst)?;
     scalar_i1::emit_icmp_setcc(ctx, inst, cc, dst);
+    ctx.live_select_flags = Some((inst.result, cc));
     Ok(())
 }
 
@@ -3177,38 +3073,24 @@ fn lower_trunc(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> {
     match dst_ty {
         TypeId::I1 => {
             ctx.flush_carry_before_clobber();
-            ctx.vcode.push_inst(
-                MKind::AluRI {
-                    op: AluOp::And,
-                    size: GprSize::B32,
-                    imm: 1,
-                },
-                &[use_any(src), def_tied(dst, 0)],
-            );
+            ctx.live_select_flags = None; ctx.live_overflow_flags = None;
+            ctx.vcode.push_inst(MKind::AluRI { op: AluOp::And, size: GprSize::B32, imm: 1 }, &[use_any(src), def_tied(dst, 0)]);
+            ctx.live_select_flags = Some((inst.result, Cc::Ne));
         }
         TypeId::I8 | TypeId::I16 => {
-            ctx.vcode.push_inst(
-                MKind::MovExtend {
-                    src_size: if dst_ty == TypeId::I8 {
-                        GprSize::B8
-                    } else {
-                        GprSize::B16
-                    },
-                    dst_size: GprSize::B32,
-                    signed: false,
-                },
-                &[use_any(src), def_any(dst)],
-            );
+            if scalar_peep::can_elide_trunc_to_copy(ctx, inst, src_v, dst_ty) {
+                ctx.vcode.push_inst(MKind::Copy, &[use_any(src), def_any(dst)]);
+            } else {
+                let src_size = if dst_ty == TypeId::I8 { GprSize::B8 } else { GprSize::B16 };
+                ctx.vcode.push_inst(MKind::MovExtend { src_size, dst_size: GprSize::B32, signed: false }, &[use_any(src), def_any(dst)]);
+            }
         }
         TypeId::I32 => {
-            ctx.vcode.push_inst(
-                MKind::MovExtend {
-                    src_size: GprSize::B32,
-                    dst_size: GprSize::B64,
-                    signed: false,
-                },
-                &[use_any(src), def_any(dst)],
-            );
+            if scalar_peep::can_elide_trunc_to_copy(ctx, inst, src_v, dst_ty) {
+                ctx.vcode.push_inst(MKind::Copy, &[use_any(src), def_any(dst)]);
+            } else {
+                ctx.vcode.push_inst(MKind::MovExtend { src_size: GprSize::B32, dst_size: GprSize::B64, signed: false }, &[use_any(src), def_any(dst)]);
+            }
         }
         TypeId::I64 => {
             ctx.vcode
@@ -3243,7 +3125,7 @@ fn producer_already_zero_extended(ctx: &LowerCtx<'_>, v: ValueId, src_ty: TypeId
                 | Opcode::Ctz
                 | Opcode::ConstInt
                 | Opcode::ConstZero
-        ),
+        ) || scalar_peep::is_subword_and_const(ctx, def),
         TypeId::I32 => matches!(
             def.op,
             Opcode::Load
@@ -3955,9 +3837,11 @@ pub(super) fn try_emit_scalar_fcmp_single_cc_flags(
 }
 
 fn lower_fcmp(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> {
+    ctx.live_select_flags = None; ctx.live_overflow_flags = None;
     let dst = ctx.val_reg(inst.result)?;
     if let Some(cc) = try_emit_scalar_fcmp_single_cc_flags(ctx, inst)? {
-        ctx.vcode.push_inst(MKind::SetCc { cc }, &[def_any(dst)]);
+        scalar_i1::emit_icmp_setcc(ctx, inst, cc, dst);
+        ctx.live_select_flags = Some((inst.result, cc));
         return Ok(());
     }
     ctx.flush_carry_before_clobber();
@@ -4576,20 +4460,7 @@ fn lower_ptr_offset(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenErr
                     _ => None,
                 },
             ) {
-                let idx = ctx.val_reg(idx_v)?;
-                let tmp = ctx.vcode.new_vreg(RegClass::Gpr64);
-                ctx.vcode.push_inst(
-                    MKind::LeaMem {
-                        addr: VAddr::BaseIndexDisp {
-                            base_op: 0,
-                            index_op: 1,
-                            scale: odd_scale,
-                            disp: 0,
-                            seg: None,
-                        },
-                    },
-                    &[use_any(idx), use_any(idx), def_any(tmp)],
-                );
+                let tmp = scalar_peep::get_or_emit_scaled_mul(ctx, idx_v, odd as u8, odd_scale)?;
                 ctx.vcode.push_inst(
                     MKind::LeaMem {
                         addr: VAddr::BaseIndexDisp {
