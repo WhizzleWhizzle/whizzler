@@ -90,31 +90,38 @@ pub fn encode_placeholder_rlib(rmeta_path: &Path) -> Vec<u8> {
     ar
 }
 
-/// Atomically writes a placeholder `.rlib` at `rlib_path` pointing to `rmeta_path` and
-/// returns its `(dev, ino)` stamp (on Unix) so any Cargo-uplifted hard-link can be detected.
+static PH_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Atomically publishes a placeholder `.rlib` at `rlib_path` pointing to `rmeta_path`
+/// only if `rlib_path` does not already exist, returning its `(dev, ino)` stamp (on Unix)
+/// so any Cargo-uplifted hard-link can be detected.
+///
+/// Uses `hard_link` from a sibling temporary file (POSIX `link(2)` is atomic and fails
+/// with `AlreadyExists` rather than overwriting) so a fast crate (such as a thin re-export
+/// facade like `grep`) whose background `rustc` already renamed the real `.rlib` into place
+/// before the coordinator read `.rmeta` from stderr can never have its real `.rlib` clobbered.
 pub fn write_placeholder_rlib_atomic(rlib_path: &Path, rmeta_path: &Path) -> std::io::Result<Option<(u64, u64)>> {
     let bytes = encode_placeholder_rlib(rmeta_path);
+    let seq = PH_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp_name = format!(
-        ".wz-ph-{}-{}.rlib",
+        ".wz-ph-{}-{}-{seq}.rlib",
         std::process::id(),
         crate::session::epoch_micros()
     );
     let parent = rlib_path.parent().unwrap_or_else(|| Path::new("."));
     let tmp = parent.join(tmp_name);
     std::fs::write(&tmp, &bytes)?;
-    if let Err(e) = std::fs::rename(&tmp, rlib_path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
     #[cfg(unix)]
-    {
+    let ino = {
         use std::os::unix::fs::MetadataExt;
-        Ok(std::fs::symlink_metadata(rlib_path).ok().map(|m| (m.dev(), m.ino())))
-    }
+        std::fs::symlink_metadata(&tmp).ok().map(|m| (m.dev(), m.ino()))
+    };
     #[cfg(not(unix))]
-    {
-        Ok(None)
-    }
+    let ino = None;
+    let link_res = std::fs::hard_link(&tmp, rlib_path);
+    let _ = std::fs::remove_file(&tmp);
+    link_res?;
+    Ok(ino)
 }
 
 /// Summary returned by [`InflightCoordinator::drain`] after Cargo exits.
@@ -651,8 +658,9 @@ mod imp {
             return;
         }
         let parent = uplift.parent().unwrap_or_else(|| Path::new("."));
+        let seq = PH_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tmp = parent.join(format!(
-            ".wz-up-{}-{}.rlib",
+            ".wz-up-{}-{}-{seq}.rlib",
             std::process::id(),
             crate::session::epoch_micros()
         ));
@@ -939,6 +947,9 @@ mod imp {
         shared.register(&entry);
 
         let started = Instant::now();
+        // Remove any pre-existing `.rlib` before spawning so `write_placeholder_rlib_atomic`
+        // (`hard_link`, create-if-absent) strictly races only with this child's atomic rename.
+        let _ = std::fs::remove_file(&rlib_path);
         let mut cmd = Command::new(&program);
         cmd.args(&args)
             .current_dir(&cwd)
@@ -1549,10 +1560,86 @@ mod tests {
         assert!(text.contains("WZPENDr1\n"));
         assert!(text.contains(rmeta.to_str().unwrap()));
 
-        // Replacing with a real archive clears sentinel detection.
+        // Replacing with a real archive clears sentinel detection, and a late placeholder
+        // attempt must fail with AlreadyExists without clobbering the real archive.
         std::fs::write(&rlib, vec![b'R'; 8192]).unwrap();
         assert!(!is_placeholder_rlib(&rlib));
+        let err = write_placeholder_rlib_atomic(&rlib, &rmeta).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&rlib).unwrap(), vec![b'R'; 8192]);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn coordinator_never_clobbers_rlib_when_fast_crate_finishes_before_handoff() {
+        let dir = std::env::temp_dir().join(format!("wz-inf-fast-{}", crate::session::mint_token_hex()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out_dir = dir.join("out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let rmeta = out_dir.join("libgrep-1.rmeta");
+        let rlib = out_dir.join("libgrep-1.rlib");
+        let depinfo = out_dir.join("grep-1.d");
+
+        let coord = InflightCoordinator::start(&dir, None, 4).expect("coord starts");
+        let sock = coord.sock_path().to_path_buf();
+
+        // Simulate a fast re-export crate whose real .rlib is already renamed into place
+        // before the coordinator reads the .rmeta artifact line from stderr.
+        let script = format!(
+            "printf 'dep: lib.rs\\n' > '{d}'; \
+             printf 'rust\\0\\0\\0\\014META' > '{m}'; \
+             printf 'REAL_FAST_RLIB_ARCHIVE' > '{r}.tmp'; \
+             mv '{r}.tmp' '{r}'; \
+             printf '{{\"$message_type\":\"artifact\",\"artifact\":\"{m}\",\"emit\":\"metadata\"}}\\n' >&2; \
+             exit 0",
+            d = depinfo.display(),
+            m = rmeta.display(),
+            r = rlib.display(),
+        );
+
+        let mut client = UnixStream::connect(&sock).unwrap();
+        write_len_json(
+            &mut client,
+            &serde_json::json!({
+                "op": "spawn",
+                "program": "/bin/sh",
+                "args": ["-c", script],
+                "cwd": dir.to_str().unwrap(),
+                "env": [["PATH", "/usr/bin:/bin"]],
+                "krate": "grep",
+                "rmeta_path": rmeta.to_str().unwrap(),
+                "rlib_path": rlib.to_str().unwrap(),
+                "depinfo_path": depinfo.to_str().unwrap(),
+                "out_dir": out_dir.to_str().unwrap(),
+                "uplift_rlib": serde_json::Value::Null,
+                "lower_priority": false,
+            }),
+        )
+        .unwrap();
+
+        let mut saw_handoff = false;
+        let mut saw_finished_ok = false;
+        while let Ok(Some((tag, payload))) = read_tagged_frame(&mut client) {
+            if tag == TAG_HANDED_OFF {
+                saw_handoff = true;
+                write_tagged_frame(&mut client, TAG_SHELVE_NONE, &[]).unwrap();
+                break;
+            }
+            if tag == TAG_FINISHED {
+                let v: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+                saw_finished_ok = v["exit"].as_i64() == Some(0);
+                break;
+            }
+        }
+        assert!(!saw_handoff, "must not hand off placeholder once real .rlib already exists");
+        assert!(saw_finished_ok, "fast crate must finish synchronously with exit 0");
+        assert!(!is_placeholder_rlib(&rlib));
+        assert_eq!(std::fs::read(&rlib).unwrap(), b"REAL_FAST_RLIB_ARCHIVE");
+        assert!(rmeta.is_file(), "rmeta must remain intact");
+
+        let summary = coord.drain();
+        assert!(!summary.any_failed);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
