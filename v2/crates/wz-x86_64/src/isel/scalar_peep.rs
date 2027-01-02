@@ -788,13 +788,95 @@ pub(super) fn try_lower_store_imm(
     };
     let uses = ctx.total_uses.get(val_v.index()).copied().unwrap_or(0);
     // Byte immediate stores (`mov byte [m], imm`, 3-4B) always beat `xor/mov reg + store`.
-    // For wider stores, keep multi-use zero constants in one shared `xor r, r` register.
-    if size != GprSize::B8 && ((imm == 0 && uses > 2) || (imm != 0 && uses > 4)) {
-        return false;
+    // For wider zero stores, avoid bloating adjacent memset-like store chains (3+ stores of the
+    // same constant within a bounded window in the current block share one `xor r, r` register).
+    if size != GprSize::B8 && uses > 2 {
+        let raw = val_v.raw();
+        let mut nearby_stores = 0u32;
+        let mut cur = ctx.func.blocks[ctx.cur_ir_bb.index()].first_inst;
+        for _ in 0..48 {
+            if cur.is_invalid() {
+                break;
+            }
+            let u = ctx.func.insts[cur.index()];
+            if u.op == Opcode::Store {
+                let uops = ctx.func.inst_raw_operands(&u);
+                if uops.len() >= 2 && uops[1] == raw {
+                    nearby_stores += 1;
+                    if (imm == 0 && nearby_stores >= 3) || (imm != 0 && nearby_stores >= 4) {
+                        return false;
+                    }
+                }
+            }
+            cur = ctx.func.inst_links[cur.index()].next;
+        }
     }
     ctx.vcode
         .push_inst(MKind::StoreImm { size, addr, imm }, addr_ops);
     true
+}
+
+/// Returns `true` if `v` (`I8` or `I16`) is already zero-extended in its 32/64-bit register
+/// (recursing up to `depth` through reg-reg `And`/`Or`/`Xor` that we promote to 32-bit).
+pub(super) fn is_subword_zero_extended(
+    ctx: &LowerCtx<'_>,
+    v: ValueId,
+    ty: TypeId,
+    depth: u8,
+) -> bool {
+    if !matches!(ty, TypeId::I8 | TypeId::I16) {
+        return false;
+    }
+    let Some(def) = def_inst_of(ctx.func, v) else {
+        return false;
+    };
+    if matches!(
+        def.op,
+        Opcode::Load
+            | Opcode::AtomicLoad
+            | Opcode::ICmp
+            | Opcode::FCmp
+            | Opcode::VecExtractLane
+            | Opcode::VecMovemask
+            | Opcode::Popcnt
+            | Opcode::Clz
+            | Opcode::Ctz
+            | Opcode::ConstInt
+            | Opcode::ConstZero
+    ) || is_subword_and_const(ctx, def)
+    {
+        return true;
+    }
+    if depth > 0 && matches!(def.op, Opcode::And | Opcode::Or | Opcode::Xor) {
+        let ops = ctx.func.inst_raw_operands(&def);
+        if ops.len() >= 2 {
+            let (a, b) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+            if ctx.const_int_val(a).is_none()
+                && ctx.const_int_val(b).is_none()
+                && is_subword_zero_extended(ctx, a, ty, depth - 1)
+                && is_subword_zero_extended(ctx, b, ty, depth - 1)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` when reg-reg `And`/`Or`/`Xor` on `I8`/`I16` has both operands already
+/// zero-extended, so emitting 32-bit `and`/`or`/`xor r32, r32` drops the `0x66`/byte prefix,
+/// avoids partial-register stalls, and preserves zero-extension in bits 8..63 / 16..63.
+pub(super) fn is_zext_subword_bitwise(
+    ctx: &LowerCtx<'_>,
+    lhs_v: ValueId,
+    rhs_v: ValueId,
+    ty: TypeId,
+) -> bool {
+    matches!(ty, TypeId::I8 | TypeId::I16)
+        && ctx.const_int_val(lhs_v).is_none()
+        && ctx.const_int_val(rhs_v).is_none()
+        && is_subword_zero_extended(ctx, lhs_v, ty, 3)
+        && is_subword_zero_extended(ctx, rhs_v, ty, 3)
 }
 
 #[cfg(test)]

@@ -193,11 +193,17 @@ fn coalesce_block_loads(
 
         let mut leaves: Vec<LeafLoad> = Vec::new();
         let mut tree_nodes: Vec<InstId> = Vec::new();
+        let root_mask = if root_bits >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << root_bits) - 1
+        };
         if !collect_load_tree(
             func,
             bb,
             root_inst.result,
             root_bits,
+            root_mask,
             &pos_map,
             &mut leaves,
             &mut tree_nodes,
@@ -430,21 +436,111 @@ fn coalesce_block_loads(
     true
 }
 
+/// Computes the bit mask covered by `leaf` inside a `<= 64`-bit root integer.
+#[inline]
+fn leaf_bit_mask(leaf: LeafLoad) -> u64 {
+    let width_bits = leaf.elem_bytes * 8;
+    let base = if width_bits >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << width_bits) - 1
+    };
+    base.wrapping_shl(leaf.bit_shift)
+}
+
+/// Matches a same-block `And(acc, const_mask)` (either operand order), returning `(and_iid, acc, mask)`.
+fn match_same_block_and_mask(
+    func: &Function,
+    bb: BlockId,
+    val: ValueId,
+    root_bits: u8,
+) -> Option<(InstId, ValueId, u64)> {
+    let meta = func.value_meta(val)?;
+    if meta.flags.contains(ValueFlags::IS_PARAM) {
+        return None;
+    }
+    let iid = InstId::new(meta.def);
+    if func.inst_links.get(iid.index()).map(|l| l.block) != Some(bb) {
+        return None;
+    }
+    let inst = func.insts[iid.index()];
+    if inst.op != Opcode::And {
+        return None;
+    }
+    let ops = func.inst_raw_operands(&inst);
+    if ops.len() < 2 {
+        return None;
+    }
+    let full = if root_bits >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << root_bits) - 1
+    };
+    let (a, b) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+    if let Some((c, _)) = const_int_of(func, b) {
+        Some((iid, a, (c as u64) & full))
+    } else if let Some((c, _)) = const_int_of(func, a) {
+        Some((iid, b, (c as u64) & full))
+    } else {
+        None
+    }
+}
+
+/// Probes whether `val` is a single shifted or unshifted narrow load leaf in `bb`.
+fn probe_load_leaf(
+    func: &Function,
+    bb: BlockId,
+    val: ValueId,
+    root_bits: u8,
+    pos_map: &FxHashMap<InstId, usize>,
+) -> Option<LeafLoad> {
+    let meta = func.value_meta(val)?;
+    if meta.flags.contains(ValueFlags::IS_PARAM) {
+        return None;
+    }
+    let iid = InstId::new(meta.def);
+    if func.inst_links.get(iid.index()).map(|l| l.block) != Some(bb) {
+        return None;
+    }
+    let inst = func.insts[iid.index()];
+    let ops = func.inst_raw_operands(&inst);
+    let mut tmp = Vec::with_capacity(1);
+    let ok = match inst.op {
+        Opcode::Shl if ops.len() >= 2 => {
+            let (sh_c, _) = const_int_of(func, ValueId::new(ops[1]))?;
+            let sh = u32::try_from(sh_c).ok()?;
+            if !sh.is_multiple_of(8) || sh >= u32::from(root_bits) {
+                return None;
+            }
+            extract_shifted_load_leaf(func, bb, ValueId::new(ops[0]), sh, root_bits, pos_map, &mut tmp)
+        }
+        Opcode::ZExt if !ops.is_empty() => {
+            extract_shifted_load_leaf(func, bb, val, 0, root_bits, pos_map, &mut tmp)
+        }
+        _ => false,
+    };
+    if ok { tmp.pop() } else { None }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_load_tree(
     func: &Function,
     bb: BlockId,
     val: ValueId,
     root_bits: u8,
+    needed_bits: u64,
     pos_map: &FxHashMap<InstId, usize>,
     leaves: &mut Vec<LeafLoad>,
     tree_nodes: &mut Vec<InstId>,
     depth: usize,
 ) -> bool {
-    if depth > 16 || leaves.len() > 8 {
+    if needed_bits == 0 {
+        return true;
+    }
+    if depth > 24 || leaves.len() > 8 {
         return false;
     }
-    if const_int_of(func, val).is_some_and(|(c, _)| c == 0) {
+    if const_int_of(func, val).is_some_and(|(c, _)| ((c as u64) & needed_bits) == 0) {
         return true;
     }
     let Some(meta) = func.value_meta(val) else {
@@ -461,13 +557,65 @@ fn collect_load_tree(
     let ops = func.inst_raw_operands(&inst);
 
     match inst.op {
-        Opcode::Or | Opcode::Add if ops.len() >= 2 => {
+        Opcode::Or if ops.len() >= 2 => {
+            let (lhs, rhs) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+            // Masked byte/field insertion: `Or(And(acc, clear_mask), Shl(ZExt(Load), sh))`
+            // (symmetric in operand order), common when SROA scalarizes `[u8; 8]` into `i64`.
+            for (masked_side, leaf_side) in [(lhs, rhs), (rhs, lhs)] {
+                if let Some((and_iid, acc, clear_mask)) =
+                    match_same_block_and_mask(func, bb, masked_side, root_bits)
+                    && let Some(leaf) = probe_load_leaf(func, bb, leaf_side, root_bits, pos_map)
+                {
+                    let lmask = leaf_bit_mask(leaf);
+                    if (clear_mask & lmask) == 0 && (lmask & needed_bits) == lmask {
+                        tree_nodes.push(iid);
+                        tree_nodes.push(and_iid);
+                        leaves.push(leaf);
+                        return collect_load_tree(
+                            func,
+                            bb,
+                            acc,
+                            root_bits,
+                            needed_bits & clear_mask,
+                            pos_map,
+                            leaves,
+                            tree_nodes,
+                            depth + 1,
+                        );
+                    }
+                }
+            }
+            tree_nodes.push(iid);
+            collect_load_tree(
+                func,
+                bb,
+                lhs,
+                root_bits,
+                needed_bits,
+                pos_map,
+                leaves,
+                tree_nodes,
+                depth + 1,
+            ) && collect_load_tree(
+                func,
+                bb,
+                rhs,
+                root_bits,
+                needed_bits,
+                pos_map,
+                leaves,
+                tree_nodes,
+                depth + 1,
+            )
+        }
+        Opcode::Add if ops.len() >= 2 => {
             tree_nodes.push(iid);
             collect_load_tree(
                 func,
                 bb,
                 ValueId::new(ops[0]),
                 root_bits,
+                needed_bits,
                 pos_map,
                 leaves,
                 tree_nodes,
@@ -477,6 +625,7 @@ fn collect_load_tree(
                 bb,
                 ValueId::new(ops[1]),
                 root_bits,
+                needed_bits,
                 pos_map,
                 leaves,
                 tree_nodes,
@@ -493,10 +642,20 @@ fn collect_load_tree(
             if !sh.is_multiple_of(8) || sh >= u32::from(root_bits) {
                 return false;
             }
-            extract_shifted_load_leaf(func, bb, ValueId::new(ops[0]), sh, root_bits, pos_map, leaves)
+            let prev_len = leaves.len();
+            if !extract_shifted_load_leaf(func, bb, ValueId::new(ops[0]), sh, root_bits, pos_map, leaves) {
+                return false;
+            }
+            let lmask = leaf_bit_mask(leaves[prev_len]);
+            (lmask & needed_bits) == lmask
         }
         Opcode::ZExt if !ops.is_empty() => {
-            extract_shifted_load_leaf(func, bb, val, 0, root_bits, pos_map, leaves)
+            let prev_len = leaves.len();
+            if !extract_shifted_load_leaf(func, bb, val, 0, root_bits, pos_map, leaves) {
+                return false;
+            }
+            let lmask = leaf_bit_mask(leaves[prev_len]);
+            (lmask & needed_bits) == lmask
         }
         _ => false,
     }
@@ -848,5 +1007,128 @@ mod tests {
             .run(module.defined_func_mut(f).unwrap(), None, &cfg, &mut cache)
             .unwrap();
         assert_eq!(pres, PreservedAnalyses::ALL, "must NOT coalesce across MayAlias store");
+    }
+
+    #[test]
+    fn coalesces_8byte_masked_byte_insert_chain_into_single_i64_load() {
+        let target = test_target();
+        let mut mb = ModuleBuilder::new(target);
+        let f = mb.declare_function(
+            "masked_read_u64",
+            vec![TypeId::PTR, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(f);
+            let p = fb.param(0);
+            let mut acc = fb.param(1);
+            let b0 = fb.create_block();
+            fb.switch_to_block(b0);
+            for i in 0u64..8 {
+                let ptr = if i == 0 {
+                    p
+                } else {
+                    let off = fb.const_int(TypeId::I64, u128::from(i));
+                    fb.ptr_offset(p, off)
+                };
+                let byte = fb.load(ptr, TypeId::I8, 1);
+                let z = fb.cast(Opcode::ZExt, byte, TypeId::I64);
+                let masked = {
+                    let clear = !(0xffu64 << (i * 8));
+                    let cm = fb.const_int(TypeId::I64, u128::from(clear));
+                    fb.binop(Opcode::And, InstFlags::NONE, acc, cm)
+                };
+                let shifted = if i == 0 {
+                    z
+                } else {
+                    let sh = fb.const_int(TypeId::I64, u128::from(i * 8));
+                    fb.binop(Opcode::Shl, InstFlags::NONE, z, sh)
+                };
+                acc = fb.binop(Opcode::Or, InstFlags::NONE, masked, shifted);
+            }
+            fb.ret(&[acc]);
+            fb.finish();
+        }
+        let driver = mb.declare_function("driver", vec![TypeId::I64], vec![TypeId::I64], CallingConv::Rust);
+        {
+            let mut fb = mb.build_function(driver);
+            let init = fb.param(0);
+            let b0 = fb.create_block();
+            fb.switch_to_block(b0);
+            let slot = fb.create_slot(8, 8);
+            let sp = fb.addr_of_slot(slot);
+            let magic = fb.const_int(TypeId::I64, 0x0123_4567_89ab_cdef);
+            fb.store(sp, magic, 8);
+            let res = fb.call(f, &[sp, init], TypeId::I64, None, None).unwrap();
+            fb.ret(&[res]);
+            fb.finish();
+        }
+        let module = mb.finish();
+        verify_module(&module).unwrap();
+        let mut cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        cfg.level = OptLevel::Aggressive;
+        let after = diff_check_pass(
+            &module,
+            &LoadJoinPass,
+            driver,
+            &[InterpValue::i64(0xdead_beef_cafe_babeu64 as i64)],
+            cfg,
+            InterpConfig::default(),
+        )
+        .unwrap();
+        let rf = after.defined_func(f).unwrap();
+        let has_i64_load = rf.block_insts(BlockId::new(0)).any(|iid| {
+            let inst = rf.insts[iid.index()];
+            inst.op == Opcode::Load && rf.value_type(inst.result) == Some(TypeId::I64)
+        });
+        assert!(has_i64_load, "expected 8-byte masked insert chain to coalesce into I64 Load");
+    }
+
+    #[test]
+    fn refuses_partial_masked_insert_preserving_live_upper_bits() {
+        let target = test_target();
+        let mut mb = ModuleBuilder::new(target);
+        let f = mb.declare_function(
+            "partial_masked",
+            vec![TypeId::PTR, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(f);
+            let p = fb.param(0);
+            let init = fb.param(1);
+            let b0 = fb.create_block();
+            fb.switch_to_block(b0);
+            let b0v = fb.load(p, TypeId::I8, 1);
+            let z0 = fb.cast(Opcode::ZExt, b0v, TypeId::I64);
+            let m0 = fb.const_int(TypeId::I64, !0xffu64 as u128);
+            let a0 = fb.binop(Opcode::And, InstFlags::NONE, init, m0);
+            let o0 = fb.binop(Opcode::Or, InstFlags::NONE, a0, z0);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let p1 = fb.ptr_offset(p, c1);
+            let b1v = fb.load(p1, TypeId::I8, 1);
+            let z1 = fb.cast(Opcode::ZExt, b1v, TypeId::I64);
+            let c8 = fb.const_int(TypeId::I64, 8);
+            let s1 = fb.binop(Opcode::Shl, InstFlags::NONE, z1, c8);
+            let m1 = fb.const_int(TypeId::I64, !0xff00u64 as u128);
+            let a1 = fb.binop(Opcode::And, InstFlags::NONE, o0, m1);
+            let out = fb.binop(Opcode::Or, InstFlags::NONE, a1, s1);
+            fb.ret(&[out]);
+            fb.finish();
+        }
+        let mut module = mb.finish();
+        verify_module(&module).unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut cache = FunctionAnalysisCache::new();
+        let pres = LoadJoinPass
+            .run(module.defined_func_mut(f).unwrap(), None, &cfg, &mut cache)
+            .unwrap();
+        assert_eq!(
+            pres,
+            PreservedAnalyses::ALL,
+            "must NOT coalesce when live upper bits of initial accumulator survive"
+        );
     }
 }
