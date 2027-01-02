@@ -3,6 +3,33 @@
 //! the loop values on the precise iteration that took the side edge.
 use super::*;
 
+/// Allows shared side-exit Phi merging on small fixed-trip pointer-IV loops
+/// (e.g. `httparse`'s 8-byte `TOKEN_MAP` SWAR tail loop over `[u8; 8]` on the stack,
+/// whose early-break block stores the updated pointer before jumping to the merge).
+pub(super) fn can_share_ptr_iv(
+    func: &Function,
+    arch: wz_target::Arch,
+    lp: &LoopInfo,
+    is_ptr_iv: bool,
+    trip: usize,
+    total_insts: usize,
+    shape: UnrollShape,
+) -> bool {
+    matches!(arch, wz_target::Arch::AArch64 | wz_target::Arch::X86_64)
+        && is_ptr_iv
+        && lp.children.is_empty()
+        && (2..=NORMAL_TRIP).contains(&trip)
+        && total_insts.saturating_mul(trip) <= 256
+        && matches!(
+            shape,
+            UnrollShape::BottomTested | UnrollShape::TopTested { .. }
+        )
+        && !lp
+            .blocks
+            .iter()
+            .any(|b| func.blocks[b.index()].region.is_valid())
+}
+
 #[derive(Default)]
 pub(super) struct Exits {
     edges: Vec<(BlockId, BlockId)>,
@@ -203,6 +230,112 @@ mod tests {
             verify_module(&after).unwrap();
             let f = after.defined_func(id).unwrap();
             assert!(CfgInfo::compute(f).preds(found).len() >= 4);
+        }
+    }
+
+    #[test]
+    fn unrolls_8byte_ptr_iv_loop_with_shared_store_side_exit_and_eliminates_slot() {
+        use crate::passes::{CfgSimplifyPass, DseAdcePass, InstCombinePass, SroaMem2RegPass};
+        use crate::pipeline::OptPipeline;
+        use wz_ir::Interpreter;
+
+        let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "swar_8b_scan",
+            vec![TypeId::I64, TypeId::PTR],
+            vec![TypeId::I64],
+            CallingConv::Win64,
+        );
+        {
+            let mut b = mb.build_function(fid);
+            let (word, out_p) = (b.param(0), b.param(1));
+            let slot = b.create_slot(8, 8);
+            let pre = b.create_block();
+            let hdr = b.create_block();
+            let latch = b.create_block();
+            let side = b.create_block();
+            let done = b.create_block();
+
+            b.switch_to_block(pre);
+            let sp = b.addr_of_slot(slot);
+            b.store(sp, word, 8);
+            let c0 = b.const_int(TypeId::I64, 0);
+            let c1 = b.const_int(TypeId::I64, 1);
+            let c8 = b.const_int(TypeId::I64, 8);
+            let sp1 = b.ptr_offset(sp, c1);
+            let sp8 = b.ptr_offset(sp, c8);
+            let bad_byte = b.const_int(TypeId::I8, 0x3A);
+            b.jump(hdr);
+
+            b.switch_to_block(hdr);
+            let (p_next_id, p_next) = b.phi(TypeId::PTR, &[(pre, sp1)]);
+            let (idx_id, idx) = b.phi(TypeId::I64, &[(pre, c0)]);
+            let (p_cur_id, p_cur) = b.phi(TypeId::PTR, &[(pre, sp)]);
+            let ch = b.load(p_cur, TypeId::I8, 1);
+            let ok = b.icmp(ICmpPred::Ne, ch, bad_byte);
+            b.branch(ok, latch, side);
+
+            b.switch_to_block(latch);
+            let is_end = b.icmp(ICmpPred::Eq, p_next, sp8);
+            let p_adv = b.ptr_offset(p_next, c1);
+            let idx_adv = b.add(idx, c1);
+            b.add_phi_incoming(p_next_id, latch, p_adv);
+            b.add_phi_incoming(idx_id, latch, idx_adv);
+            b.add_phi_incoming(p_cur_id, latch, p_next);
+            b.branch(is_end, done, hdr);
+
+            b.switch_to_block(side);
+            b.store(out_p, idx, 8);
+            b.ret(&[idx]);
+
+            b.switch_to_block(done);
+            b.store(out_p, c8, 8);
+            b.ret(&[c8]);
+            b.finish();
+        }
+        let orig = mb.finish();
+        verify_module(&orig).unwrap();
+
+        let mut opt = orig.clone();
+        let mut pipe = OptPipeline::empty(OptPipelineConfig::for_level(OptLevel::Aggressive, target));
+        pipe.add_function_pass(SmallConstLoopUnrollPass);
+        pipe.add_function_pass(CfgSimplifyPass);
+        pipe.add_function_pass(InstCombinePass);
+        pipe.add_function_pass(SroaMem2RegPass);
+        pipe.add_function_pass(DseAdcePass);
+        pipe.run_module(&mut opt, None).unwrap();
+        verify_module(&opt).unwrap();
+
+        let f = opt.defined_func(fid).unwrap();
+        let cfg = CfgInfo::compute(f);
+        assert!(
+            !crate::pipeline::cfg_has_rpo_back_edge(&cfg),
+            "8-byte PtrIv loop with store side exit must fully unroll"
+        );
+        let has_slot_addr = (0..f.blocks.len())
+            .flat_map(|bi| f.block_insts(BlockId::from_usize(bi)))
+            .any(|iid| f.insts[iid.index()].op == Opcode::AddrOfSlot);
+        assert!(
+            !has_slot_addr,
+            "SROA must eliminate the 8-byte stack slot once unrolled"
+        );
+
+        let words: [u64; 5] = [
+            0x4142_4344_4546_4748, // no ':' -> 8
+            0x4142_4344_4546_473A, // ':' at 0 -> 0
+            0x4142_4344_3A46_4748, // ':' at 3 -> 3
+            0x3A42_4344_4546_4748, // ':' at 7 -> 7
+            0x3A3A_3A3A_3A3A_3A3A, // ':' at 0 -> 0
+        ];
+        for w in words {
+            let mut i1 = Interpreter::new(&orig, InterpConfig::default());
+            let mut i2 = Interpreter::new(&opt, InterpConfig::default());
+            let p1 = InterpValue::Ptr(i1.memory_mut().alloc_external(&[0u8; 8], 8, true));
+            let p2 = InterpValue::Ptr(i2.memory_mut().alloc_external(&[0u8; 8], 8, true));
+            let r1 = i1.run(fid, &[InterpValue::i64(w as i64), p1]).unwrap().status;
+            let r2 = i2.run(fid, &[InterpValue::i64(w as i64), p2]).unwrap().status;
+            assert_eq!(r1, r2, "return mismatch for word {w:#018x}");
         }
     }
 }

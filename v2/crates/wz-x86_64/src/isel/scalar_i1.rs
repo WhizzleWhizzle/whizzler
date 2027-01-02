@@ -17,6 +17,116 @@ use crate::vcode::{AluOp, Bmi2Op, MKind, UnaryOp, def_any, def_fixed, def_tied, 
 use super::super::LowerCtx;
 use super::int_gpr_size;
 
+/// Lowers `TypeId::I128` `ICmp`, short-circuiting `Eq`/`Ne` against zero (`or lo, hi`)
+/// and half-zero constants (`c_hi == 0` or `c_lo == 0`) to avoid redundant `xor r, 0`.
+pub(super) fn lower_i128_icmp(
+    ctx: &mut LowerCtx<'_>,
+    inst: Inst,
+    lhs_v: ValueId,
+    rhs_v: ValueId,
+    pred: ICmpPred,
+    dst: VReg,
+) -> Result<(), CodegenError> {
+    ctx.flush_carry_before_clobber();
+    if matches!(pred, ICmpPred::Eq | ICmpPred::Ne) {
+        let cc = if pred == ICmpPred::Eq { Cc::E } else { Cc::Ne };
+        let const_pair = if let Some(c) = ctx.const_int_val(rhs_v) {
+            Some((lhs_v, c))
+        } else {
+            ctx.const_int_val(lhs_v).map(|c| (rhs_v, c))
+        };
+        if let Some((var_v, c)) = const_pair {
+            let (lo, hi) = ctx.val_pair(var_v)?;
+            let c_lo = c as u64;
+            let c_hi = (c >> 64) as u64;
+            let xor_half = |ctx: &mut LowerCtx<'_>, half: VReg, k: u64| -> VReg {
+                if let Ok(imm) = i32::try_from(k as i64) {
+                    let out = ctx.vcode.new_vreg(RegClass::Gpr64);
+                    ctx.vcode.push_inst(
+                        MKind::AluRI {
+                            op: AluOp::Xor,
+                            size: GprSize::B64,
+                            imm,
+                        },
+                        &[use_any(half), def_tied(out, 0)],
+                    );
+                    out
+                } else {
+                    let kv = ctx.materialize_const(GprSize::B64, k);
+                    super::emit_alu_rr(ctx, AluOp::Xor, GprSize::B64, half, kv)
+                }
+            };
+            if c_lo == 0 && c_hi == 0 {
+                let _ = super::emit_alu_rr(ctx, AluOp::Or, GprSize::B64, lo, hi);
+                ctx.vcode.push_inst(MKind::SetCc { cc }, &[def_any(dst)]);
+                ctx.live_select_flags = Some((inst.result, cc));
+                return Ok(());
+            }
+            if c_hi == 0 {
+                let x0 = xor_half(ctx, lo, c_lo);
+                let _ = super::emit_alu_rr(ctx, AluOp::Or, GprSize::B64, x0, hi);
+                ctx.vcode.push_inst(MKind::SetCc { cc }, &[def_any(dst)]);
+                ctx.live_select_flags = Some((inst.result, cc));
+                return Ok(());
+            }
+            if c_lo == 0 {
+                let x1 = xor_half(ctx, hi, c_hi);
+                let _ = super::emit_alu_rr(ctx, AluOp::Or, GprSize::B64, lo, x1);
+                ctx.vcode.push_inst(MKind::SetCc { cc }, &[def_any(dst)]);
+                ctx.live_select_flags = Some((inst.result, cc));
+                return Ok(());
+            }
+        }
+    }
+    let (alo, ahi) = ctx.val_pair(lhs_v)?;
+    let (blo, bhi) = ctx.val_pair(rhs_v)?;
+    match pred {
+        ICmpPred::Eq | ICmpPred::Ne => {
+            let x0 = super::emit_alu_rr(ctx, AluOp::Xor, GprSize::B64, alo, blo);
+            let x1 = super::emit_alu_rr(ctx, AluOp::Xor, GprSize::B64, ahi, bhi);
+            let _ = super::emit_alu_rr(ctx, AluOp::Or, GprSize::B64, x0, x1);
+            let cc = if pred == ICmpPred::Eq { Cc::E } else { Cc::Ne };
+            ctx.vcode.push_inst(MKind::SetCc { cc }, &[def_any(dst)]);
+            ctx.live_select_flags = Some((inst.result, cc));
+        }
+        _ => {
+            let (l_lo, l_hi, r_lo, r_hi, cc) = match pred {
+                ICmpPred::Slt => (alo, ahi, blo, bhi, Cc::L),
+                ICmpPred::Sge => (alo, ahi, blo, bhi, Cc::Ge),
+                ICmpPred::Sgt => (blo, bhi, alo, ahi, Cc::L),
+                ICmpPred::Sle => (blo, bhi, alo, ahi, Cc::Ge),
+                ICmpPred::Ult => (alo, ahi, blo, bhi, Cc::B),
+                ICmpPred::Uge => (alo, ahi, blo, bhi, Cc::Ae),
+                ICmpPred::Ugt => (blo, bhi, alo, ahi, Cc::B),
+                ICmpPred::Ule => (blo, bhi, alo, ahi, Cc::Ae),
+                ICmpPred::Eq | ICmpPred::Ne => unreachable!(),
+            };
+            let tok = ctx.vcode.new_flag_token();
+            let d0 = ctx.vcode.new_vreg(RegClass::Gpr64);
+            let d1 = ctx.vcode.new_vreg(RegClass::Gpr64);
+            ctx.vcode.push_inst(
+                MKind::SubBorrow {
+                    size: GprSize::B64,
+                    borrow_in: None,
+                    borrow_out: Some(tok),
+                },
+                &[use_any(l_lo), use_any(r_lo), def_tied(d0, 0)],
+            );
+            ctx.vcode.push_inst(
+                MKind::SubBorrow {
+                    size: GprSize::B64,
+                    borrow_in: Some(tok),
+                    borrow_out: None,
+                },
+                &[use_any(l_hi), use_any(r_hi), def_tied(d1, 0)],
+            );
+            ctx.vcode.push_inst(MKind::SetCc { cc }, &[def_any(dst)]);
+            ctx.live_select_flags = Some((inst.result, cc));
+        }
+    }
+    Ok(())
+}
+
 /// Lowers scalar `Opcode::Neg` and `Opcode::Not`, handling `TypeId::I128` and
 /// exact 1-bit `TypeId::I1` semantics (`(!x) & 1`, `(-x) & 1 = x & 1`).
 pub(super) fn lower_int_unop(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> {
@@ -1106,6 +1216,35 @@ mod tests {
                     MKind::AluRI { op: AluOp::Imul, .. } | MKind::AluRR { op: AluOp::Imul, .. }
                 )),
                 "x * {c} must avoid imul"
+            );
+        }
+    }
+
+    #[test]
+    fn i128_zero_compare_emits_single_or_without_xor() {
+        for pred in [ICmpPred::Eq, ICmpPred::Ne] {
+            let vc = lower_single_func(
+                |fb, ps| {
+                    let z = fb.const_int(TypeId::I128, 0);
+                    let cmp = fb.icmp(pred, ps[0], z);
+                    fb.ret(&[cmp]);
+                },
+                vec![TypeId::I128],
+                vec![TypeId::I1],
+            );
+            assert!(
+                vc.insts.iter().any(|i| matches!(
+                    i.kind,
+                    MKind::AluRR { op: AluOp::Or, size: GprSize::B64 }
+                )),
+                "i128 {pred:?} 0 must emit 64-bit Or"
+            );
+            assert!(
+                !vc.insts.iter().any(|i| matches!(
+                    i.kind,
+                    MKind::AluRR { op: AluOp::Xor, .. } | MKind::AluRI { op: AluOp::Xor, .. }
+                )),
+                "i128 {pred:?} 0 must not emit redundant Xor against 0"
             );
         }
     }

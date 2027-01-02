@@ -1709,6 +1709,166 @@ fn fold_trunc_lshr_and_mask(func: &mut Function) -> bool {
     true
 }
 
+/// Folds 128-bit single-bit membership tests into a 64-bit half-word select + shift test:
+/// - `ICmp(Eq|Ne, And(mask: I128, Shl(1, cnt)), 0)`
+/// - `ICmp(Eq|Ne, And(LShr(mask: I128, cnt), 1), 0)`
+///
+/// Rewrites to `word = Select((c64 & 64) != 0, hi64(mask), lo64(mask))` followed by
+/// `ICmp(Eq|Ne, And(LShr(word, c64 & 63), 1), 0)`.
+///
+/// Sound for all inputs: `Shl`/`LShr` on `I128` return poison for `cnt >= 128`, and for
+/// `0 <= cnt < 128` selecting `hi64`/`lo64` via bit 6 and indexing by `cnt & 63` computes
+/// the identical bit without `shld`+`shl`+2x`cmov`+2x`and`+2x`xor`+`or` (`AsciiDenyList::contains`
+/// in `idna`/`url`, lowering directly to `test c, 64; cmovne; bt` on x86-64).
+pub(super) fn fold_i128_bit_test(func: &mut Function) -> bool {
+    let mut raw_hits: Vec<(InstId, ValueId, ICmpPred, ValueId, ValueId)> = Vec::new();
+    for bi in 0..func.blocks.len() {
+        for iid in func.block_insts(BlockId::from_usize(bi)) {
+            let inst = func.insts[iid.index()];
+            if inst.op != Opcode::ICmp {
+                continue;
+            }
+            let Some(pred @ (ICmpPred::Eq | ICmpPred::Ne)) = ICmpPred::from_u16(inst.aux) else {
+                continue;
+            };
+            let ops = func.inst_raw_operands(&inst);
+            if ops.len() < 2 {
+                continue;
+            }
+            let (l, r) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+            if func.value_type(l) != Some(TypeId::I128) {
+                continue;
+            }
+            let and_v = if const_int_of(func, r).is_some_and(|(c, _)| c == 0) {
+                l
+            } else if const_int_of(func, l).is_some_and(|(c, _)| c == 0) {
+                r
+            } else {
+                continue;
+            };
+            let Some(and_inst) = defining_inst(func, and_v) else {
+                continue;
+            };
+            if and_inst.op != Opcode::And {
+                continue;
+            }
+            let aops = func.inst_raw_operands(&and_inst);
+            if aops.len() < 2 {
+                continue;
+            }
+            let (a0, a1) = (ValueId::new(aops[0]), ValueId::new(aops[1]));
+            let match_shl_one = |v: ValueId| -> Option<ValueId> {
+                let s = defining_inst(func, v)?;
+                if s.op != Opcode::Shl {
+                    return None;
+                }
+                let sops = func.inst_raw_operands(&s);
+                if sops.len() >= 2
+                    && const_int_of(func, ValueId::new(sops[0])).is_some_and(|(c, _)| c == 1)
+                {
+                    let cnt = ValueId::new(sops[1]);
+                    if const_int_of(func, cnt).is_none() {
+                        return Some(cnt);
+                    }
+                }
+                None
+            };
+            let match_lshr = |v: ValueId| -> Option<(ValueId, ValueId)> {
+                let s = defining_inst(func, v)?;
+                if s.op != Opcode::LShr {
+                    return None;
+                }
+                let sops = func.inst_raw_operands(&s);
+                if sops.len() >= 2 {
+                    let cnt = ValueId::new(sops[1]);
+                    if const_int_of(func, cnt).is_none() {
+                        return Some((ValueId::new(sops[0]), cnt));
+                    }
+                }
+                None
+            };
+            if let Some(cnt) = match_shl_one(a1) {
+                raw_hits.push((iid, and_v, pred, a0, cnt));
+            } else if let Some(cnt) = match_shl_one(a0) {
+                raw_hits.push((iid, and_v, pred, a1, cnt));
+            } else if const_int_of(func, a1).is_some_and(|(c, _)| c == 1)
+                && let Some((mask_v, cnt)) = match_lshr(a0)
+            {
+                raw_hits.push((iid, and_v, pred, mask_v, cnt));
+            } else if const_int_of(func, a0).is_some_and(|(c, _)| c == 1)
+                && let Some((mask_v, cnt)) = match_lshr(a1)
+            {
+                raw_hits.push((iid, and_v, pred, mask_v, cnt));
+            }
+        }
+    }
+    if raw_hits.is_empty() {
+        return false;
+    }
+    let uses = crate::passes::util::value_use_counts(func);
+    let hits: Vec<(InstId, ICmpPred, ValueId, ValueId)> = raw_hits
+        .into_iter()
+        .filter(|&(_, and_v, _, _, _)| uses.get(and_v.index()).copied().unwrap_or(0) == 1)
+        .map(|(iid, _, pred, mask_v, cnt)| (iid, pred, mask_v, cnt))
+        .collect();
+    if hits.is_empty() {
+        return false;
+    }
+    let emit_before = |f: &mut Function, at: InstId, op: Opcode, ty: TypeId, args: &[u32], aux: u16| -> ValueId {
+        let (os, ol) = f.push_operands(args);
+        let v = f.alloc_value(f.insts.len() as u32, ty, ValueFlags::NONE);
+        let iid = f.insert_inst_before(
+            at,
+            Inst { op, flags: InstFlags::NONE, result: v, ops_start: os, ops_len: ol, aux },
+        );
+        f.values[v.index()].def = iid.raw();
+        v
+    };
+    for (cmp_iid, pred, mask_v, cnt_v) in hits {
+        let c64 = if let Some(zinst) = defining_inst(func, cnt_v)
+            && zinst.op == Opcode::ZExt
+            && let Some(&src_raw) = func.inst_raw_operands(&zinst).first()
+        {
+            let src = ValueId::new(src_raw);
+            match func.value_type(src).and_then(|t| t.int_bits()) {
+                Some(64) => src,
+                Some(w) if w < 64 => emit_before(func, cmp_iid, Opcode::ZExt, TypeId::I64, &[src.raw()], 0),
+                _ => emit_before(func, cmp_iid, Opcode::Trunc, TypeId::I64, &[cnt_v.raw()], 0),
+            }
+        } else {
+            emit_before(func, cmp_iid, Opcode::Trunc, TypeId::I64, &[cnt_v.raw()], 0)
+        };
+        let (lo_word, hi_word) = if let Some((m, _)) = const_int_of(func, mask_v) {
+            (
+                insert_const_int_before(func, cmp_iid, TypeId::I64, u128::from(m as u64)),
+                insert_const_int_before(func, cmp_iid, TypeId::I64, u128::from((m >> 64) as u64)),
+            )
+        } else {
+            let lo = emit_before(func, cmp_iid, Opcode::Trunc, TypeId::I64, &[mask_v.raw()], 0);
+            let k64_128 = insert_const_int_before(func, cmp_iid, TypeId::I128, 64);
+            let hi128 = emit_before(func, cmp_iid, Opcode::LShr, TypeId::I128, &[mask_v.raw(), k64_128.raw()], 0);
+            let hi = emit_before(func, cmp_iid, Opcode::Trunc, TypeId::I64, &[hi128.raw()], 0);
+            (lo, hi)
+        };
+        let k64 = insert_const_int_before(func, cmp_iid, TypeId::I64, 64);
+        let k63 = insert_const_int_before(func, cmp_iid, TypeId::I64, 63);
+        let k1 = insert_const_int_before(func, cmp_iid, TypeId::I64, 1);
+        let k0 = insert_const_int_before(func, cmp_iid, TypeId::I64, 0);
+        let hi_bit = emit_before(func, cmp_iid, Opcode::And, TypeId::I64, &[c64.raw(), k64.raw()], 0);
+        let is_hi = emit_before(func, cmp_iid, Opcode::ICmp, TypeId::I1, &[hi_bit.raw(), k0.raw()], ICmpPred::Ne as u16);
+        let word = emit_before(func, cmp_iid, Opcode::Select, TypeId::I64, &[is_hi.raw(), hi_word.raw(), lo_word.raw()], 0);
+        let sh = emit_before(func, cmp_iid, Opcode::And, TypeId::I64, &[c64.raw(), k63.raw()], 0);
+        let shr = emit_before(func, cmp_iid, Opcode::LShr, TypeId::I64, &[word.raw(), sh.raw()], 0);
+        let bit = emit_before(func, cmp_iid, Opcode::And, TypeId::I64, &[shr.raw(), k1.raw()], 0);
+        let (os, ol) = func.push_operands(&[bit.raw(), k0.raw()]);
+        let slot = &mut func.insts[cmp_iid.index()];
+        slot.ops_start = os;
+        slot.ops_len = ol;
+        slot.aux = pred as u16;
+    }
+    true
+}
+
 #[cfg(test)]
 #[path = "instcombine_pack_fold_tests.rs"]
 mod tests;

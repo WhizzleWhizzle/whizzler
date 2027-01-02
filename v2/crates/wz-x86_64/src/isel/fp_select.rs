@@ -1400,6 +1400,22 @@ pub(super) fn try_emit_icmp_zero_flags(
                                     }
                                 }
                             }
+                            // x86-64 register-register `bt r32/r64, r` masks the bit-index operand
+                            // mod 32/64 in hardware, so an explicit `And(x, 31|63)` is redundant.
+                            if let Some(and_def) = ctx.same_block_def(bt_sh_v)
+                                && and_def.op == Opcode::And
+                            {
+                                let aops = ctx.func.inst_raw_operands(&and_def);
+                                if aops.len() >= 2 {
+                                    let (a0, a1) = (ValueId::new(aops[0]), ValueId::new(aops[1]));
+                                    let mod_mask = width_bits - 1;
+                                    if ctx.const_int_val(a1) == Some(mod_mask) {
+                                        bt_sh_v = a0;
+                                    } else if ctx.const_int_val(a0) == Some(mod_mask) {
+                                        bt_sh_v = a1;
+                                    }
+                                }
+                            }
                             let br = ctx.val_reg(base_v)?;
                             let sr = ctx.val_reg(bt_sh_v)?;
                             ctx.vcode.push_inst(
@@ -1843,6 +1859,49 @@ mod tests {
         assert!(
             !vc.insts.iter().any(|i| matches!(i.kind, MKind::ScalarFpBlend { .. })),
             "sign-flip select must not emit ScalarFpBlend"
+        );
+    }
+
+    #[test]
+    fn bt_peels_redundant_mod64_and_mask() {
+        let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "bt_mod64",
+            vec![TypeId::I64, TypeId::I64],
+            vec![TypeId::I1],
+            CallingConv::Win64,
+        );
+        {
+            let mut fb = mb.build_function(fid);
+            let entry = fb.create_block();
+            fb.switch_to_block(entry);
+            let (word, idx) = (fb.param(0), fb.param(1));
+            let k63 = fb.const_int(TypeId::I64, 63);
+            let k1 = fb.const_int(TypeId::I64, 1);
+            let k0 = fb.const_int(TypeId::I64, 0);
+            let sh = fb.binop(Opcode::And, InstFlags::NONE, idx, k63);
+            let shr = fb.binop(Opcode::LShr, InstFlags::NONE, word, sh);
+            let bit = fb.binop(Opcode::And, InstFlags::NONE, shr, k1);
+            let res = fb.icmp(wz_ir::ICmpPred::Ne, bit, k0);
+            fb.ret(&[res]);
+            fb.finish();
+        }
+        let module = mb.finish();
+        let mi = ModuleInfo::new(&module, vec![SymRef(0)], Vec::new(), Vec::new(), 1).with_pic(true);
+        let vc = lower_function(&mi, &module.functions[0]).unwrap().vcode;
+        assert!(
+            vc.insts
+                .iter()
+                .any(|i| matches!(i.kind, MKind::Bt { size: super::GprSize::B64, imm: None })),
+            "expected register-register Bt"
+        );
+        assert!(
+            !vc.insts.iter().any(|i| matches!(
+                i.kind,
+                MKind::AluRI { op: super::AluOp::And, imm: 63, .. }
+            )),
+            "redundant `and idx, 63` must be peeled before `bt` and DCEd"
         );
     }
 }

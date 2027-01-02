@@ -2823,54 +2823,7 @@ fn lower_icmp(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> {
     let dst = ctx.val_reg(inst.result)?;
 
     if ty == TypeId::I128 {
-        ctx.flush_carry_before_clobber();
-        let (alo, ahi) = ctx.val_pair(lhs_v)?;
-        let (blo, bhi) = ctx.val_pair(rhs_v)?;
-        match pred {
-            ICmpPred::Eq | ICmpPred::Ne => {
-                let x0 = emit_alu_rr(ctx, AluOp::Xor, GprSize::B64, alo, blo);
-                let x1 = emit_alu_rr(ctx, AluOp::Xor, GprSize::B64, ahi, bhi);
-                let _ = emit_alu_rr(ctx, AluOp::Or, GprSize::B64, x0, x1);
-                let cc = if pred == ICmpPred::Eq { Cc::E } else { Cc::Ne };
-                ctx.vcode.push_inst(MKind::SetCc { cc }, &[def_any(dst)]);
-                ctx.live_select_flags = Some((inst.result, cc));
-            }
-            _ => {
-                let (l_lo, l_hi, r_lo, r_hi, cc) = match pred {
-                    ICmpPred::Slt => (alo, ahi, blo, bhi, Cc::L),
-                    ICmpPred::Sge => (alo, ahi, blo, bhi, Cc::Ge),
-                    ICmpPred::Sgt => (blo, bhi, alo, ahi, Cc::L),
-                    ICmpPred::Sle => (blo, bhi, alo, ahi, Cc::Ge),
-                    ICmpPred::Ult => (alo, ahi, blo, bhi, Cc::B),
-                    ICmpPred::Uge => (alo, ahi, blo, bhi, Cc::Ae),
-                    ICmpPred::Ugt => (blo, bhi, alo, ahi, Cc::B),
-                    ICmpPred::Ule => (blo, bhi, alo, ahi, Cc::Ae),
-                    ICmpPred::Eq | ICmpPred::Ne => unreachable!(),
-                };
-                let tok = ctx.vcode.new_flag_token();
-                let d0 = ctx.vcode.new_vreg(RegClass::Gpr64);
-                let d1 = ctx.vcode.new_vreg(RegClass::Gpr64);
-                ctx.vcode.push_inst(
-                    MKind::SubBorrow {
-                        size: GprSize::B64,
-                        borrow_in: None,
-                        borrow_out: Some(tok),
-                    },
-                    &[use_any(l_lo), use_any(r_lo), def_tied(d0, 0)],
-                );
-                ctx.vcode.push_inst(
-                    MKind::SubBorrow {
-                        size: GprSize::B64,
-                        borrow_in: Some(tok),
-                        borrow_out: None,
-                    },
-                    &[use_any(l_hi), use_any(r_hi), def_tied(d1, 0)],
-                );
-                ctx.vcode.push_inst(MKind::SetCc { cc }, &[def_any(dst)]);
-                ctx.live_select_flags = Some((inst.result, cc));
-            }
-        }
-        return Ok(());
+        return scalar_i1::lower_i128_icmp(ctx, inst, lhs_v, rhs_v, pred, dst);
     }
 
     let cc = emit_scalar_icmp_flags(ctx, inst)?;

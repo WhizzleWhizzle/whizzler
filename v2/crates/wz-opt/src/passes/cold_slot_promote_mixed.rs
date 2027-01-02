@@ -9,7 +9,7 @@
 //! taking `&mut slot` pointers.
 
 #[path = "cold_slot_promote_words.rs"]
-mod words;
+pub(super) mod words;
 
 use std::collections::VecDeque;
 
@@ -633,8 +633,9 @@ pub(crate) fn promote_mixed_cold_call_slots(
                                 continue;
                             }
                             cold_call_sites[s_idx] = cold_call_sites[s_idx].saturating_add(1);
-                            let callee_is_cold =
-                                module.defined_func(cid).is_some_and(|c| c.meta.cold);
+                            let callee_is_cold = summary
+                                .is_some_and(|s| s.cold_defined_funcs.contains(&cid))
+                                || module.defined_func(cid).is_some_and(|c| c.meta.cold);
                             if !(is_cold_bb || callee_is_cold || diverges) {
                                 all_cold_bb_or_callee[s_idx] = false;
                             }
@@ -1001,7 +1002,8 @@ fn try_promote_mixed_cold_call_slot(
                 };
                 let diverges = is_diverging_call(func, iid);
                 let callee_may_write = !check_buffer_only_drop_glue(module, summary, cid);
-                let callee_is_cold = module.defined_func(cid).is_some_and(|c| c.meta.cold);
+                let callee_is_cold = summary.is_some_and(|s| s.cold_defined_funcs.contains(&cid))
+                    || module.defined_func(cid).is_some_and(|c| c.meta.cold);
                 let in_cold_bb = func.blocks[bb.index()].cold;
                 let is_cold_site = in_cold_bb
                     || diverges

@@ -57,6 +57,8 @@ pub struct HeapOptSummary {
     pub buffer_only_drop_glue: FxHashSet<FuncId>,
     pub vecdeque_grow: FxHashSet<FuncId>,
     pub cold_or_no_inline: FxHashSet<FuncId>,
+    pub cold_defined_funcs: FxHashSet<FuncId>,
+    pub sret_params: FxHashSet<(FuncId, usize)>,
     pub nocapture_params: FxHashSet<(FuncId, usize)>,
     pub alloc_callees: FxHashSet<FuncId>,
     pub alloc_zeroed_callees: FxHashSet<FuncId>,
@@ -73,15 +75,9 @@ impl HeapOptSummary {
         // Pre-classify allocator callees once per module so `HeapOptPass::run` never
         // repeats symbol string lookups on every function's `aux_calls`.
         let mut classify_and_record = |fid: FuncId| match classify_callee_allocator(module, fid) {
-            Some(AllocatorKind::Alloc) => {
-                summary.alloc_callees.insert(fid);
-            }
-            Some(AllocatorKind::AllocZeroed) => {
-                summary.alloc_zeroed_callees.insert(fid);
-            }
-            Some(AllocatorKind::Dealloc) => {
-                summary.dealloc_callees.insert(fid);
-            }
+            Some(AllocatorKind::Alloc) => { summary.alloc_callees.insert(fid); }
+            Some(AllocatorKind::AllocZeroed) => { summary.alloc_zeroed_callees.insert(fid); }
+            Some(AllocatorKind::Dealloc) => { summary.dealloc_callees.insert(fid); }
             _ => {}
         };
         for ef in &module.extern_funcs {
@@ -93,7 +89,7 @@ impl HeapOptSummary {
         for func in &module.functions {
             classify_and_record(func.id);
         }
-
+        super::cold_slot_promote_mixed::words::populate_summary_sret_and_cold(module, &mut summary);
         let mut drop_candidates: Vec<FuncId> = Vec::new();
 
         for func in &module.functions {

@@ -1029,3 +1029,97 @@ fn folds_parallel_phi_ctz_clear_lsb_to_blsr_bit_exact() {
         );
     }
 }
+
+#[test]
+fn folds_i128_bit_test_to_64bit_select_and_lshr_bit_exact() {
+    use wz_ir::{BlockId, ICmpPred};
+    let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+    let mut mb = ModuleBuilder::new(target);
+    let f_shl = mb.declare_function(
+        "ascii_deny_shl",
+        vec![TypeId::I128, TypeId::I32],
+        vec![TypeId::I1],
+        CallingConv::Win64,
+    );
+    {
+        let mut fb = mb.build_function(f_shl);
+        let (mask, c) = (fb.param(0), fb.param(1));
+        let b0 = fb.create_block();
+        fb.switch_to_block(b0);
+        let c128 = fb.cast(Opcode::ZExt, c, TypeId::I128);
+        let one = fb.const_int(TypeId::I128, 1);
+        let zero = fb.const_int(TypeId::I128, 0);
+        let bit = fb.binop(Opcode::Shl, InstFlags::NONE, one, c128);
+        let masked = fb.binop(Opcode::And, InstFlags::NONE, mask, bit);
+        let res = fb.icmp(ICmpPred::Ne, masked, zero);
+        fb.ret(&[res]);
+        fb.finish();
+    }
+    let f_lshr = mb.declare_function(
+        "ascii_deny_lshr_eq",
+        vec![TypeId::I128, TypeId::I8],
+        vec![TypeId::I1],
+        CallingConv::Win64,
+    );
+    {
+        let mut fb = mb.build_function(f_lshr);
+        let (mask, c) = (fb.param(0), fb.param(1));
+        let b0 = fb.create_block();
+        fb.switch_to_block(b0);
+        let c128 = fb.cast(Opcode::ZExt, c, TypeId::I128);
+        let one = fb.const_int(TypeId::I128, 1);
+        let zero = fb.const_int(TypeId::I128, 0);
+        let shifted = fb.binop(Opcode::LShr, InstFlags::NONE, mask, c128);
+        let bit = fb.binop(Opcode::And, InstFlags::NONE, shifted, one);
+        let res = fb.icmp(ICmpPred::Eq, bit, zero);
+        fb.ret(&[res]);
+        fb.finish();
+    }
+    let orig = mb.finish();
+    verify_module(&orig).unwrap();
+    let mut opt = orig.clone();
+    for fid in [f_shl, f_lshr] {
+        run_ic_and_dce(opt.defined_func_mut(fid).unwrap(), target);
+    }
+    verify_module(&opt).unwrap();
+
+    for fid in [f_shl, f_lshr] {
+        let f = opt.defined_func(fid).unwrap();
+        let has_i128_icmp = f.block_insts(BlockId::new(0)).any(|iid| {
+            let inst = f.insts[iid.index()];
+            inst.op == Opcode::ICmp
+                && f.value_type(wz_ir::ValueId::new(f.inst_raw_operands(&inst)[0]))
+                    == Some(TypeId::I128)
+        });
+        assert!(!has_i128_icmp, "i128 bit-test must fold away i128 ICmp in {}", f.name);
+        assert!(
+            f.block_insts(BlockId::new(0))
+                .any(|iid| f.insts[iid.index()].op == Opcode::Select),
+            "i128 bit-test must select between lo64 and hi64 words in {}",
+            f.name
+        );
+    }
+
+    let masks: [u128; 4] = [
+        0,
+        u128::MAX,
+        0xA800_0000_0000_0001_8000_0000_0000_002F,
+        (1u128 << 127) | (1u128 << 64) | (1u128 << 63) | 1,
+    ];
+    for m in masks {
+        for c in [0u32, 1, 5, 31, 62, 63, 64, 65, 95, 126, 127] {
+            let a1 = [InterpValue::int(m, 128), InterpValue::int(u128::from(c), 32)];
+            assert_eq!(
+                Interpreter::new(&orig, InterpConfig::default()).run(f_shl, &a1).unwrap().status,
+                Interpreter::new(&opt, InterpConfig::default()).run(f_shl, &a1).unwrap().status,
+                "f_shl mismatch m={m:#x} c={c}"
+            );
+            let a2 = [InterpValue::int(m, 128), InterpValue::int(u128::from(c), 8)];
+            assert_eq!(
+                Interpreter::new(&orig, InterpConfig::default()).run(f_lshr, &a2).unwrap().status,
+                Interpreter::new(&opt, InterpConfig::default()).run(f_lshr, &a2).unwrap().status,
+                "f_lshr mismatch m={m:#x} c={c}"
+            );
+        }
+    }
+}

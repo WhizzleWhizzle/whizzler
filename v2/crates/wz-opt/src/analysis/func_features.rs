@@ -426,7 +426,12 @@ impl FuncFeatures {
                             let ops = func.inst_raw_operands(inst);
                             if ops.len() >= 2
                                 && (is_const_int_val(func, ValueId::new(ops[0]))
-                                    || is_const_int_val(func, ValueId::new(ops[1])))
+                                    || is_const_int_val(func, ValueId::new(ops[1]))
+                                    || (matches!(
+                                        ICmpPred::from_u16(inst.aux),
+                                        Some(ICmpPred::Eq | ICmpPred::Ne)
+                                    ) && (is_const_ptr_offset_val(func, ValueId::new(ops[0]))
+                                        || is_const_ptr_offset_val(func, ValueId::new(ops[1])))))
                             {
                                 feat.flags |= F_CONST_ICMP;
                             }
@@ -553,6 +558,24 @@ impl FuncFeatures {
         feat.live_inst_count = total_insts;
         feat
     }
+}
+
+#[inline]
+fn is_const_ptr_offset_val(func: &Function, v: ValueId) -> bool {
+    let Some(meta) = func.value_meta(v) else {
+        return false;
+    };
+    if meta.flags.contains(ValueFlags::IS_PARAM) {
+        return false;
+    }
+    let Some(inst) = func.insts.get(meta.def as usize) else {
+        return false;
+    };
+    if inst.op != Opcode::PtrOffset {
+        return false;
+    }
+    let ops = func.inst_raw_operands(inst);
+    ops.len() >= 2 && is_const_int_val(func, ValueId::new(ops[1]))
 }
 
 #[inline]

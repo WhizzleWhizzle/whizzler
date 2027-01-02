@@ -1010,7 +1010,8 @@ fn analyze_loop(
         return None;
     }
     let share = (can_share && (lp.blocks.len() > MAX_LOOP_BLOCKS || masks.is_some()))
-        || (has_switch && !lp.blocks.iter().any(|b| func.blocks[b.index()].region.is_valid()));
+        || (has_switch && !lp.blocks.iter().any(|b| func.blocks[b.index()].region.is_valid()))
+        || side_values::can_share_ptr_iv(func, arch, lp, ptr_iv_opt.is_some(), trip, total_insts, shape);
     let mut side_values = side_values::Exits::default();
     let mut clonable_side_exits: FxHashSet<BlockId> = FxHashSet::default();
     for &bb in &lp.blocks {

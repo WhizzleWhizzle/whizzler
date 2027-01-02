@@ -381,6 +381,45 @@ pub(super) fn try_fold_i1_and_or(func: &Function, is_or: bool, a: ValueId, b: Va
     None
 }
 
+/// Computes an exact `(wide_ty, mult, total_shift)` for unsigned `I8`/`I16`/`I32` division by
+/// non-power-of-two `d >= 3` such that `((zext(x, wide_ty) * mult) >> total_shift) as T == x / d`
+/// for EVERY `x` in `T` with zero multiplication overflow (`NUW`). Uses 32-bit `Mul` for
+/// `I8`/`I16` whenever `max_x * mult <= u32::MAX` (e.g. `u16 / 10` -> `(* 0xCCCD) >> 19`).
+pub(super) fn compute_udiv_magic_small(ty: TypeId, d: u32) -> Option<(TypeId, u64, u32)> {
+    if d < 3 || d.is_power_of_two() {
+        return None;
+    }
+    match ty {
+        TypeId::I32 => {
+            let (m, s) = compute_udiv_magic_u32(d)?;
+            Some((TypeId::I64, m, 32 + s))
+        }
+        TypeId::I8 | TypeId::I16 => {
+            let bits = ty.int_bits()? as u32;
+            let max_x = (1u128 << bits) - 1;
+            let d128 = u128::from(d);
+            if d128 > max_x {
+                return None;
+            }
+            for s in bits..=(bits * 2) {
+                let pow = 1u128 << s;
+                let m = pow.div_ceil(d128);
+                let err = m * d128 - pow;
+                if max_x * err < pow {
+                    let wide_ty = if max_x * m <= u128::from(u32::MAX) {
+                        TypeId::I32
+                    } else {
+                        TypeId::I64
+                    };
+                    return Some((wide_ty, m as u64, s));
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 /// Computes an exact 64-bit magic multiplier `(mult, shift)` for unsigned 32-bit division by
 /// non-power-of-two `d >= 3` such that `((x as u64 * mult) >> (32 + shift)) as u32 == x / d`
 /// for EVERY `x in 0..=u32::MAX` with zero 64-bit multiplication overflow.
@@ -913,6 +952,75 @@ mod wave23_and_ashr_tests {
         InstCombinePass.run(&mut func, None, &cfg, &mut analyses).unwrap();
         let ret = func.insts[func.blocks[bb.index()].last_inst.index()];
         assert_eq!(ValueId::new(func.inst_raw_operands(&ret)[0]), slt);
+    }
+
+    #[test]
+    fn udiv_magic_small_is_exact_across_all_u8_and_u16_inputs() {
+        for d in [3u32, 5, 6, 7, 9, 10, 11, 12, 100, 255] {
+            let (wty, m, s) = compute_udiv_magic_small(TypeId::I8, d).expect("u8 magic");
+            assert_eq!(wty, TypeId::I32, "u8 / {d} must fit in 32-bit mul");
+            for x in 0u32..=255 {
+                let prod = (x as u64) * m;
+                assert!(prod <= u64::from(u32::MAX));
+                assert_eq!((prod >> s) as u32, x / d, "u8 mismatch x={x} d={d}");
+            }
+        }
+        for d in [3u32, 5, 6, 7, 9, 10, 11, 12, 100, 1000, 10000, 65535] {
+            let (wty, m, s) = compute_udiv_magic_small(TypeId::I16, d).expect("u16 magic");
+            if d == 10 {
+                assert_eq!((wty, m, s), (TypeId::I32, 0xCCCD, 19));
+            }
+            for x in 0u32..=65535 {
+                let prod = (x as u64).checked_mul(m).expect("no u64 overflow");
+                if wty == TypeId::I32 {
+                    assert!(prod <= u64::from(u32::MAX));
+                }
+                assert_eq!((prod >> s) as u32, x / d, "u16 mismatch x={x} d={d}");
+            }
+        }
+    }
+
+    #[test]
+    fn instcombine_strength_reduces_u16_div_rem_10_without_div() {
+        use wz_ir::{CallingConv, InterpConfig, InterpValue, Interpreter, ModuleBuilder, verify_module};
+        let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function("u16_divrem10", vec![TypeId::I16], vec![TypeId::I16], CallingConv::Win64);
+        {
+            let mut b = mb.build_function(fid);
+            let x = b.param(0);
+            let bb = b.create_block();
+            b.switch_to_block(bb);
+            let k10 = b.const_int(TypeId::I16, 10);
+            let q = b.binop(Opcode::UDiv, InstFlags::NONE, x, k10);
+            let r = b.binop(Opcode::URem, InstFlags::NONE, x, k10);
+            let k100 = b.const_int(TypeId::I16, 100);
+            let hi = b.binop(Opcode::Mul, InstFlags::NONE, q, k100);
+            let out = b.binop(Opcode::Add, InstFlags::NONE, hi, r);
+            b.ret(&[out]);
+            b.finish();
+        }
+        let orig = mb.finish();
+        verify_module(&orig).unwrap();
+        let mut opt = orig.clone();
+        let cfg = OptPipelineConfig::for_level(wz_target::OptLevel::Aggressive, target);
+        let mut analyses = FunctionAnalysisCache::default();
+        InstCombinePass.run(opt.defined_func_mut(fid).unwrap(), None, &cfg, &mut analyses).unwrap();
+        verify_module(&opt).unwrap();
+        let f = opt.defined_func(fid).unwrap();
+        assert!(
+            !f.block_insts(BlockId::new(0))
+                .any(|iid| matches!(f.insts[iid.index()].op, Opcode::UDiv | Opcode::URem)),
+            "u16 / 10 and u16 % 10 must strength-reduce to magic multiply"
+        );
+        for v in [0u16, 1, 9, 10, 11, 80, 443, 8080, 65529, 65530, 65535] {
+            let args = [InterpValue::int(u128::from(v), 16)];
+            assert_eq!(
+                Interpreter::new(&orig, InterpConfig::default()).run(fid, &args).unwrap().status,
+                Interpreter::new(&opt, InterpConfig::default()).run(fid, &args).unwrap().status,
+                "parity mismatch for port={v}"
+            );
+        }
     }
 }
 

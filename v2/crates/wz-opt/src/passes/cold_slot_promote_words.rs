@@ -35,6 +35,29 @@ use super::{
 const MAX_WORD_SLOT_SIZE: u32 = 64;
 const MAX_ESCAPE_CALLS: usize = 4;
 
+/// Precomputes `ParamKind::SRet` parameters (ABI-guaranteed caller-owned out-buffers)
+/// and `meta.cold` defined callees into `summary` while `module.functions` is intact,
+/// before parallel function-pass workers `std::mem::take(&mut module.functions)`.
+pub(crate) fn populate_summary_sret_and_cold(module: &Module, summary: &mut HeapOptSummary) {
+    for ef in &module.extern_funcs {
+        for i in 0..ef.sig.params.len() {
+            if matches!(ef.sig.param_attr(i).kind, wz_ir::ParamKind::SRet) {
+                summary.sret_params.insert((ef.id, i));
+            }
+        }
+    }
+    for func in &module.functions {
+        if func.meta.cold {
+            summary.cold_defined_funcs.insert(func.id);
+        }
+        for i in 0..func.sig.params.len() {
+            if matches!(func.sig.param_attr(i).kind, wz_ir::ParamKind::SRet) {
+                summary.sret_params.insert((func.id, i));
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct WordLoad {
     iid: InstId,
@@ -481,10 +504,13 @@ fn try_promote_word_slot(
                 }
                 // An ABI `sret` hidden return-value pointer (`ParamKind::SRet`) is a
                 // caller-owned out-buffer (`noalias`, `nocapture`) by ABI definition,
-                // including for cross-CGU `extern` helper declarations.
-                let is_sret_param = module
-                    .extern_func(cid)
-                    .is_some_and(|e| matches!(e.sig.param_attr(arg_idx).kind, wz_ir::ParamKind::SRet))
+                // including for cross-CGU `extern` helpers and defined callees whose
+                // bodies are temporarily taken out of `module.functions` during parallel passes.
+                let is_sret_param = summary
+                    .is_some_and(|s| s.sret_params.contains(&(cid, arg_idx)))
+                    || module
+                        .extern_func(cid)
+                        .is_some_and(|e| matches!(e.sig.param_attr(arg_idx).kind, wz_ir::ParamKind::SRet))
                     || module
                         .defined_func(cid)
                         .is_some_and(|f| matches!(f.sig.param_attr(arg_idx).kind, wz_ir::ParamKind::SRet));
@@ -1077,6 +1103,91 @@ mod tests {
         let mut f = m.defined_func(caller).unwrap().clone();
         assert!(promote_word_split_call_slots(&mut f, &m, Some(&summary), false));
         *m.defined_func_mut(caller).unwrap() = f;
+        verify_module(&m).unwrap();
+    }
+
+    #[test]
+    fn promotes_24b_slot_with_defined_sret_callee_when_module_functions_taken() {
+        let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let def_sig = wz_ir::Signature::new(vec![TypeId::PTR, TypeId::I64], vec![], CallingConv::Win64)
+            .with_param_attrs(vec![wz_ir::ParamAttrs::SRET, wz_ir::ParamAttrs::default()]);
+        let def_helper = mb.declare_function_sig("def_lex_ml_string", def_sig);
+        {
+            let mut fb = mb.build_function(def_helper);
+            let (out_p, pos) = (fb.param(0), fb.param(1));
+            let b0 = fb.create_block();
+            fb.switch_to_block(b0);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let c8 = fb.const_int(TypeId::I64, 8);
+            let c16 = fb.const_int(TypeId::I64, 16);
+            let end = fb.add(pos, c1);
+            let tag = fb.const_int(TypeId::I8, 0x55);
+            let p1 = fb.ptr_offset(out_p, c8);
+            let p2 = fb.ptr_offset(out_p, c16);
+            fb.store(out_p, pos, 8);
+            fb.store(p1, end, 8);
+            fb.store(p2, tag, 1);
+            fb.ret(&[]);
+            fb.finish();
+        }
+        let caller = mb.declare_function(
+            "caller_def_sret_parallel",
+            vec![TypeId::I64, TypeId::I64, TypeId::PTR],
+            vec![TypeId::I64],
+            CallingConv::Win64,
+        );
+        {
+            let mut fb = mb.build_function(caller);
+            let (tag, pos, dst) = (fb.param(0), fb.param(1), fb.param(2));
+            let slot = fb.create_slot(24, 8);
+            let entry = fb.create_block();
+            let arms: [_; 4] = std::array::from_fn(|_| fb.create_block());
+            let rare = fb.create_block();
+            let merge = fb.create_block();
+
+            fb.switch_to_block(entry);
+            fb.lifetime_start(slot);
+            let sp = fb.addr_of_slot(slot);
+            let c8 = fb.const_int(TypeId::I64, 8);
+            let c16 = fb.const_int(TypeId::I64, 16);
+            let sp1 = fb.ptr_offset(sp, c8);
+            let sp2 = fb.ptr_offset(sp, c16);
+            fb.switch(tag, rare, vec![(0, arms[0]), (1, arms[1]), (2, arms[2]), (3, arms[3])]);
+
+            for (i, &arm) in arms.iter().enumerate() {
+                fb.switch_to_block(arm);
+                let end = fb.const_int(TypeId::I64, (i + 1) as u128);
+                let end_pos = fb.add(pos, end);
+                let kind = fb.const_int(TypeId::I8, (0x20 + i) as u128);
+                fb.store(sp, pos, 8);
+                fb.store(sp1, end_pos, 8);
+                fb.store(sp2, kind, 1);
+                fb.jump(merge);
+            }
+
+            fb.switch_to_block(rare);
+            fb.call(def_helper, &[sp, pos], TypeId::VOID, None, None);
+            fb.jump(merge);
+
+            fb.switch_to_block(merge);
+            let sz24 = fb.const_int(TypeId::I64, 24);
+            fb.memcpy(dst, sp, sz24, 8, false);
+            let w2 = fb.load(sp2, TypeId::I64, 8);
+            fb.ret(&[w2]);
+            fb.finish();
+        }
+        let mut m = mb.finish();
+        verify_module(&m).unwrap();
+        let summary = HeapOptSummary::compute(&m);
+        // Simulate `run_function_passes_parallel` emptying `module.functions` while workers run.
+        let mut funcs = std::mem::take(&mut m.functions);
+        let caller_f = funcs.iter_mut().find(|f| f.id == caller).unwrap();
+        assert!(
+            promote_word_split_call_slots(caller_f, &m, Some(&summary), false),
+            "defined sret callee must still promote when module.functions is taken in parallel"
+        );
+        m.functions = funcs;
         verify_module(&m).unwrap();
     }
 }
