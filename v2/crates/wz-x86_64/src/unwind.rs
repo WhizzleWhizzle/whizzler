@@ -34,6 +34,16 @@ pub enum PrologEvent {
 /// `wz-obj` sorts `unwind_codes` in descending `prolog_offset` order and validates
 /// every offset against `prolog_size`.
 pub fn build_win64_unwind(frame: &FrameLayout, events: &[PrologEvent]) -> UnwindRecord {
+    build_win64_unwind_at(frame, events, 0)
+}
+
+/// Builds a PE/COFF `UnwindRecord::Win64Unwind` starting at byte offset `begin_offset` from
+/// function entry (`0` for standard prologues, `sw_start` for shrink-wrapped Win64 functions).
+pub fn build_win64_unwind_at(
+    frame: &FrameLayout,
+    events: &[PrologEvent],
+    begin_offset: u32,
+) -> UnwindRecord {
     let mut codes = Vec::with_capacity(events.len());
     let mut max_prolog_off: u32 = 0;
 
@@ -112,6 +122,7 @@ pub fn build_win64_unwind(frame: &FrameLayout, events: &[PrologEvent]) -> Unwind
     };
 
     UnwindRecord::Win64Unwind {
+        begin_offset,
         prolog_size,
         frame_reg,
         frame_offset,
@@ -122,6 +133,31 @@ pub fn build_win64_unwind(frame: &FrameLayout, events: &[PrologEvent]) -> Unwind
         seh_func_info: None,
         chained_parent: None,
     }
+}
+
+/// Builds a PE/COFF `UnwindRecord::Win64Unwind` for a shrink-wrapped Win64 function whose
+/// prologue begins at `sw_start` (`[0..sw_start)` is a frameless leaf; `.pdata` covers `[sw_start..end)`).
+pub fn build_win64_unwind_shrink_wrapped(
+    frame: &FrameLayout,
+    sw_start: u32,
+    events: &[ShrinkWrapCfiEvent],
+) -> UnwindRecord {
+    let prolog: Vec<PrologEvent> = events
+        .iter()
+        .filter_map(|ev| match *ev {
+            ShrinkWrapCfiEvent::PushGpr { offset, reg } => Some(PrologEvent::PushGpr {
+                end_offset: offset.saturating_sub(sw_start),
+                reg,
+            }),
+            ShrinkWrapCfiEvent::AllocStack { offset, size } => Some(PrologEvent::AllocStack {
+                end_offset: offset.saturating_sub(sw_start),
+                size,
+            }),
+            ShrinkWrapCfiEvent::EnterEntryState { .. }
+            | ShrinkWrapCfiEvent::LeaveEntryState { .. } => None,
+        })
+        .collect();
+    build_win64_unwind_at(frame, &prolog, sw_start)
 }
 
 /// Attaches a finalized MSVC `__CxxFrameHandler3` [`MsvcSehFuncInfo`] table and handler symbol

@@ -662,6 +662,7 @@ fn v2_codec_roundtrips_win64_seh_funclets_inst_offsets_and_rejects_corruption() 
             },
         ],
         unwind: CachedUnwind::Win64 {
+            begin_offset: 0,
             prolog_size: 4,
             frame_reg: 5,
             frame_offset: 0,
@@ -713,6 +714,7 @@ fn v2_codec_roundtrips_win64_seh_funclets_inst_offsets_and_rejects_corruption() 
                 align: 16,
                 relocs: Vec::new(),
                 unwind: CachedUnwind::Win64 {
+                    begin_offset: 0,
                     prolog_size: 0,
                     frame_reg: 0,
                     frame_offset: 0,

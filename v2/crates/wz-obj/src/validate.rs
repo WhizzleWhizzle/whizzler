@@ -1426,6 +1426,7 @@ fn validate_unwind(
             ObjectFormat::Coff,
             Arch::X86_64,
             UnwindRecord::Win64Unwind {
+                begin_offset,
                 frame_reg,
                 frame_offset,
                 codes,
@@ -1437,19 +1438,16 @@ fn validate_unwind(
                 ..
             },
         ) => {
+            if *begin_offset > 0
+                && (*begin_offset as usize >= func.bytes.len() || chained_parent.is_some() || seh_func_info.is_some())
+            {
+                return Err(ObjectError::InvalidUnwindRecord { symbol: owner, reason: format!("Win64 begin_offset {begin_offset} invalid for len {} or incompatible with SEH/chained unwind", func.bytes.len()) });
+            }
             if *frame_reg > 15 {
-                return Err(ObjectError::InvalidUnwindRecord {
-                    symbol: owner,
-                    reason: format!("Win64 frame_reg {frame_reg} exceeds 4-bit range 0..=15"),
-                });
+                return Err(ObjectError::InvalidUnwindRecord { symbol: owner, reason: format!("Win64 frame_reg {frame_reg} exceeds 4-bit range 0..=15") });
             }
             if *frame_offset > 15 {
-                return Err(ObjectError::InvalidUnwindRecord {
-                    symbol: owner,
-                    reason: format!(
-                        "Win64 frame_offset {frame_offset} exceeds 4-bit scaled range 0..=15"
-                    ),
-                });
+                return Err(ObjectError::InvalidUnwindRecord { symbol: owner, reason: format!("Win64 frame_offset {frame_offset} exceeds 4-bit scaled range 0..=15") });
             }
             if chained_parent.is_some()
                 && (handler.is_some() || seh_func_info.is_some() || *eh_handler || *unwind_handler)

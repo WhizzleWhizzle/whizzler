@@ -82,7 +82,7 @@ fn make_data(
 
 fn win64_plain_unwind() -> UnwindRecord {
     UnwindRecord::Win64Unwind {
-        prolog_size: 4,
+        begin_offset: 0, prolog_size: 4,
         frame_reg: 0,
         frame_offset: 0,
         codes: vec![Win64UnwindCode::AllocSmall {
@@ -107,7 +107,7 @@ fn win64_seh_unwind(handler_id: ObjSymbolId, dtor_id: Option<ObjSymbolId>) -> Un
         })
         .unwrap_or_default();
     UnwindRecord::Win64Unwind {
-        prolog_size: 4,
+        begin_offset: 0, prolog_size: 4,
         frame_reg: 5,
         frame_offset: 0,
         codes: vec![Win64UnwindCode::AllocSmall {

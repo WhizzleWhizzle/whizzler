@@ -315,7 +315,7 @@ fn codeview_frameproc_constant_proc_links_and_column_lines() {
 
     let mut f_global = make_fn(1, "global_with_cols", Linkage::Global, vec![0x90; 32], 16);
     f_global.unwind = Some(UnwindRecord::Win64Unwind {
-        prolog_size: 8,
+        begin_offset: 0, prolog_size: 8,
         frame_reg: 5, // RBP
         frame_offset: 0,
         codes: vec![

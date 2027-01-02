@@ -378,6 +378,7 @@ pub enum CachedUnwind {
     /// Opaque unwind bytes (for SysV/DWARF or generic targets).
     RawBytes(Vec<u8>),
     Win64 {
+        begin_offset: u32,
         prolog_size: u8,
         frame_reg: u8,
         frame_offset: u8,
@@ -1661,28 +1662,7 @@ fn encode_unwind(enc: &mut ByteEncoder, unwind: &CachedUnwind) -> Result<(), Str
             enc.u32(len);
             enc.raw_bytes(bytes);
         }
-        CachedUnwind::Win64 {
-            prolog_size,
-            frame_reg,
-            frame_offset,
-            codes,
-            handler,
-            eh_handler,
-            unwind_handler,
-            seh_func_info,
-            chained_parent,
-        } => {
-            enc.u8(2);
-            enc.u8(*prolog_size);
-            enc.u8(*frame_reg);
-            enc.u8(*frame_offset);
-            ext::encode_win64_codes(enc, codes)?;
-            encode_opt_reloc_target(enc, handler)?;
-            enc.bool(*eh_handler);
-            enc.bool(*unwind_handler);
-            ext::encode_opt_msvc_seh(enc, seh_func_info)?;
-            encode_opt_reloc_target(enc, chained_parent)?;
-        }
+        CachedUnwind::Win64 { .. } => ext::encode_win64_unwind(enc, unwind)?,
         CachedUnwind::DwarfCfi {
             cfi_ops,
             lsda,
@@ -1764,34 +1744,8 @@ fn decode_unwind(rd: &mut ByteReader<'_>, funclet_count: usize) -> Option<Cached
             let len = rd.read_u32()? as usize;
             Some(CachedUnwind::RawBytes(rd.read_slice(len)?.to_vec()))
         }
-        2 => {
-            let prolog_size = rd.read_u8()?;
-            let frame_reg = rd.read_u8()?;
-            let frame_offset = rd.read_u8()?;
-            let codes = ext::decode_win64_codes(rd)?;
-            let handler = decode_opt_reloc_target(rd)?;
-            if !ext::opt_target_valid(&handler, funclet_count) {
-                return None;
-            }
-            let eh_handler = rd.read_bool()?;
-            let unwind_handler = rd.read_bool()?;
-            let seh_func_info = ext::decode_opt_msvc_seh(rd, funclet_count)?;
-            let chained_parent = decode_opt_reloc_target(rd)?;
-            if !ext::opt_target_valid(&chained_parent, funclet_count) {
-                return None;
-            }
-            Some(CachedUnwind::Win64 {
-                prolog_size,
-                frame_reg,
-                frame_offset,
-                codes,
-                handler,
-                eh_handler,
-                unwind_handler,
-                seh_func_info,
-                chained_parent,
-            })
-        }
+        2 => ext::decode_win64_unwind(rd, funclet_count, false),
+        7 => ext::decode_win64_unwind(rd, funclet_count, true),
         3 => {
             let cfi_ops = decode_cfi_ops(rd)?;
             let lsda = match rd.read_u8()? {

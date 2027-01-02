@@ -752,17 +752,19 @@ impl FrameLayout {
         self.spill_slot_offsets[slot as usize]
     }
 
-    /// Analyzes whether this SysV64 function is safely eligible for callee-saved
+    /// Analyzes whether this SysV64 or Win64 function is safely eligible for callee-saved
     /// shrink-wrapping and sets `self.shrink_wrap = Some((ret_bb, slow_bb))` when eligible.
     ///
     /// Eligible iff:
-    /// - Target is SysV64 ELF64 or Mach-O (never Win64 PE/COFF), non-EH, non-FP, non-red-zone,
-    ///   with at least one saved GPR or `stack_alloc > 0`.
+    /// - Target is SysV64 (ELF64/Mach-O) or Win64 (PE/COFF), non-EH, non-FP, non-red-zone,
+    ///   with zero saved XMMs and at least one saved GPR or `stack_alloc > 0`.
     /// - Block 0 has no predecessors and branches directly to two distinct blocks `{ret_bb, slow_bb}`
     ///   where `ret_bb` has `preds == [0]`, `succs == []`, ends in `MKind::Ret`, and `slow_bb` has
     ///   `preds == [0]` (strictly dominating every non-fast-path block with no backedge to `slow_bb`).
-    /// - Neither block 0 nor `ret_bb` touches any callee-saved GPR, spill slot, IR stack slot,
-    ///   incoming/outgoing stack argument, inline asm, or call.
+    /// - Neither block 0 nor `ret_bb` touches any callee-saved GPR, wide YMM/ZMM register (when
+    ///   `vcode.uses_wide_avx`), spill slot, IR stack slot, incoming/outgoing stack argument,
+    ///   inline asm, or call. On Win64 PE/COFF, the emitter places `[0, ret_bb]` strictly before
+    ///   `slow_bb` so `[0..sw_start)` is a frameless leaf and `.pdata` covers `[sw_start..end)`.
     pub fn try_enable_sysv64_shrink_wrap(
         &mut self,
         vcode: &VCode,
@@ -770,15 +772,10 @@ impl FrameLayout {
         format: ObjectFormat,
     ) {
         self.shrink_wrap = None;
-        // Win64 PE/COFF `.pdata` maps a single contiguous `[begin_rva, end_rva)` range to one
-        // `UNWIND_INFO` per `DefinedFunction`. Supporting shrink-wrapping safely on Win64 would
-        // require splitting a function into multiple RVA-ordered `RUNTIME_FUNCTION` ranges (a
-        // frameless fast-path entry and a separate framed slow-path entry) across `wz-x86_64` and
-        // `wz-obj`. Keep non-frameless Win64 functions on standard full-frame `.pdata`/`.xdata`
-        // unwind records so `RtlVirtualUnwind` is exact at every PC.
+        let abi_ok = (self.abi == AbiKind::SysV64 && format != ObjectFormat::Coff)
+            || (self.abi == AbiKind::Win64 && format == ObjectFormat::Coff);
         if self.is_naked
-            || format == ObjectFormat::Coff
-            || self.abi != AbiKind::SysV64
+            || !abi_ok
             || self.seh_kind != SehFrameKind::None
             || self.uses_fp
             || self.uses_red_zone
@@ -867,7 +864,12 @@ fn block_is_fast_path_clean(
             return false;
         }
         for &p in alloc.inst_allocs(inst_id) {
-            if p.is_valid() && saved_set.contains(p) {
+            if p.is_valid()
+                && (saved_set.contains(p)
+                    || (vcode.uses_wide_avx
+                        && crate::regs::vec_reg_of(p)
+                            .is_some_and(|(_, w)| w != crate::enc::regs::VecWidth::V128)))
+            {
                 return false;
             }
         }

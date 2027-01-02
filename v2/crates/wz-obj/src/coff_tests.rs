@@ -17,6 +17,7 @@ fn test_sym(id: u32, name: &str, linkage: Linkage, kind: SymbolKind) -> SymbolDe
 
 fn non_leaf_unwind(seh: Option<MsvcSehFuncInfo>) -> UnwindRecord {
     UnwindRecord::Win64Unwind {
+        begin_offset: 0,
         prolog_size: 4,
         frame_reg: 0,
         frame_offset: 0,
@@ -107,6 +108,7 @@ fn plan_coff_comdats_enforces_priority_budget_and_atomic_seh_groups() {
                 4,
                 None,
                 Some(UnwindRecord::Win64Unwind {
+                    begin_offset: 0,
                     prolog_size: 0,
                     frame_reg: 0,
                     frame_offset: 0,
