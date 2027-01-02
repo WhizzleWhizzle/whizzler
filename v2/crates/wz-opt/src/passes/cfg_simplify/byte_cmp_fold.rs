@@ -477,6 +477,7 @@ pub(super) fn fold_word_byte_cmps(
     func: &mut Function,
     shared_cfg: &mut Option<CfgInfo>,
     shared_dom: &mut Option<DomTree>,
+    merged_blocks: &mut bool,
 ) -> bool {
     if func.blocks.is_empty() {
         return false;
@@ -641,6 +642,7 @@ pub(super) fn fold_word_byte_cmps(
         func.recompute_cfg();
         *shared_cfg = None;
         *shared_dom = None;
+        *merged_blocks = true;
     }
     changed
 }
@@ -768,5 +770,42 @@ mod tests {
             eq_consts.contains(&post_magic),
             "POST 4-byte chain must fold to single 32-bit compare 0x{post_magic:x}; got {eq_consts:?}"
         );
+    }
+
+    #[test]
+    fn folded_bit_tests_leave_no_block_behind() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let params = vec![TypeId::I64, TypeId::PTR];
+        let fid = mb.declare_function("bits", params, vec![TypeId::I64], CallingConv::Rust);
+        let mut b = mb.build_function(fid);
+        let [first, second, body, exit] = std::array::from_fn(|_| b.create_block());
+        let (word, out) = (b.param(0), b.param(1));
+        for (block, next, bit) in [(first, second, 46), (second, body, 41)] {
+            b.switch_to_block(block);
+            let zero = b.const_int(TypeId::I64, 0);
+            let one = b.const_int(TypeId::I64, 1);
+            let shift = b.const_int(TypeId::I64, bit);
+            let shifted = b.binop(Opcode::LShr, InstFlags::NONE, word, shift);
+            let bit = b.binop(Opcode::And, InstFlags::NONE, shifted, one);
+            let is_unset = b.icmp(ICmpPred::Eq, bit, zero);
+            b.branch(is_unset, next, exit);
+        }
+        b.switch_to_block(body);
+        let seven = b.const_int(TypeId::I64, 7);
+        b.store(out, seven, 8);
+        b.jump(exit);
+        b.switch_to_block(exit);
+        let incoming = [(first, word), (second, word), (body, seven)];
+        let (_, result) = b.phi(TypeId::I64, &incoming);
+        b.ret(&[result]);
+        b.finish();
+        let mut module = mb.finish();
+        let config = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut pipe = OptPipeline::empty(config);
+        pipe.add_function_pass(CfgSimplifyPass);
+        pipe.run_module(&mut module, None).unwrap();
+        verify_module(&module).unwrap();
+        assert_eq!(module.defined_func(fid).unwrap().blocks.len(), 3);
     }
 }
