@@ -437,3 +437,123 @@ bb0:
         (0, 0)
     );
 }
+
+#[test]
+fn unique_heap_cache_accepts_page_zero_dangling_sentinel_for_noalias_disjointness() {
+    use wz_ir::{CallingConv, ModuleBuilder, Opcode, Signature, TypeId, ValueFlags};
+    use wz_target::TargetSpec;
+    use crate::analysis::alias::{AliasResult, alias_with_module_and_param_safe, compute_escape_map, compute_noalias_param_safe};
+
+    let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+    let mut mb = ModuleBuilder::new(target);
+    let alloc_fid = mb.declare_extern(
+        "__rust_alloc",
+        Signature::new(vec![TypeId::I64, TypeId::I64], vec![TypeId::PTR], CallingConv::C),
+    );
+    let fid = mb.declare_function(
+        "dangling_or_alloc",
+        vec![TypeId::PTR, TypeId::I64],
+        vec![TypeId::I64],
+        CallingConv::Rust,
+    );
+    let (p_val, phi_val);
+    {
+        let mut b = mb.build_function(fid);
+        let p = b.param(0);
+        b.add_value_flags(p, ValueFlags::NO_ALIAS);
+        let len = b.param(1);
+        let bb0 = b.create_block();
+        let bb_z = b.create_block();
+        let bb_a = b.create_block();
+        let bb_m = b.create_block();
+        b.switch_to_block(bb0);
+        let c0 = b.const_int(TypeId::I64, 0);
+        let c4 = b.const_int(TypeId::I64, 4);
+        let is_z = b.icmp(wz_ir::ICmpPred::Eq, len, c0);
+        b.branch(is_z, bb_z, bb_a);
+        b.switch_to_block(bb_z);
+        let dang = b.cast(Opcode::IntToPtr, c4, TypeId::PTR);
+        b.jump(bb_m);
+        b.switch_to_block(bb_a);
+        let heap = b.call(alloc_fid, &[len, c4], TypeId::PTR, None, None).unwrap();
+        b.jump(bb_m);
+        b.switch_to_block(bb_m);
+        let (_, merged) = b.phi(TypeId::PTR, &[(bb_z, dang), (bb_a, heap)]);
+        let v = b.load(p, TypeId::I64, 8);
+        b.store(merged, v, 8);
+        b.ret(&[v]);
+        b.finish();
+        p_val = p;
+        phi_val = merged;
+    }
+    let m = mb.finish();
+    let f = &m.functions[0];
+    let escapes = compute_escape_map(f, None);
+    let psafe = compute_noalias_param_safe(f, None);
+    assert_eq!(
+        alias_with_module_and_param_safe(f, Some(&m), &escapes, &psafe, p_val, 8, phi_val, 8),
+        AliasResult::NoAlias,
+        "Phi(IntToPtr(4), __rust_alloc) must be disjoint from NO_ALIAS param"
+    );
+}
+
+#[test]
+fn unique_heap_cache_accepts_inttoptr_phi_of_page_zero_and_ptrtoint_alloc() {
+    use wz_ir::{CallingConv, ModuleBuilder, Opcode, Signature, TypeId, ValueFlags};
+    use wz_target::TargetSpec;
+    use crate::analysis::alias::{AliasResult, alias_with_module_and_param_safe, compute_escape_map, compute_noalias_param_safe};
+
+    let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+    let mut mb = ModuleBuilder::new(target);
+    let alloc_fid = mb.declare_extern(
+        "__rust_alloc",
+        Signature::new(vec![TypeId::I64, TypeId::I64], vec![TypeId::PTR], CallingConv::C),
+    );
+    let fid = mb.declare_function(
+        "inttoptr_dangling_or_alloc",
+        vec![TypeId::PTR, TypeId::I64],
+        vec![TypeId::I64],
+        CallingConv::Rust,
+    );
+    let (p_val, ptr_val);
+    {
+        let mut b = mb.build_function(fid);
+        let p = b.param(0);
+        b.add_value_flags(p, ValueFlags::NO_ALIAS);
+        let len = b.param(1);
+        let bb0 = b.create_block();
+        let bb_z = b.create_block();
+        let bb_a = b.create_block();
+        let bb_m = b.create_block();
+        b.switch_to_block(bb0);
+        let c0 = b.const_int(TypeId::I64, 0);
+        let c4 = b.const_int(TypeId::I64, 4);
+        let is_z = b.icmp(wz_ir::ICmpPred::Eq, len, c0);
+        b.branch(is_z, bb_z, bb_a);
+        b.switch_to_block(bb_z);
+        b.jump(bb_m);
+        b.switch_to_block(bb_a);
+        let heap = b.call(alloc_fid, &[len, c4], TypeId::PTR, None, None).unwrap();
+        let heap_i = b.cast(Opcode::PtrToInt, heap, TypeId::I64);
+        b.jump(bb_m);
+        b.switch_to_block(bb_m);
+        let (_, merged_i) = b.phi(TypeId::I64, &[(bb_z, c4), (bb_a, heap_i)]);
+        let merged_p = b.cast(Opcode::IntToPtr, merged_i, TypeId::PTR);
+        let v = b.load(p, TypeId::I64, 8);
+        b.store(merged_p, v, 8);
+        b.ret(&[v]);
+        b.finish();
+        p_val = p;
+        ptr_val = merged_p;
+    }
+    let m = mb.finish();
+    let f = &m.functions[0];
+    let escapes = compute_escape_map(f, None);
+    let psafe = compute_noalias_param_safe(f, None);
+    assert_eq!(
+        alias_with_module_and_param_safe(f, Some(&m), &escapes, &psafe, p_val, 8, ptr_val, 8),
+        AliasResult::NoAlias,
+        "IntToPtr(Phi(4, PtrToInt(__rust_alloc))) must be disjoint from NO_ALIAS param"
+    );
+}
+

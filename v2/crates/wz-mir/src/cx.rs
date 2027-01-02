@@ -1764,55 +1764,7 @@ impl<'tcx> PreDefineCodegenMethods<'tcx> for WzCodegenCx<'tcx> {
             let st_ref = &mut *st;
             let param_abis = &st_ref.fn_sigs[sig_id.0 as usize].param_abis;
             if let Some(f) = st_ref.module.defined_func_mut(fid) {
-                let mut ir_idx = 0usize;
-                for pabi in param_abis {
-                    match pabi {
-                        crate::repr::ParamAbi::SRet { .. } => {
-                            if let Some(&vid) = f.params.get(ir_idx) {
-                                let flags = &mut f.values[vid.index()].flags;
-                                *flags = flags
-                                    .union(ValueFlags::NO_ALIAS)
-                                    .union(ValueFlags::NON_NULL);
-                            }
-                            ir_idx += 1;
-                        }
-                        crate::repr::ParamAbi::Direct {
-                            ir_ty,
-                            nonnull,
-                            noalias,
-                            readonly,
-                            ..
-                        } => {
-                            if *ir_ty == TypeId::PTR
-                                && let Some(&vid) = f.params.get(ir_idx)
-                            {
-                                let flags = &mut f.values[vid.index()].flags;
-                                if *noalias
-                                    && !blocked_noalias.get(ir_idx).copied().unwrap_or(false)
-                                {
-                                    *flags = flags.union(ValueFlags::NO_ALIAS);
-                                }
-                                if *nonnull {
-                                    *flags = flags.union(ValueFlags::NON_NULL);
-                                }
-                                if *readonly {
-                                    *flags = flags.union(ValueFlags::READ_ONLY);
-                                }
-                            }
-                            ir_idx += 1;
-                        }
-                        crate::repr::ParamAbi::ByVal { .. } => {
-                            if let Some(&vid) = f.params.get(ir_idx) {
-                                let flags = &mut f.values[vid.index()].flags;
-                                *flags = flags.union(ValueFlags::NON_NULL);
-                            }
-                            ir_idx += 1;
-                        }
-                        crate::repr::ParamAbi::Cast { units, .. } => {
-                            ir_idx += units.len();
-                        }
-                    }
-                }
+                crate::abi::apply_param_value_flags(f, param_abis, &blocked_noalias);
                 crate::abi::apply_param_deref_and_ranges(f, &param_deref, &param_ranges);
             }
         }

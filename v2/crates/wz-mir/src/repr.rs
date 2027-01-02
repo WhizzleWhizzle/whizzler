@@ -202,6 +202,8 @@ pub enum ParamAbi {
         size: u64,
         align: u32,
         on_stack: bool,
+        noalias: bool,
+        readonly: bool,
     },
     /// Cast-target register sequence expanded into `units.len()` consecutive IR parameters.
     Cast {

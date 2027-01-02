@@ -987,6 +987,297 @@ pub(super) fn scalarize_seh_pairs_and_multi(
     Ok(())
 }
 
+/// Computes root-parent block dominators over `root_succs` rooted at `BlockId(0)`.
+fn compute_root_doms(
+    num_blocks: usize,
+    root_succs: &FxHashMap<BlockId, Vec<BlockId>>,
+) -> (Vec<bool>, Vec<Vec<usize>>) {
+    let mut reach = vec![false; num_blocks];
+    let mut order = Vec::new();
+    let mut stack = vec![BlockId::new(0)];
+    if num_blocks > 0 {
+        reach[0] = true;
+    }
+    while let Some(b) = stack.pop() {
+        order.push(b.index());
+        if let Some(succs) = root_succs.get(&b) {
+            for &s in succs {
+                if s.index() < num_blocks && !reach[s.index()] {
+                    reach[s.index()] = true;
+                    stack.push(s);
+                }
+            }
+        }
+    }
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); num_blocks];
+    for (&u, succs) in root_succs {
+        if u.index() < num_blocks && reach[u.index()] {
+            for &v in succs {
+                if v.index() < num_blocks && reach[v.index()] {
+                    preds[v.index()].push(u.index());
+                }
+            }
+        }
+    }
+    let words = num_blocks.div_ceil(64).max(1);
+    let all_ones = vec![u64::MAX; words];
+    let mut dom: Vec<Vec<u64>> = vec![all_ones; num_blocks];
+    if num_blocks > 0 {
+        dom[0] = vec![0u64; words];
+        dom[0][0] = 1;
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &bi in &order {
+            if bi == 0 {
+                continue;
+            }
+            let mut next = vec![u64::MAX; words];
+            let mut any_pred = false;
+            for &p in &preds[bi] {
+                any_pred = true;
+                for (w, &pw) in next.iter_mut().zip(&dom[p]) {
+                    *w &= pw;
+                }
+            }
+            if !any_pred {
+                next.fill(0);
+            }
+            next[bi / 64] |= 1u64 << (bi % 64);
+            if next != dom[bi] {
+                dom[bi] = next;
+                changed = true;
+            }
+        }
+    }
+    // Store predecessors alongside reachability? Return dom bitsets via compact helper closure.
+    let mut dom_lists = vec![Vec::new(); num_blocks];
+    for bi in 0..num_blocks {
+        if !reach[bi] {
+            continue;
+        }
+        for (wi, &word) in dom[bi].iter().enumerate() {
+            let mut m = word;
+            while m != 0 {
+                let tz = m.trailing_zeros() as usize;
+                let d = wi * 64 + tz;
+                if d < num_blocks {
+                    dom_lists[bi].push(d);
+                }
+                m &= m - 1;
+            }
+        }
+    }
+    (reach, dom_lists)
+}
+
+/// For values demoted solely for child-funclet unwind uses, finds cold root-parent `Invoke`
+/// blocks where the demotion store can be sunk right before `Invoke` instead of executing on
+/// the hot defining path.
+pub(super) fn plan_cold_invoke_demote_sinks(
+    func: &Function,
+    analysis: &SehAnalysis,
+    scope_succs_map: &FxHashMap<Color, FxHashMap<BlockId, Vec<BlockId>>>,
+    def_info: &[ValueDefInfo],
+    sorted_demote: &[ValueId],
+    val_use_colors: &FxHashMap<ValueId, FxHashSet<Color>>,
+) -> FxHashMap<ValueId, Vec<BlockId>> {
+    const MAX_SINK_INVOKES: usize = 4;
+    const MAX_INTERMEDIATE_BLOCKS: usize = 3;
+
+    let mut out: FxHashMap<ValueId, Vec<BlockId>> = FxHashMap::default();
+    let Some(root_succs) = scope_succs_map.get(&None) else {
+        return out;
+    };
+    let num_blocks = func.blocks.len();
+    let (root_reach, dom_lists) = compute_root_doms(num_blocks, root_succs);
+    let root_doms = |a: BlockId, b: BlockId| -> bool {
+        b.index() < num_blocks && root_reach[b.index()] && dom_lists[b.index()].binary_search(&a.index()).is_ok()
+    };
+
+    // Precompute all blocks owned by each funclet color so unwind reachability follows nested
+    // invokes and `CleanupRet` unwind chains.
+    let mut funclet_blocks: FxHashMap<ValueId, Vec<BlockId>> = FxHashMap::default();
+    for (bi, col_slot) in analysis.block_color.iter().enumerate().take(num_blocks) {
+        if let Some(Some(pad)) = *col_slot {
+            funclet_blocks.entry(pad).or_default().push(BlockId::from_usize(bi));
+        }
+    }
+
+    // For every reachable root-parent `Invoke` block, compute all funclet pads reachable via
+    // unwind edges.
+    let mut root_invoke_pads: Vec<(BlockId, FxHashSet<ValueId>)> = Vec::new();
+    for bi in 0..num_blocks {
+        if !root_reach[bi] || analysis.block_color[bi] != Some(None) {
+            continue;
+        }
+        let bb = BlockId::from_usize(bi);
+        if analysis.catch_switches.contains_key(&bb) {
+            continue;
+        }
+        let last = func.blocks[bi].last_inst;
+        if !last.is_valid() || func.insts[last.index()].op != Opcode::Invoke {
+            continue;
+        }
+        let Some(&unwind_raw) = func.inst_raw_operands(&func.insts[last.index()]).get(1) else {
+            continue;
+        };
+        let mut pads = FxHashSet::default();
+        let mut visited_eh = FxHashSet::default();
+        let mut work = vec![BlockId::new(unwind_raw)];
+        while let Some(eb) = work.pop() {
+            if !visited_eh.insert(eb) {
+                continue;
+            }
+            if let Some(cs) = analysis.catch_switches.get(&eb) {
+                for &h in &cs.handlers {
+                    work.push(h);
+                }
+                if let Some(u) = cs.unwind_dest {
+                    work.push(u);
+                }
+            }
+            if let Some(&fi_idx) = analysis.funclet_by_entry.get(&eb) {
+                let fi = &analysis.funclets[fi_idx];
+                if pads.insert(fi.pad_val) {
+                    if let Some(u) = fi.cleanup_unwind_dest {
+                        work.push(u);
+                    }
+                    if let Some(fbbs) = funclet_blocks.get(&fi.pad_val) {
+                        for &fb in fbbs {
+                            let flast = func.blocks[fb.index()].last_inst;
+                            if flast.is_valid() {
+                                let inst = &func.insts[flast.index()];
+                                if inst.op == Opcode::Invoke
+                                    && let Some(&u) = func.inst_raw_operands(inst).get(1)
+                                {
+                                    work.push(BlockId::new(u));
+                                } else if inst.op == Opcode::CatchSwitch {
+                                    work.push(fb);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !pads.is_empty() {
+            root_invoke_pads.push((bb, pads));
+        }
+    }
+    if root_invoke_pads.is_empty() {
+        return out;
+    }
+
+    // Build root predecessors for cheap path-between and cycle checks.
+    let mut root_preds: Vec<Vec<BlockId>> = vec![Vec::new(); num_blocks];
+    for (&u, succs) in root_succs {
+        if u.index() < num_blocks && root_reach[u.index()] {
+            for &v in succs {
+                if v.index() < num_blocks && root_reach[v.index()] {
+                    root_preds[v.index()].push(u);
+                }
+            }
+        }
+    }
+    let block_has_call = |bb: BlockId| -> bool {
+        func.block_insts(bb).any(|iid| {
+            matches!(
+                func.insts[iid.index()].op,
+                Opcode::Call | Opcode::Invoke | Opcode::IndirectCall | Opcode::TailCall
+            )
+        })
+    };
+
+    for &val in sorted_demote {
+        let info = def_info[val.index()];
+        if info.def_color.is_some() {
+            continue;
+        }
+        let Some(use_cols) = val_use_colors.get(&val) else {
+            continue;
+        };
+        if use_cols.is_empty() || use_cols.contains(&None) {
+            continue;
+        }
+        let def_bb = info.effective_def_block;
+        if def_bb.index() >= num_blocks || !root_reach[def_bb.index()] || func.blocks[def_bb.index()].cold {
+            continue;
+        }
+
+        let target_pads: FxHashSet<ValueId> = use_cols.iter().filter_map(|&c| c).collect();
+        let mut inv_bbs: Vec<BlockId> = Vec::new();
+        for (ib, pads) in &root_invoke_pads {
+            if pads.iter().any(|p| target_pads.contains(p)) {
+                inv_bbs.push(*ib);
+            }
+        }
+        if inv_bbs.is_empty() || inv_bbs.len() > MAX_SINK_INVOKES {
+            continue;
+        }
+
+        let all_ok = inv_bbs.iter().all(|&ib| {
+            if ib == def_bb || !func.blocks[ib.index()].cold || !root_doms(def_bb, ib) {
+                return false;
+            }
+            // Reject if `ib` lies in a loop not containing `def_bb` (never sink into a loop).
+            let mut cyc_vis = vec![false; num_blocks];
+            let mut cyc_q = Vec::new();
+            if let Some(succs) = root_succs.get(&ib) {
+                for &s in succs {
+                    if s != def_bb && !cyc_vis[s.index()] {
+                        cyc_vis[s.index()] = true;
+                        cyc_q.push(s);
+                    }
+                }
+            }
+            while let Some(cur) = cyc_q.pop() {
+                if cur == ib {
+                    return false;
+                }
+                if let Some(succs) = root_succs.get(&cur) {
+                    for &s in succs {
+                        if s != def_bb && !cyc_vis[s.index()] {
+                            cyc_vis[s.index()] = true;
+                            cyc_q.push(s);
+                        }
+                    }
+                }
+            }
+            // Direct successor of `def_bb` always has zero intervening live-range extension.
+            if root_succs.get(&def_bb).is_some_and(|s| s.contains(&ib)) {
+                return true;
+            }
+            // Otherwise allow only tiny call-free intermediate regions (`<= 3` blocks) so hot
+            // register pressure across calls cannot grow.
+            let mut between = FxHashSet::default();
+            let mut bw = Vec::new();
+            for &p in &root_preds[ib.index()] {
+                if p != def_bb && between.insert(p) {
+                    bw.push(p);
+                }
+            }
+            while let Some(cur) = bw.pop() {
+                if between.len() > MAX_INTERMEDIATE_BLOCKS || block_has_call(cur) {
+                    return false;
+                }
+                for &p in &root_preds[cur.index()] {
+                    if p != def_bb && between.insert(p) {
+                        bw.push(p);
+                    }
+                }
+            }
+            true
+        });
+        if all_ok {
+            out.insert(val, inv_bbs);
+        }
+    }
+
+    out
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct DemoteStorage {
     pub(super) slot: u32,

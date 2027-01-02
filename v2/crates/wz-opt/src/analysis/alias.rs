@@ -2416,7 +2416,7 @@ pub(crate) fn decompose_ptr(
                 }
                 break;
             }
-            Opcode::Phi => {
+            Opcode::Phi | Opcode::IntToPtr => {
                 if let Some(m) = module
                     && let Some(alloc_id) = crate::analysis::alias_scope::unique_heap_cache_alloc(func, m, ptr)
                 {

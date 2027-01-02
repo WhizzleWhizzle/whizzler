@@ -1215,6 +1215,7 @@ fn demote_cross_scope_values(
 
     let mut pending_uses: Vec<PendingUse> = Vec::new();
     let mut vals_to_demote: FxHashSet<ValueId> = FxHashSet::default();
+    let mut val_use_colors: FxHashMap<ValueId, FxHashSet<Color>> = FxHashMap::default();
     let mut pure_vals_to_clone: FxHashSet<ValueId> = FxHashSet::default();
 
     for bb_idx in 0..num_blocks {
@@ -1267,6 +1268,7 @@ fn demote_cross_scope_values(
                     pure_vals_to_clone.insert(val);
                 } else {
                     vals_to_demote.insert(val);
+                    val_use_colors.entry(val).or_default().insert(use_color);
                 }
 
                 let (mut load_bb, mut before_term) = match phi_pred {
@@ -1303,15 +1305,33 @@ fn demote_cross_scope_values(
         .map(|bi| first_body_inst_of(func, BlockId::from_usize(bi)))
         .collect();
 
-    // 4. Allocate parent stack slots and insert stores immediately after each demoted value's def.
+    // 4. Allocate parent stack slots and insert stores immediately after each demoted value's def
+    //    (or sunk right before cold root `Invoke`s when the value is only needed on cold unwinds).
     let mut demote_slots: FxHashMap<ValueId, DemoteStorage> = FxHashMap::default();
     let mut sorted_demote: Vec<ValueId> = vals_to_demote.into_iter().collect();
     sorted_demote.sort_unstable_by_key(|v| v.raw());
+    let cold_invoke_sinks = plan_cold_invoke_demote_sinks(
+        func,
+        analysis,
+        scope_succs_map,
+        &def_info,
+        &sorted_demote,
+        &val_use_colors,
+    );
 
     for val in sorted_demote {
         let ty = func.value_type(val).unwrap_or(TypeId::VOID);
         let storage = alloc_demote_storage(func, ty)?;
         let info = def_info[val.index()];
+
+        if let Some(inv_bbs) = cold_invoke_sinks.get(&val) {
+            for &ib in inv_bbs {
+                let inv_term = func.blocks[ib.index()].last_inst;
+                emit_demote_store_before(func, inv_term, &storage, val)?;
+            }
+            demote_slots.insert(val, storage);
+            continue;
+        }
 
         match info.def_inst {
             None => {
@@ -1462,5 +1482,74 @@ mod seh_cfg_tests {
             m_panic > m_exit,
             "cold panic invoke block ({m_panic}) should be sunk after loop exit ({m_exit})"
         );
+    }
+
+    #[test]
+    fn seh_sinks_funclet_only_demotion_stores_into_cold_invoke_block() {
+        let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+        let mut m = Module::new(target);
+        let grow_fn = m.declare_extern_func(
+            "grow_one",
+            Signature::new(vec![TypeId::PTR], vec![], CallingConv::Win64),
+        );
+        let drop_fn = m.declare_extern_func(
+            "drop_val",
+            Signature::new(vec![TypeId::I64], vec![], CallingConv::Win64),
+        );
+        let sig = Signature::new(
+            vec![TypeId::PTR, TypeId::I1, TypeId::PTR],
+            vec![],
+            CallingConv::Win64,
+        );
+        let fid = m.define_function("push_fast", sig, Some(FunctionMeta::new(target.features)));
+        let f = m.defined_func_mut(fid).unwrap();
+        let bb_hot = f.create_block();
+        let bb_cold = f.create_block();
+        let bb_fast = f.create_block();
+        let bb_cleanup = f.create_block();
+        f.blocks[bb_cold.index()].cold = true;
+        f.blocks[bb_cleanup.index()].cold = true;
+        let (vec_p, need_grow, val_p) = (f.params[0], f.params[1], f.params[2]);
+        let mut b = FunctionBuilder::new(f);
+
+        b.switch_to_block(bb_hot);
+        let v = b.load(val_p, TypeId::I64, 8);
+        b.branch(need_grow, bb_cold, bb_fast);
+
+        b.switch_to_block(bb_cold);
+        b.invoke(grow_fn, &[vec_p], TypeId::VOID, bb_fast, bb_cleanup, None, None);
+
+        b.switch_to_block(bb_fast);
+        b.store(vec_p, v, 8);
+        b.ret(&[]);
+
+        b.switch_to_block(bb_cleanup);
+        let (_, pad) = b.cleanup_pad(None, &[]);
+        b.call(drop_fn, &[v], TypeId::VOID, None, Some(pad));
+        b.cleanup_ret(pad, None);
+
+        let mut func = m.defined_func(fid).unwrap().clone();
+        let func_syms = vec![SymRef(0), SymRef(1), SymRef(2)];
+        let mut mi = ModuleInfo::new(&m, func_syms, vec![], vec![], 3);
+        let analysis = analyze_seh(&mut mi, &func).expect("seh analysis");
+        let mut scope_map: FxHashMap<Color, FxHashMap<BlockId, Vec<BlockId>>> =
+            FxHashMap::default();
+        scope_map.insert(None, compute_scope_succs(&func, &analysis, None));
+        for fi in &analysis.funclets {
+            let col = Some(fi.pad_val);
+            scope_map.insert(col, compute_scope_succs(&func, &analysis, col));
+        }
+        demote_cross_scope_values(&mut func, &analysis, &scope_map).expect("demote");
+
+        let hot_stores = func
+            .block_insts(bb_hot)
+            .filter(|&id| func.insts[id.index()].op == Opcode::Store)
+            .count();
+        let cold_stores = func
+            .block_insts(bb_cold)
+            .filter(|&id| func.insts[id.index()].op == Opcode::Store)
+            .count();
+        assert_eq!(hot_stores, 0, "hot block must have zero SEH demotion stores");
+        assert_eq!(cold_stores, 1, "cold invoke block must hold the sunk demotion store");
     }
 }

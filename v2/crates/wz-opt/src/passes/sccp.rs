@@ -1780,10 +1780,8 @@ fn eval_int_inst(
                 return Lattice::Overdefined;
             };
             let src = ValueId::new(src_raw);
-            let Some(sw) = func.value_type(src).and_then(TypeId::int_bits) else {
-                return Lattice::Overdefined;
-            };
-            match get_lat(lattice, src) {
+            let Some(sw) = func.value_type(src).and_then(TypeId::int_bits) else { return Lattice::Overdefined; };
+            match sccp_range::refine_val_at_block(func, bb, src, get_lat(lattice, src), sw) {
                 Lattice::Top => Lattice::Top,
                 Lattice::Const(c, _) => Lattice::Const(mask_bits(c, sw), width),
                 Lattice::Range(lo, hi, _) => Lattice::from_range(lo, hi, width),
@@ -1820,16 +1818,13 @@ fn eval_int_inst(
                 return Lattice::Overdefined;
             };
             let src = ValueId::new(src_raw);
-            match get_lat(lattice, src) {
+            let sw = func.value_type(src).and_then(TypeId::int_bits).unwrap_or(0);
+            match sccp_range::refine_val_at_block(func, bb, src, get_lat(lattice, src), sw) {
                 Lattice::Top => Lattice::Top,
                 Lattice::Const(c, _) => Lattice::Const(mask_bits(c, width), width),
                 Lattice::Range(lo, hi, _) => {
                     let max_d = mask_bits(u128::MAX, width);
-                    if hi <= max_d {
-                        Lattice::from_range(lo, hi, width)
-                    } else {
-                        Lattice::Overdefined
-                    }
+                    if hi <= max_d { Lattice::from_range(lo, hi, width) } else { Lattice::Overdefined }
                 }
                 Lattice::Overdefined => Lattice::Overdefined,
             }
@@ -1846,8 +1841,8 @@ fn eval_int_inst(
             let Some(op_w) = func.value_type(lhs_val).and_then(TypeId::int_bits) else {
                 return Lattice::Overdefined;
             };
-            let la = get_lat(lattice, lhs_val);
-            let lb = get_lat(lattice, rhs_val);
+            let la = sccp_range::refine_val_at_block(func, bb, lhs_val, get_lat(lattice, lhs_val), op_w);
+            let lb = sccp_range::refine_val_at_block(func, bb, rhs_val, get_lat(lattice, rhs_val), op_w);
             eval_icmp_lattice(pred, la, lb, op_w)
         }
         Opcode::Neg => {
@@ -1919,20 +1914,13 @@ fn eval_int_inst(
             if ops.len() < 2 {
                 return Lattice::Overdefined;
             }
-            let la = get_lat(lattice, ValueId::new(ops[0]));
-            let lb = get_lat(lattice, ValueId::new(ops[1]));
+            let (va, vb) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+            let la = sccp_range::refine_val_at_block(func, bb, va, get_lat(lattice, va), width);
+            let lb = sccp_range::refine_val_at_block(func, bb, vb, get_lat(lattice, vb), width);
             let res = eval_int_binop_lattice(inst.op, inst.flags, la, lb, width);
             if inst.op == Opcode::Sub && res == Lattice::Overdefined {
-                sccp_range::eval_fused_urem_sub(
-                    func,
-                    ValueId::new(ops[0]),
-                    ValueId::new(ops[1]),
-                    la,
-                    width,
-                )
-            } else {
-                res
-            }
+                sccp_range::eval_fused_urem_sub(func, va, vb, la, width)
+            } else { res }
         }
         _ => Lattice::Overdefined,
     }

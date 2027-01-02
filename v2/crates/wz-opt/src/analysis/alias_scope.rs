@@ -787,6 +787,23 @@ pub(crate) fn unique_heap_cache_alloc(
         let inst = func.insts.get(meta.def as usize)?;
         match inst.op {
             Opcode::ConstZero => {}
+            Opcode::ConstInt if module.target.arch != wz_target::Arch::Wasm32 => {
+                // Page-0 dangling sentinel (e.g. `NonNull::dangling()` = `align` carried as
+                // `i64` inside `IntToPtr(Phi(4, PtrToInt(__rust_alloc)))`) can never alias
+                // any valid live memory object on 64-bit targets with an unmapped zero page.
+                let (c, _) = crate::passes::util::const_int_of(func, cur)?;
+                if c >= 4096 {
+                    return None;
+                }
+            }
+            Opcode::IntToPtr | Opcode::PtrToInt if module.target.arch != wz_target::Arch::Wasm32 => {
+                let src = ValueId::new(*func.inst_raw_operands(inst).first()?);
+                if sp >= stack.len() {
+                    return None;
+                }
+                stack[sp] = src;
+                sp += 1;
+            }
             Opcode::Call | Opcode::Invoke => {
                 let cd = func.aux_calls.get(inst.aux as usize)?;
                 let CallTarget::Direct(callee) = cd.target else {

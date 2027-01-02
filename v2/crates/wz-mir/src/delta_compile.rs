@@ -27,7 +27,7 @@ use rustc_middle::ty::{self, Instance, TyCtxt, TypingEnv};
 use rustc_span::{BytePos, FileName};
 
 use wz_ir::{
-    DataId, FuncEntry, Function, FunctionMeta, Linkage, Module, TypeId, ValueFlags, Visibility,
+    DataId, FuncEntry, Function, FunctionMeta, Linkage, Module, Visibility,
     encode_module, verify_module,
 };
 use wz_runtime::driver_contract::delta_dir_for;
@@ -39,7 +39,6 @@ use crate::builder::WzBuilder;
 use crate::core_ffi::{core_lib, encode_wz_module_parts_wire};
 use crate::cx::{WzCodegenCx, WzModule};
 use crate::driver::{EmitOptions, ObjectOptions, WzCodegenBackend, WzTargetMachine};
-use crate::repr::ParamAbi;
 use crate::rustc_compat::{effective_fn_features, effective_fn_opt_level, opt_level_from_rustc};
 
 mod closures;
@@ -3429,51 +3428,7 @@ fn promote_or_predefine_internal_fn<'tcx>(
     let sig_id = st.intern_fn_sig(sig_def);
     let param_abis = st.fn_sigs[sig_id.0 as usize].param_abis.clone();
     let mut f = Function::new(fid, symbol_name.to_owned(), ir_sig, meta);
-    let mut ir_idx = 0usize;
-    for pabi in &param_abis {
-        match pabi {
-            ParamAbi::SRet { .. } => {
-                if let Some(&vid) = f.params.get(ir_idx) {
-                    let flags = &mut f.values[vid.index()].flags;
-                    *flags = flags.union(ValueFlags::NO_ALIAS).union(ValueFlags::NON_NULL);
-                }
-                ir_idx += 1;
-            }
-            ParamAbi::Direct {
-                ir_ty,
-                nonnull,
-                noalias,
-                readonly,
-                ..
-            } => {
-                if *ir_ty == TypeId::PTR
-                    && let Some(&vid) = f.params.get(ir_idx)
-                {
-                    let flags = &mut f.values[vid.index()].flags;
-                    if *noalias && !blocked_noalias.get(ir_idx).copied().unwrap_or(false) {
-                        *flags = flags.union(ValueFlags::NO_ALIAS);
-                    }
-                    if *nonnull {
-                        *flags = flags.union(ValueFlags::NON_NULL);
-                    }
-                    if *readonly {
-                        *flags = flags.union(ValueFlags::READ_ONLY);
-                    }
-                }
-                ir_idx += 1;
-            }
-            ParamAbi::ByVal { .. } => {
-                if let Some(&vid) = f.params.get(ir_idx) {
-                    let flags = &mut f.values[vid.index()].flags;
-                    *flags = flags.union(ValueFlags::NON_NULL);
-                }
-                ir_idx += 1;
-            }
-            ParamAbi::Cast { units, .. } => {
-                ir_idx += units.len();
-            }
-        }
-    }
+    crate::abi::apply_param_value_flags(&mut f, &param_abis, &blocked_noalias);
     apply_param_deref_and_ranges(&mut f, &param_deref, &param_ranges);
 
     let new_fi = st.module.functions.len() as u32;

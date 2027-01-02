@@ -382,6 +382,7 @@ fn finish_abi_with_params<'tcx>(
             #[cfg(wz_has_indirect_mode)]
             PassMode::Indirect { attrs, mode, .. } => {
                 let is_on_stack = *mode == IndirectMode::OnStack;
+                let block_noalias = !arg.layout.ty.is_freeze(cx.tcx, cx.typing_env());
                 let start = ir_params.len();
                 let size = arg.layout.size.bytes();
                 let align = (arg.layout.align.bytes() as u32).max(1);
@@ -402,6 +403,8 @@ fn finish_abi_with_params<'tcx>(
                     size,
                     align,
                     on_stack: is_on_stack,
+                    noalias: !block_noalias && attrs.contains(ArgAttribute::NoAlias),
+                    readonly: !block_noalias && attrs.contains(ArgAttribute::ReadOnly),
                 });
             }
             #[cfg(not(wz_has_indirect_mode))]
@@ -409,6 +412,7 @@ fn finish_abi_with_params<'tcx>(
                 attrs, on_stack, ..
             } => {
                 let is_on_stack = *on_stack;
+                let block_noalias = !arg.layout.ty.is_freeze(cx.tcx, cx.typing_env());
                 let start = ir_params.len();
                 let size = arg.layout.size.bytes();
                 let align = (arg.layout.align.bytes() as u32).max(1);
@@ -429,6 +433,8 @@ fn finish_abi_with_params<'tcx>(
                     size,
                     align,
                     on_stack: is_on_stack,
+                    noalias: !block_noalias && attrs.contains(ArgAttribute::NoAlias),
+                    readonly: !block_noalias && attrs.contains(ArgAttribute::ReadOnly),
                 });
             }
             #[cfg(wz_rustc_1_101_plus)]
@@ -1037,6 +1043,69 @@ pub fn compute_noalias_blocked_params<'tcx>(
     blocked
 }
 
+/// Applies `NO_ALIAS` / `NON_NULL` / `READ_ONLY` value flags onto IR parameters from `param_abis`.
+pub fn apply_param_value_flags(
+    f: &mut wz_ir::Function,
+    param_abis: &[ParamAbi],
+    blocked_noalias: &[bool],
+) {
+    let mut ir_idx = 0usize;
+    for pabi in param_abis {
+        match pabi {
+            ParamAbi::SRet { .. } => {
+                if let Some(&vid) = f.params.get(ir_idx) {
+                    let flags = &mut f.values[vid.index()].flags;
+                    *flags = flags
+                        .union(wz_ir::ValueFlags::NO_ALIAS)
+                        .union(wz_ir::ValueFlags::NON_NULL);
+                }
+                ir_idx += 1;
+            }
+            ParamAbi::Direct {
+                ir_ty,
+                nonnull,
+                noalias,
+                readonly,
+                ..
+            } => {
+                if *ir_ty == TypeId::PTR
+                    && let Some(&vid) = f.params.get(ir_idx)
+                {
+                    let flags = &mut f.values[vid.index()].flags;
+                    if *noalias && !blocked_noalias.get(ir_idx).copied().unwrap_or(false) {
+                        *flags = flags.union(wz_ir::ValueFlags::NO_ALIAS);
+                    }
+                    if *nonnull {
+                        *flags = flags.union(wz_ir::ValueFlags::NON_NULL);
+                    }
+                    if *readonly {
+                        *flags = flags.union(wz_ir::ValueFlags::READ_ONLY);
+                    }
+                }
+                ir_idx += 1;
+            }
+            ParamAbi::ByVal {
+                noalias, readonly, ..
+            } => {
+                if let Some(&vid) = f.params.get(ir_idx) {
+                    let flags = &mut f.values[vid.index()].flags;
+                    *flags = flags.union(wz_ir::ValueFlags::NON_NULL);
+                    if *noalias && !blocked_noalias.get(ir_idx).copied().unwrap_or(false) {
+                        *flags = flags.union(wz_ir::ValueFlags::NO_ALIAS);
+                    }
+                    if *readonly {
+                        *flags = flags.union(wz_ir::ValueFlags::READ_ONLY);
+                    }
+                }
+                ir_idx += 1;
+            }
+            ParamAbi::Cast { units, .. } => {
+                ir_idx += units.len();
+            }
+        }
+    }
+}
+
 /// Resolves an explicit `#[link(wasm_import_module = "...")]` module name for a
 /// foreign function `DefId` (e.g. `"wasi_snapshot_preview1"` for WASI imports),
 /// returning `None` when the default `"env"` module applies.
@@ -1108,5 +1177,54 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn apply_param_value_flags_propagates_byval_noalias_and_readonly() {
+        let sig = Signature::new(
+            vec![TypeId::PTR, TypeId::PTR, TypeId::PTR],
+            vec![],
+            wz_target::CallingConv::Rust,
+        );
+        let meta = wz_ir::FunctionMeta::new(wz_target::CpuFeatures::X86_64(
+            wz_target::X86_64Features::baseline(),
+        ));
+        let mut f = wz_ir::Function::new(wz_ir::FuncId::new(0), "byval_flags", sig, meta);
+        let param_abis = vec![
+            ParamAbi::ByVal {
+                size: 32,
+                align: 8,
+                on_stack: false,
+                noalias: true,
+                readonly: true,
+            },
+            ParamAbi::ByVal {
+                size: 32,
+                align: 8,
+                on_stack: false,
+                noalias: true,
+                readonly: false,
+            },
+            ParamAbi::ByVal {
+                size: 32,
+                align: 8,
+                on_stack: false,
+                noalias: false,
+                readonly: false,
+            },
+        ];
+        // Param 1 is blocked by `!Freeze` (`blocked_noalias[1] == true`).
+        apply_param_value_flags(&mut f, &param_abis, &[false, true, false]);
+
+        let f0 = f.values[f.params[0].index()].flags;
+        let f1 = f.values[f.params[1].index()].flags;
+        let f2 = f.values[f.params[2].index()].flags;
+        assert!(f0.contains(wz_ir::ValueFlags::NON_NULL));
+        assert!(f0.contains(wz_ir::ValueFlags::NO_ALIAS));
+        assert!(f0.contains(wz_ir::ValueFlags::READ_ONLY));
+        assert!(f1.contains(wz_ir::ValueFlags::NON_NULL));
+        assert!(!f1.contains(wz_ir::ValueFlags::NO_ALIAS));
+        assert!(f2.contains(wz_ir::ValueFlags::NON_NULL));
+        assert!(!f2.contains(wz_ir::ValueFlags::NO_ALIAS));
     }
 }

@@ -1600,7 +1600,7 @@ impl OptPipeline {
             AllocZeroedFoldPass, BisimulationIcfPass, BufferAppendBatchPass, ByteReductionsPass, CallArgCopyElidePass, CarriedValuesPass,
             CfgSimplifyPass, CoAllocatedArrayPackPass, ColdSlotPromotePass, DseAdcePass, FastTailDispatchPass, FillMemsetPass,
             FormatOptPass, FuseProducerConsumerPass, GvnPass, HeapOptPass, InstCombinePass, InvokeToCallPass,
-            LatePgoInlinePass, LicmPass, LoadJoinPass, LoopRotatePass, MergeColdPanicsPass,
+            LatePgoInlinePass, LicmPass, LoadJoinPass, LoopRotatePass, LoopUnswitchPass, MergeColdPanicsPass,
             MultiversionX86Pass, NarrowCopiesPass, NarrowLoopArrayPass, OnceLockCsePass,
             PrefixScanPass, PtrIvFoldPass, QuadHeapPass, RangeInclusiveOptPass, ReassocPass, ScanUnrollPass, SccpPass,
             SimdLoopVecPass, SinkColdDefsPass, SlpVectorizePass, SmallConstLoopUnrollPass,
@@ -1643,8 +1643,7 @@ impl OptPipeline {
         if matches!(level, OptLevel::Aggressive) {
             pipe.add_function_then_cleanup(LicmPass, vec![Box::new(InstCombinePass), Box::new(SroaMem2RegPass), Box::new(GvnPass)]);
         } else {
-            pipe.add_function_pass(LicmPass);
-            pipe.add_function_then_cleanup(InstCombinePass, vec![Box::new(SroaMem2RegPass)]);
+            pipe.add_function_pass(LicmPass); pipe.add_function_then_cleanup(InstCombinePass, vec![Box::new(SroaMem2RegPass)]);
         }
         pipe.add_function_pass(NarrowCopiesPass);
         pipe.add_function_pass(CallArgCopyElidePass);
@@ -1717,6 +1716,7 @@ impl OptPipeline {
                 Box::new(CfgSimplifyPass), Box::new(LicmPass), Box::new(InstCombinePass), Box::new(GvnPass),
                 Box::new(SimdLoopVecPass), Box::new(CfgSimplifyPass), Box::new(DseAdcePass),
             ]);
+            if level == OptLevel::Aggressive { pipe.add_function_then_cleanup(LoopUnswitchPass, vec![Box::new(SccpPass), Box::new(CfgSimplifyPass), Box::new(InstCombinePass), Box::new(DseAdcePass), Box::new(LicmPass), Box::new(SimdLoopVecPass), Box::new(CfgSimplifyPass), Box::new(DseAdcePass)]); }
             pipe.add_function_then_cleanup(PtrIvFoldPass, vec![Box::new(DseAdcePass)]);
             pipe.add_function_then_cleanup(SwarToSimdPass, vec![Box::new(CfgSimplifyPass), Box::new(LicmPass), Box::new(InstCombinePass), Box::new(GvnPass), Box::new(CfgSimplifyPass), Box::new(DseAdcePass)]);
             pipe.add_function_then_cleanup(crate::passes::byte_membership::ByteMembershipPass, vec![Box::new(LicmPass)]);
@@ -1776,7 +1776,7 @@ impl OptPipeline {
         pipe.add_module_then_cleanup(SwitchLutPass, vec![Box::new(CfgSimplifyPass), Box::new(DseAdcePass)]);
         pipe.add_function_pass(MergeColdPanicsPass);
         pipe.add_module_pass(BisimulationIcfPass);
-        pipe.add_function_pass(StackColoringPass);
+        pipe.add_function_pass(crate::passes::sink::SinkColdStagingPass); pipe.add_function_pass(StackColoringPass);
         pipe.add_function_pass(SinkColdDefsPass);
         if level == OptLevel::Aggressive && matches!(target.arch, Arch::AArch64 | Arch::X86_64) {
             pipe.add_function_pass(crate::passes::repeated_byte::RepeatedBytePass);

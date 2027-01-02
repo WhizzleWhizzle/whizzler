@@ -481,15 +481,13 @@ impl FunctionPass for GvnPass {
             }
         }
 
-        // Pre-pass: if `URem(x, C)` / `SRem(x, C)` precedes `UDiv(x, C)` / `SDiv(x, C)`
-        // in the same basic block with a safe non-zero non-pow2 constant divisor, move
-        // the pure division before the remainder so dominator-scoped GVN rewrites the
-        // remainder to `x - q * C`.
-        let hoisted_div = if has_div_rem {
-            hoist_same_block_div_before_rem(func)
-        } else {
-            false
-        };
+        // Pre-pass: hoist same-block constant `Div` before `Rem`, and share cross-block
+        // variable-divisor `(UDiv(x, d), URem(x, d))` pairs across the dominator tree.
+        let mut hoisted_div = if has_div_rem { hoist_same_block_div_before_rem(func) } else { false };
+        if has_div_rem {
+            let dom_pre = analyses.dom_tree(func).clone();
+            hoisted_div |= super::gvn_overflow::share_var_udiv_urem(func, &dom_pre);
+        }
 
         let (cfg_info, dom, effects) = analyses.cfg_dom_effects(func);
         let skip_mem_analyses = !has_mem_op;

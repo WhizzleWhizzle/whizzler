@@ -14,10 +14,10 @@ use crate::passes::util::{
 };
 use crate::pipeline::{FunctionAnalysisCache, FunctionPass, OptPipelineConfig, PreservedAnalyses};
 
-#[path = "sink_cold_args.rs"]
-mod cold_args;
-#[path = "sink_remat.rs"]
-mod sink_remat;
+#[path = "sink_cold_args.rs"] mod cold_args;
+#[path = "sink_cold_staging.rs"] mod cold_staging;
+#[path = "sink_remat.rs"] mod sink_remat;
+pub use cold_staging::SinkColdStagingPass;
 
 /// Sink slot, global and constant-offset addresses out of hot paths.
 #[derive(Copy, Clone, Debug, Default)]
@@ -161,14 +161,10 @@ impl FunctionPass for SinkColdDefsPass {
                 let (cfg, dom, loops) = analyses.cfg_dom_loops(func);
                 // Sink constant offsets before their slot or global bases.
                 for _ in 0..4 {
-                    if !sink_one_round(func, module, cfg, dom, loops) {
-                        break;
-                    }
+                    if !sink_one_round(func, module, cfg, dom, loops) { break; }
                     any_changed = true;
                 }
-                if has_cold_block {
-                    any_changed |= cold_args::sink(func, module, opt_cfg, loops);
-                }
+                if has_cold_block { any_changed |= cold_args::sink(func, module, opt_cfg, loops); }
             }
 
             if want_exit_sink
