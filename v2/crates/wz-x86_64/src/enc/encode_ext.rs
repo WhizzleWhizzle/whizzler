@@ -20,6 +20,9 @@ use crate::vcode::{
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub(crate) enum ResolvedMem {
     Mem(Mem),
+    /// 32-bit effective address (`0x67` address-size override prefix in long mode,
+    /// e.g. `mov eax, fs:[ecx]`).
+    Mem32(Mem),
     SegAbs { seg: Segment, disp: i32 },
 }
 
@@ -85,6 +88,7 @@ enum ExtDisp {
 #[derive(Copy, Clone)]
 struct PreparedExtMem {
     seg: Option<Segment>,
+    addr32: bool,
     x_bit: bool,
     b_bit: bool,
     mod_bits: u8,
@@ -94,9 +98,16 @@ struct PreparedExtMem {
 }
 
 fn prepare_ext_mem(mem: ResolvedMem, imm_bytes: u8) -> Result<PreparedExtMem, EncodeError> {
+    if let ResolvedMem::Mem32(inner) = mem {
+        let mut p = prepare_ext_mem(ResolvedMem::Mem(inner), imm_bytes)?;
+        p.addr32 = true;
+        return Ok(p);
+    }
     match mem {
+        ResolvedMem::Mem32(_) => unreachable!(),
         ResolvedMem::SegAbs { seg, disp } => Ok(PreparedExtMem {
             seg: Some(seg),
+            addr32: false,
             x_bit: false,
             b_bit: false,
             mod_bits: 0,
@@ -110,6 +121,7 @@ fn prepare_ext_mem(mem: ResolvedMem, imm_bytes: u8) -> Result<PreparedExtMem, En
             let (mod_bits, enc_disp) = encode_ext_disp(disp, low == 5);
             Ok(PreparedExtMem {
                 seg,
+                addr32: false,
                 x_bit: false,
                 b_bit: base.high_bit(),
                 mod_bits,
@@ -141,6 +153,7 @@ fn prepare_ext_mem(mem: ResolvedMem, imm_bytes: u8) -> Result<PreparedExtMem, En
             let (mod_bits, enc_disp) = encode_ext_disp(disp, base.low3() == 5);
             Ok(PreparedExtMem {
                 seg,
+                addr32: false,
                 x_bit: index.high_bit(),
                 b_bit: base.high_bit(),
                 mod_bits,
@@ -161,6 +174,7 @@ fn prepare_ext_mem(mem: ResolvedMem, imm_bytes: u8) -> Result<PreparedExtMem, En
             let sib = (scale.bits() << 6) | (index.low3() << 3) | 5;
             Ok(PreparedExtMem {
                 seg,
+                addr32: false,
                 x_bit: index.high_bit(),
                 b_bit: false,
                 mod_bits: 0,
@@ -171,6 +185,7 @@ fn prepare_ext_mem(mem: ResolvedMem, imm_bytes: u8) -> Result<PreparedExtMem, En
         }
         ResolvedMem::Mem(Mem::RipLabel { label, addend }) => Ok(PreparedExtMem {
             seg: None,
+            addr32: false,
             x_bit: false,
             b_bit: false,
             mod_bits: 0,
@@ -184,6 +199,7 @@ fn prepare_ext_mem(mem: ResolvedMem, imm_bytes: u8) -> Result<PreparedExtMem, En
         }),
         ResolvedMem::Mem(Mem::RipSym { sym, reloc, addend }) => Ok(PreparedExtMem {
             seg: None,
+            addr32: false,
             x_bit: false,
             b_bit: false,
             mod_bits: 0,
@@ -331,6 +347,9 @@ impl Assembler {
                 if let Some(seg) = prepared.seg {
                     self.encoder_mut().emit_raw(&[seg as u8]);
                 }
+                if prepared.addr32 {
+                    self.encoder_mut().emit_raw(&[0x67]);
+                }
                 if op.p66 {
                     self.encoder_mut().emit_raw(&[0x66]);
                 }
@@ -395,6 +414,9 @@ impl Assembler {
         if let Some(seg) = prepared.seg {
             self.encoder_mut().emit_raw(&[seg as u8]);
         }
+        if prepared.addr32 {
+            self.encoder_mut().emit_raw(&[0x67]);
+        }
         self.emit_ext_vex(
             map,
             pp,
@@ -432,7 +454,7 @@ impl Assembler {
     pub(crate) fn jmp_rmem(&mut self, mem: ResolvedMem) -> Result<(), EncodeError> {
         match mem {
             ResolvedMem::Mem(m) => self.jmp_mem(m),
-            seg @ ResolvedMem::SegAbs { .. } => {
+            seg @ (ResolvedMem::SegAbs { .. } | ResolvedMem::Mem32(_)) => {
                 self.emit_ext_gpr_rm(ExtGprOp::new(false, false, &[0xFF]), 4, false, ResolvedGprRm::Mem(seg), 0)
             }
         }
@@ -442,7 +464,7 @@ impl Assembler {
     pub(crate) fn call_rmem(&mut self, mem: ResolvedMem) -> Result<(), EncodeError> {
         match mem {
             ResolvedMem::Mem(m) => self.call_mem(m),
-            seg @ ResolvedMem::SegAbs { .. } => {
+            seg @ (ResolvedMem::SegAbs { .. } | ResolvedMem::Mem32(_)) => {
                 self.emit_ext_gpr_rm(ExtGprOp::new(false, false, &[0xFF]), 2, false, ResolvedGprRm::Mem(seg), 0)
             }
         }
@@ -625,7 +647,7 @@ impl Assembler {
     pub(crate) fn prefetch_rmem(&mut self, rw_loc: u8, mem: ResolvedMem) -> Result<(), EncodeError> {
         match mem {
             ResolvedMem::Mem(m) => self.prefetch(rw_loc, m),
-            seg @ ResolvedMem::SegAbs { .. } => {
+            seg @ (ResolvedMem::SegAbs { .. } | ResolvedMem::Mem32(_)) => {
                 let write = (rw_loc & 1) != 0;
                 if write {
                     self.emit_ext_gpr_rm(
@@ -802,7 +824,7 @@ impl Assembler {
     ) -> Result<(), EncodeError> {
         match mem {
             ResolvedMem::Mem(m) => self.mov_rm(size, dst, m),
-            seg @ ResolvedMem::SegAbs { .. } => {
+            seg @ (ResolvedMem::SegAbs { .. } | ResolvedMem::Mem32(_)) => {
                 let (p66, rex_w, op, is_byte) = match size {
                     GprSize::B8 => (false, false, 0x8Au8, true),
                     GprSize::B16 => (true, false, 0x8Bu8, false),
@@ -831,7 +853,7 @@ impl Assembler {
     ) -> Result<(), EncodeError> {
         match mem {
             ResolvedMem::Mem(m) => self.mov_mr(size, m, src),
-            seg @ ResolvedMem::SegAbs { .. } => {
+            seg @ (ResolvedMem::SegAbs { .. } | ResolvedMem::Mem32(_)) => {
                 let (p66, rex_w, op, is_byte) = match size {
                     GprSize::B8 => (false, false, 0x88u8, true),
                     GprSize::B16 => (true, false, 0x89u8, false),
@@ -860,7 +882,7 @@ impl Assembler {
     ) -> Result<(), EncodeError> {
         match mem {
             ResolvedMem::Mem(m) => self.mov_mi(size, m, imm),
-            seg @ ResolvedMem::SegAbs { .. } => {
+            seg @ (ResolvedMem::SegAbs { .. } | ResolvedMem::Mem32(_)) => {
                 let (p66, rex_w, op, imm_bytes) = match size {
                     GprSize::B8 => (false, false, 0xC6u8, 1u8),
                     GprSize::B16 => (true, false, 0xC7u8, 2u8),
@@ -898,7 +920,7 @@ impl Assembler {
     ) -> Result<(), EncodeError> {
         match mem {
             ResolvedMem::Mem(m) => self.alu_rm(op, size, dst, m),
-            seg @ ResolvedMem::SegAbs { .. } => {
+            seg @ (ResolvedMem::SegAbs { .. } | ResolvedMem::Mem32(_)) => {
                 let base = op.ext() << 3;
                 let (p66, rex_w, opc, is_byte) = match size {
                     GprSize::B8 => (false, false, base + 2, true),
@@ -932,7 +954,7 @@ impl Assembler {
     ) -> Result<(), EncodeError> {
         match mem {
             ResolvedMem::Mem(m) => self.alu_mr_prefixed(op, size, m, src, lock, hle),
-            seg @ ResolvedMem::SegAbs { .. } => {
+            seg @ (ResolvedMem::SegAbs { .. } | ResolvedMem::Mem32(_)) => {
                 let base = op.ext() << 3;
                 let (p66, rex_w, opc, is_byte) = match size {
                     GprSize::B8 => (false, false, base, true),
@@ -971,7 +993,7 @@ impl Assembler {
             ResolvedGprRm::Mem(ResolvedMem::Mem(m)) => {
                 self.alu_ri_prefixed(op, size, GprRm::Mem(m), imm, lock, hle)
             }
-            ResolvedGprRm::Mem(seg @ ResolvedMem::SegAbs { .. }) => {
+            ResolvedGprRm::Mem(seg @ (ResolvedMem::SegAbs { .. } | ResolvedMem::Mem32(_))) => {
                 let (p66, rex_w, opc, imm_bytes) = match size {
                     GprSize::B8 => (false, false, 0x80u8, 1u8),
                     GprSize::B16 => {
@@ -1022,7 +1044,7 @@ impl Assembler {
         match dst {
             ResolvedGprRm::Reg(r) => self.test_rr(size, r, src),
             ResolvedGprRm::Mem(ResolvedMem::Mem(m)) => self.test_rm(size, GprRm::Mem(m), src),
-            ResolvedGprRm::Mem(seg @ ResolvedMem::SegAbs { .. }) => {
+            ResolvedGprRm::Mem(seg @ (ResolvedMem::SegAbs { .. } | ResolvedMem::Mem32(_))) => {
                 let (p66, rex_w, op, is_byte) = match size {
                     GprSize::B8 => (false, false, 0x84u8, true),
                     GprSize::B16 => (true, false, 0x85u8, false),
@@ -1052,7 +1074,7 @@ impl Assembler {
         match dst {
             ResolvedGprRm::Reg(r) => self.test_ri(size, GprRm::Reg(r), imm),
             ResolvedGprRm::Mem(ResolvedMem::Mem(m)) => self.test_ri(size, GprRm::Mem(m), imm),
-            ResolvedGprRm::Mem(seg @ ResolvedMem::SegAbs { .. }) => {
+            ResolvedGprRm::Mem(seg @ (ResolvedMem::SegAbs { .. } | ResolvedMem::Mem32(_))) => {
                 let (p66, rex_w, op, imm_bytes) = match size {
                     GprSize::B8 => (false, false, 0xF6u8, 1u8),
                     GprSize::B16 => (true, false, 0xF7u8, 2u8),
@@ -1141,7 +1163,7 @@ impl Assembler {
     ) -> Result<(), EncodeError> {
         match dst {
             ResolvedMem::Mem(m) => self.shift_imm(op, size, GprRm::Mem(m), count),
-            seg @ ResolvedMem::SegAbs { .. } => {
+            seg @ (ResolvedMem::SegAbs { .. } | ResolvedMem::Mem32(_)) => {
                 let (p66, rex_w, opc, has_imm) = match (size, count == 1) {
                     (GprSize::B8, true) => (false, false, 0xD0u8, false),
                     (GprSize::B8, false) => (false, false, 0xC0u8, true),
@@ -1175,7 +1197,7 @@ impl Assembler {
     ) -> Result<(), EncodeError> {
         match dst {
             ResolvedMem::Mem(m) => self.shift_cl(op, size, GprRm::Mem(m)),
-            seg @ ResolvedMem::SegAbs { .. } => {
+            seg @ (ResolvedMem::SegAbs { .. } | ResolvedMem::Mem32(_)) => {
                 let (p66, rex_w, opc) = match size {
                     GprSize::B8 => (false, false, 0xD2u8),
                     GprSize::B16 => (true, false, 0xD3u8),
@@ -1201,7 +1223,7 @@ impl Assembler {
     ) -> Result<(), EncodeError> {
         match mem {
             ResolvedMem::Mem(m) => self.imul_rr(size, dst, GprRm::Mem(m)),
-            seg @ ResolvedMem::SegAbs { .. } => {
+            seg @ (ResolvedMem::SegAbs { .. } | ResolvedMem::Mem32(_)) => {
                 let (p66, rex_w) = non_byte_ext("imul", size)?;
                 self.emit_ext_gpr_rm(
                     ExtGprOp::new(p66, rex_w, &[0x0F, 0xAF]),
@@ -1223,7 +1245,7 @@ impl Assembler {
     ) -> Result<(), EncodeError> {
         match mem {
             ResolvedMem::Mem(m) => self.imul_rri(size, dst, GprRm::Mem(m), imm),
-            seg @ ResolvedMem::SegAbs { .. } => {
+            seg @ (ResolvedMem::SegAbs { .. } | ResolvedMem::Mem32(_)) => {
                 let (p66, rex_w) = non_byte_ext("imul", size)?;
                 let (opc, imm_bytes) = if (-128..=127).contains(&imm) {
                     (0x6Bu8, 1u8)
@@ -1256,7 +1278,7 @@ impl Assembler {
     ) -> Result<(), EncodeError> {
         match mem {
             ResolvedMem::Mem(m) => self.xchg_rm_prefixed(size, reg, GprRm::Mem(m), lock, hle),
-            seg @ ResolvedMem::SegAbs { .. } => {
+            seg @ (ResolvedMem::SegAbs { .. } | ResolvedMem::Mem32(_)) => {
                 let (p66, rex_w, opc, is_byte) = match size {
                     GprSize::B8 => (false, false, 0x86u8, true),
                     GprSize::B16 => (true, false, 0x87u8, false),
@@ -1290,7 +1312,7 @@ impl Assembler {
     ) -> Result<(), EncodeError> {
         match mem {
             ResolvedMem::Mem(m) => self.xadd_prefixed(size, GprRm::Mem(m), src, lock, hle),
-            seg @ ResolvedMem::SegAbs { .. } => {
+            seg @ (ResolvedMem::SegAbs { .. } | ResolvedMem::Mem32(_)) => {
                 let (p66, rex_w, op2, is_byte) = match size {
                     GprSize::B8 => (false, false, 0xC0u8, true),
                     GprSize::B16 => (true, false, 0xC1u8, false),
@@ -1324,7 +1346,7 @@ impl Assembler {
     ) -> Result<(), EncodeError> {
         match mem {
             ResolvedMem::Mem(m) => self.cmpxchg_prefixed(size, GprRm::Mem(m), src, lock, hle),
-            seg @ ResolvedMem::SegAbs { .. } => {
+            seg @ (ResolvedMem::SegAbs { .. } | ResolvedMem::Mem32(_)) => {
                 let (p66, rex_w, op2, is_byte) = match size {
                     GprSize::B8 => (false, false, 0xB0u8, true),
                     GprSize::B16 => (true, false, 0xB1u8, false),
@@ -1371,7 +1393,7 @@ impl Assembler {
                 0xB3 => self.btr_rr_prefixed(size, GprRm::Mem(m), bit, lock, hle),
                 _ => self.btc_rr_prefixed(size, GprRm::Mem(m), bit, lock, hle),
             },
-            ResolvedGprRm::Mem(seg @ ResolvedMem::SegAbs { .. }) => {
+            ResolvedGprRm::Mem(seg @ (ResolvedMem::SegAbs { .. } | ResolvedMem::Mem32(_))) => {
                 let (p66, rex_w) = non_byte_ext("bt", size)?;
                 self.emit_ext_gpr_rm(
                     ExtGprOp {
@@ -1412,7 +1434,7 @@ impl Assembler {
                 6 => self.btr_ri_prefixed(size, GprRm::Mem(m), imm, lock, hle),
                 _ => self.btc_ri_prefixed(size, GprRm::Mem(m), imm, lock, hle),
             },
-            ResolvedGprRm::Mem(seg @ ResolvedMem::SegAbs { .. }) => {
+            ResolvedGprRm::Mem(seg @ (ResolvedMem::SegAbs { .. } | ResolvedMem::Mem32(_))) => {
                 let (p66, rex_w) = non_byte_ext("bt", size)?;
                 self.emit_ext_gpr_rm(
                     ExtGprOp {
@@ -1452,7 +1474,7 @@ impl Assembler {
                 (false, Some(i)) => self.shrd_imm(size, GprRm::Mem(m), src, i),
                 (false, None) => self.shrd_cl(size, GprRm::Mem(m), src),
             },
-            ResolvedGprRm::Mem(seg @ ResolvedMem::SegAbs { .. }) => {
+            ResolvedGprRm::Mem(seg @ (ResolvedMem::SegAbs { .. } | ResolvedMem::Mem32(_))) => {
                 let (p66, rex_w) = non_byte_ext(if left { "shld" } else { "shrd" }, size)?;
                 let op2 = match (left, imm.is_some()) {
                     (true, true) => 0xA4u8,
@@ -1498,7 +1520,7 @@ impl Assembler {
                     self.movzx(dst_size, dst, src_size, GprRm::Mem(m))
                 }
             }
-            ResolvedGprRm::Mem(seg @ ResolvedMem::SegAbs { .. }) => {
+            ResolvedGprRm::Mem(seg @ (ResolvedMem::SegAbs { .. } | ResolvedMem::Mem32(_))) => {
                 if dst_size <= src_size {
                     return Err(EncodeError::InvalidOperandSize {
                         op: if signed { "movsx" } else { "movzx" },
@@ -1547,7 +1569,7 @@ impl Assembler {
         match src {
             ResolvedGprRm::Reg(r) => self.cmovcc(cc, size, dst, GprRm::Reg(r)),
             ResolvedGprRm::Mem(ResolvedMem::Mem(m)) => self.cmovcc(cc, size, dst, GprRm::Mem(m)),
-            ResolvedGprRm::Mem(seg @ ResolvedMem::SegAbs { .. }) => {
+            ResolvedGprRm::Mem(seg @ (ResolvedMem::SegAbs { .. } | ResolvedMem::Mem32(_))) => {
                 let (p66, rex_w) = non_byte_ext("cmovcc", size)?;
                 self.emit_ext_gpr_rm(
                     ExtGprOp::new(p66, rex_w, &[0x0F, 0x40 + cc.code()]),
@@ -1564,7 +1586,7 @@ impl Assembler {
         match dst {
             ResolvedGprRm::Reg(r) => self.setcc(cc, GprRm::Reg(r)),
             ResolvedGprRm::Mem(ResolvedMem::Mem(m)) => self.setcc(cc, GprRm::Mem(m)),
-            ResolvedGprRm::Mem(seg @ ResolvedMem::SegAbs { .. }) => self.emit_ext_gpr_rm(
+            ResolvedGprRm::Mem(seg @ (ResolvedMem::SegAbs { .. } | ResolvedMem::Mem32(_))) => self.emit_ext_gpr_rm(
                 ExtGprOp::new(false, false, &[0x0F, 0x90 + cc.code()]),
                 0,
                 false,
@@ -1590,7 +1612,7 @@ impl Assembler {
                 (None, 0xBC) => self.bsf(size, dst, GprRm::Mem(m)),
                 _ => self.bsr(size, dst, GprRm::Mem(m)),
             },
-            seg @ ResolvedMem::SegAbs { .. } => {
+            seg @ (ResolvedMem::SegAbs { .. } | ResolvedMem::Mem32(_)) => {
                 let (p66, rex_w) = non_byte_ext("bitscan", size)?;
                 self.emit_ext_gpr_rm(
                     ExtGprOp {
@@ -1619,7 +1641,7 @@ impl Assembler {
             ResolvedGprRm::Mem(ResolvedMem::Mem(m)) => {
                 self.bmi_vex3_direct(op, size, reg, vvvv, GprRm::Mem(m))
             }
-            ResolvedGprRm::Mem(seg @ ResolvedMem::SegAbs { .. }) => {
+            ResolvedGprRm::Mem(seg @ (ResolvedMem::SegAbs { .. } | ResolvedMem::Mem32(_))) => {
                 let w = size_32_or_64("bmi", size)?;
                 let (pp, opc) = match op {
                     AsmBmiOp::Mulx => (3, 0xF6u8),
@@ -1668,7 +1690,7 @@ impl Assembler {
         match src {
             ResolvedGprRm::Reg(r) => self.rorx(size, dst, GprRm::Reg(r), imm),
             ResolvedGprRm::Mem(ResolvedMem::Mem(m)) => self.rorx(size, dst, GprRm::Mem(m), imm),
-            ResolvedGprRm::Mem(seg @ ResolvedMem::SegAbs { .. }) => {
+            ResolvedGprRm::Mem(seg @ (ResolvedMem::SegAbs { .. } | ResolvedMem::Mem32(_))) => {
                 let w = size_32_or_64("rorx", size)?;
                 self.emit_ext_vex_mem(3, 3, w, false, 0xF0, dst.low3(), dst.high_bit(), 0, seg, Some(imm))
             }
@@ -1693,7 +1715,7 @@ impl Assembler {
                 AsmBmi1UnOp::Blsmsk => self.blsmsk(size, dst, GprRm::Mem(m)),
                 AsmBmi1UnOp::Blsr => self.blsr(size, dst, GprRm::Mem(m)),
             },
-            ResolvedGprRm::Mem(seg @ ResolvedMem::SegAbs { .. }) => {
+            ResolvedGprRm::Mem(seg @ (ResolvedMem::SegAbs { .. } | ResolvedMem::Mem32(_))) => {
                 let w = size_32_or_64("bmi1", size)?;
                 let ext = match op {
                     AsmBmi1UnOp::Blsr => 1u8,
@@ -1705,39 +1727,58 @@ impl Assembler {
         }
     }
 
-    /// Vector load/store for `SegAbs` (used by `emit/inline_asm_ext.rs` when `ResolvedMem::SegAbs`).
-    pub(crate) fn sse_vec_seg_abs(
+    /// `lea r, [mem32]` (`[67] [66|REX.W] 8D /r`).
+    pub(crate) fn lea_rmem(
+        &mut self,
+        size: GprSize,
+        dst: Gpr,
+        mem: ResolvedMem,
+    ) -> Result<(), EncodeError> {
+        let (p66, rex_w) = non_byte_ext("lea", size)?;
+        self.emit_ext_gpr_rm(
+            ExtGprOp::new(p66, rex_w, &[0x8D]),
+            dst.low3(),
+            dst.high_bit(),
+            ResolvedGprRm::Mem(mem),
+            0,
+        )
+    }
+
+    /// Vector load/store for `SegAbs` or `Mem32` (used by `emit/inline_asm_ext.rs`).
+    pub(crate) fn sse_vec_ext_mem(
         &mut self,
         prefix: Option<u8>,
         opcodes: &[u8],
         reg: VecReg,
-        seg: Segment,
-        disp: i32,
+        mem: ResolvedMem,
     ) -> Result<(), EncodeError> {
         if reg.enc() >= 16 {
             return Err(EncodeError::VecRegRequiresEvex { reg });
         }
-        self.encoder_mut().emit_raw(&[seg as u8]);
+        let prepared = prepare_ext_mem(mem, 0)?;
+        if let Some(seg) = prepared.seg {
+            self.encoder_mut().emit_raw(&[seg as u8]);
+        }
+        if prepared.addr32 {
+            self.encoder_mut().emit_raw(&[0x67]);
+        }
         if let Some(p) = prefix {
             self.encoder_mut().emit_raw(&[p]);
         }
-        self.emit_ext_rex(false, reg.bit3(), false, false, false);
+        self.emit_ext_rex(false, reg.bit3(), prepared.x_bit, prepared.b_bit, false);
         self.encoder_mut().emit_raw(opcodes);
-        let d = disp.to_le_bytes();
-        self.encoder_mut()
-            .emit_raw(&[(reg.low3() << 3) | 4, 0x25, d[0], d[1], d[2], d[3]]);
+        self.emit_prepared_ext_mem(reg.low3(), prepared);
         Ok(())
     }
 
-    /// VEX vector load/store for `SegAbs`.
-    pub(crate) fn vex_vec_seg_abs(
+    /// VEX vector load/store for `SegAbs` or `Mem32`.
+    pub(crate) fn vex_vec_ext_mem(
         &mut self,
         width: VecWidth,
         pp: u8,
         opcode: u8,
         reg: VecReg,
-        seg: Segment,
-        disp: i32,
+        mem: ResolvedMem,
     ) -> Result<(), EncodeError> {
         if reg.enc() >= 16 {
             return Err(EncodeError::VecRegRequiresEvex { reg });
@@ -1756,18 +1797,18 @@ impl Assembler {
             reg.low3(),
             reg.bit3(),
             0,
-            ResolvedMem::SegAbs { seg, disp },
+            mem,
             None,
         )
     }
 
-    /// Converts a [`ResolvedVecRm`] into a standard [`VecRm`] when not `SegAbs`.
+    /// Converts a [`ResolvedVecRm`] into a standard [`VecRm`] when plain 64-bit [`ResolvedMem::Mem`].
     #[inline]
     pub(crate) fn as_std_vec_rm(rm: ResolvedVecRm) -> Option<VecRm> {
         match rm {
             ResolvedVecRm::Reg(v) => Some(VecRm::Reg(v)),
             ResolvedVecRm::Mem(ResolvedMem::Mem(m)) => Some(VecRm::Mem(m)),
-            ResolvedVecRm::Mem(ResolvedMem::SegAbs { .. }) => None,
+            ResolvedVecRm::Mem(ResolvedMem::SegAbs { .. } | ResolvedMem::Mem32(_)) => None,
         }
     }
 }

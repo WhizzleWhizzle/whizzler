@@ -1538,4 +1538,125 @@ fn issue_18_19_20_portable_atomic_rustix_roaring_x86_64_regressions() {
             "issue #20 AVX-512 vpermb + vpcompressw",
         );
     }
+
+    // `ntapi::winapi_local::um::winnt::___readfsdword` (Windows debug `bat` crate):
+    // 32-bit address-size override (`0x67`) with `fs:`/`gs:` segment overrides and SIB.
+    {
+        let cf_addr32 = compile_asm_snippet(
+            "mov eax, fs:[ecx]; mov rax, gs:[ecx + 4]; mov eax, [ecx + edx*4 + 8]; lea rax, [ecx + 1]",
+            false,
+            false,
+        );
+        assert_contains_bytes(
+            &cf_addr32.bytes,
+            &[
+                0x64, 0x67, 0x8B, 0x01, // mov eax, dword ptr fs:[ecx]
+                0x65, 0x67, 0x48, 0x8B, 0x41, 0x04, // mov rax, qword ptr gs:[ecx + 4]
+                0x67, 0x8B, 0x44, 0x91, 0x08, // mov eax, dword ptr [ecx + edx*4 + 8]
+                0x67, 0x48, 0x8D, 0x41, 0x01, // lea rax, [ecx + 1]
+            ],
+            "addr32 Intel fs:[ecx]/gs:[ecx+4]/SIB/lea",
+        );
+        let cf_att = compile_asm_snippet("movl %fs:(%ecx), %eax", true, false);
+        assert_contains_bytes(
+            &cf_att.bytes,
+            &[0x64, 0x67, 0x8B, 0x01],
+            "addr32 AT&T movl %fs:(%ecx), %eax",
+        );
+
+        // Placeholder form from `ntapi::___readfsdword`: `mov ${0:e}, fs:[${1:e}]`.
+        let mut mb = ModuleBuilder::new(target);
+        let f = mb.declare_function(
+            "ntapi_readfsdword",
+            vec![TypeId::I32],
+            vec![TypeId::I32],
+            CallingConv::Win64,
+        );
+        let mut fb = mb.build_function(f);
+        let entry = fb.create_block();
+        fb.switch_to_block(entry);
+        let off = fb.param(0);
+        let out = fb
+            .inline_asm(
+                AsmData {
+                    template: "mov ${0:e}, fs:[${1:e}]".to_owned(),
+                    operands: vec![
+                        AsmOperandKind::LateOut {
+                            constraint: "reg".to_owned(),
+                            ty: TypeId::I32,
+                        },
+                        AsmOperandKind::In {
+                            constraint: "reg".to_owned(),
+                            value: off,
+                        },
+                    ],
+                    clobbers: vec![],
+                    options: AsmOptions::default(),
+                },
+                TypeId::I32,
+            )
+            .expect("returns i32");
+        fb.ret(&[out]);
+        fb.finish();
+        let module = mb.finish();
+        verify_module(&module).expect("ntapi readfsdword IR valid");
+        let syms = [SymRef(0)];
+        let compiled = compile_module(
+            &module,
+            &ModuleCtx {
+                func_syms: &syms,
+                data_syms: &[],
+                extern_data: &[],
+                first_free_sym: 1,
+                pic: true,
+                emit_debug: false,
+                verify_regalloc: true,
+                patchable_min_prefix: 0,
+            },
+        )
+        .expect("ntapi fs:[${1:e}] compiles");
+        assert_contains_bytes(
+            &compiled.functions[0].bytes,
+            &[0x64, 0x67],
+            "ntapi readfsdword fs: + addr32 prefix",
+        );
+
+        // Mixed 32/64-bit address registers (`[rax + ecx]`) must fail closed.
+        let mut mb_bad = ModuleBuilder::new(target);
+        let f_bad = mb_bad.declare_function("mixed_addr", vec![], vec![], CallingConv::C);
+        let mut fb_bad = mb_bad.build_function(f_bad);
+        let e_bad = fb_bad.create_block();
+        fb_bad.switch_to_block(e_bad);
+        let _ = fb_bad.inline_asm(
+            AsmData {
+                template: "mov eax, [rax + ecx]".to_owned(),
+                operands: vec![],
+                clobbers: vec![],
+                options: AsmOptions::default(),
+            },
+            TypeId::VOID,
+        );
+        fb_bad.ret(&[]);
+        fb_bad.finish();
+        let mod_bad = mb_bad.finish();
+        let syms_bad = [SymRef(0)];
+        let err = compile_module(
+            &mod_bad,
+            &ModuleCtx {
+                func_syms: &syms_bad,
+                data_syms: &[],
+                extern_data: &[],
+                first_free_sym: 1,
+                pic: true,
+                emit_debug: false,
+                verify_regalloc: true,
+                patchable_min_prefix: 0,
+            },
+        )
+        .expect_err("mixed 32/64-bit memory operand must fail closed");
+        assert!(
+            err.to_string().contains("mixed 32/64-bit") || err.to_string().contains("unsupported"),
+            "unexpected error: {err}"
+        );
+    }
 }
