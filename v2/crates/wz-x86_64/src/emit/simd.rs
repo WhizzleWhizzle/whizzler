@@ -83,11 +83,10 @@ pub(super) fn emit_simd_inst(
             Ok(true)
         }
         MKind::VecMovemask { width, lane } => {
-            let (src, _) = vec_op(alloc, inst_id, 0)?;
-            let dst = gpr_op(alloc, inst_id, 1)?;
-            emit_vec_movemask(asm, *width, *lane, dst, src, f)?;
+            emit_vec_movemask(asm, *width, *lane, gpr_op(alloc, inst_id, 1)?, vec_op(alloc, inst_id, 0)?.0, f)?;
             Ok(true)
         }
+        MKind::VecTestZero { width } => { simd_const::emit_vec_test_zero(asm, *width, vec_op(alloc, inst_id, 0)?.0, vec_op(alloc, inst_id, 1)?.0, f)?; Ok(true) }
         MKind::VecSelect { width, lane, msb_select } => {
             let (mask, _) = vec_op(alloc, inst_id, 0)?;
             let (tv, _) = vec_op(alloc, inst_id, 1)?;

@@ -39,6 +39,7 @@ pub(super) fn eflags_dead_from(vcode: &VCode, start_idx: u32, blk_end: u32) -> b
             | MKind::CmpMemImm { .. }
             | MKind::CmpMemReg { .. }
             | MKind::Test { .. }
+            | MKind::VecTestZero { .. }
             | MKind::Ucomi { .. }
             | MKind::UcomiImm { .. }
             | MKind::UcomiMem { .. }

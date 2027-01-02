@@ -1208,6 +1208,11 @@ pub(super) fn try_emit_icmp_zero_flags(
     size: GprSize,
     pred: ICmpPred,
 ) -> Result<Option<Cc>, CodegenError> {
+    if let Some(cc) =
+        super::super::simd::simd_ptest::try_emit_vec_test_zero_flags(ctx, lhs_v, rhs_v, ty, pred)?
+    {
+        return Ok(Some(cc));
+    }
     // 0. Fold `(x & single_bit) == single_bit` / `!= single_bit` into `test x, single_bit`
     //    (with inverted Eq/Ne sense), also peeling `LShr(base, k)`.
     if matches!(pred, ICmpPred::Eq | ICmpPred::Ne)
