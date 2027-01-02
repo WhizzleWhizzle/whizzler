@@ -8,7 +8,9 @@
 use rustc_hash::FxHashMap;
 use wz_ir::{BlockId, Function, Opcode};
 
-use super::branch_guess::{counter_edge_weights, pointer_branch_weight, static_icmp_branch_weight};
+use super::branch_guess::{
+    counter_edge_weights, phi_cold_branch_weight, pointer_branch_weight, static_icmp_branch_weight,
+};
 use super::cold_layout::append_cold_traces;
 use super::detours::Detours;
 use super::dispatch::DispatchPaths;
@@ -170,7 +172,41 @@ pub(crate) fn optimize_rpo_layout_for_func(
         .iter()
         .map(|&(bb, tw, fw)| (bb.raw(), (tw, fw)))
         .collect();
-    let detours = Detours::find(f, blocks, |block| bw_by_ir.contains_key(&block.raw()));
+    let mut ir_cold = vec![false; f.blocks.len()];
+    for blk in blocks.iter() {
+        if blk.cold
+            && let Some(ir) = blk.ir
+            && ir.index() < ir_cold.len()
+        {
+            ir_cold[ir.index()] = true;
+        }
+    }
+    let mut phi_cold_by_ir: FxHashMap<u32, (u32, u32)> = FxHashMap::default();
+    for blk in blocks.iter() {
+        if blk.cold || blk.loop_depth > 0 {
+            continue;
+        }
+        let Some(ir) = blk.ir else {
+            continue;
+        };
+        if bw_by_ir.contains_key(&ir.raw()) {
+            continue;
+        }
+        let last = f.blocks[ir.index()].last_inst;
+        if !last.is_valid() {
+            continue;
+        }
+        let inst = &f.insts[last.index()];
+        if inst.op == Opcode::Branch
+            && let Some(&cond_raw) = f.inst_raw_operands(inst).first()
+            && let Some(w) = phi_cold_branch_weight(f, &ir_cold, cond_raw)
+        {
+            phi_cold_by_ir.insert(ir.raw(), w);
+        }
+    }
+    let detours = Detours::find(f, blocks, |block| {
+        bw_by_ir.contains_key(&block.raw()) || phi_cold_by_ir.contains_key(&block.raw())
+    });
     let dispatch_paths = DispatchPaths::find(f, blocks);
 
     // 2. Collect directed edge weights from `branch_weights`, `Invoke`, dispatch chains,
@@ -219,7 +255,11 @@ pub(crate) fn optimize_rpo_layout_for_func(
                 if let (Some(tm), Some(em)) = (tm, em)
                     && tm != em
                 {
-                    if let Some((tw, fw)) = bw_by_ir.get(&bb.raw()).copied().or_else(|| {
+                    if let Some((tw, fw)) = bw_by_ir
+                        .get(&bb.raw())
+                        .or_else(|| phi_cold_by_ir.get(&bb.raw()))
+                        .copied()
+                        .or_else(|| {
                         match blocks[u_idx].loop_depth {
                             0 => dispatch_paths.as_ref().and_then(|paths| {
                                 let guess = pointer_branch_weight(f, ops[0]);

@@ -438,9 +438,9 @@ pub(super) fn lower_switches_to_bit_tests(
         let span = max_v - shift_base + 1;
         let mut bitmask = 0u64;
         for &v in &vals { bitmask |= 1u64 << (v - shift_base); }
-        let full_mask = u64::MAX >> (63 - max_v.min(63));
-        if !skip_loop_byte_switches && bb_in_loop && bits == 8 && shift_base == 0 && max_v < 64 && vals.len() <= 8 && bitmask != full_mask {
-            crate::passes::cfg_empty_thread::emit_loop_byte_switch_two_step(func, bb, last, scrut, max_v, bitmask, target_bb, default_bb, dirty_bw);
+        let full_mask = u64::MAX >> (64 - span.min(64));
+        if !skip_loop_byte_switches && bb_in_loop && bits == 8 && span <= 64 && vals.len() <= 16 && bitmask != full_mask {
+            crate::passes::cfg_empty_thread::emit_loop_byte_switch_two_step(func, bb, last, scrut, shift_base, max_v, bitmask, target_bb, default_bb, dirty_bw);
             changed = true;
             continue;
         }

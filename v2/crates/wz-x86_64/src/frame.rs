@@ -945,6 +945,7 @@ pub(crate) fn vcode_may_touch_vec_scratch(
             | MKind::CmpMemImm { .. }
             | MKind::CmpMemReg { .. }
             | MKind::Test { .. }
+            | MKind::Bt { .. }
             | MKind::Ucomi { .. }
             | MKind::SetCc { .. }
             | MKind::SetCc8 { .. }
