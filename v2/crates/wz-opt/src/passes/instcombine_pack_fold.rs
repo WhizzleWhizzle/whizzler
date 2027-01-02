@@ -1869,6 +1869,57 @@ pub(super) fn fold_i128_bit_test(func: &mut Function) -> bool {
     true
 }
 
+/// Simplifies integer operations with `ConstUndef` operands by refining `undef` to `0`.
+///
+/// Rust enum/struct packing frequently widens undef padding bytes (`zext undef: i16 -> i64`,
+/// shifts them into place, and masks/ORs them with live fields). Choosing `0` for `undef` is
+/// a sound refinement (`0` is an allowed bit pattern of `undef`, and `0` also refines any
+/// resulting `poison` / `UndefUse`) that collapses dead padding chains into constants.
+pub(super) fn fold_const_undef(
+    func: &Function,
+    inst: &Inst,
+    res_ty: TypeId,
+    ops: &[u32],
+) -> Option<Action> {
+    if !res_ty.is_int() {
+        return None;
+    }
+    let is_undef = |v: ValueId| defining_inst(func, v).is_some_and(|d| d.op == Opcode::ConstUndef);
+    match inst.op {
+        Opcode::ZExt | Opcode::SExt | Opcode::Trunc if !ops.is_empty() => {
+            is_undef(ValueId::new(ops[0])).then_some(Action::ReplaceWithConst(res_ty, 0))
+        }
+        Opcode::Shl | Opcode::LShr | Opcode::AShr if ops.len() >= 2 => {
+            let bits = res_ty.int_bits()?;
+            (is_undef(ValueId::new(ops[0]))
+                && const_int_of(func, ValueId::new(ops[1])).is_some_and(|(c, _)| c < u128::from(bits)))
+            .then_some(Action::ReplaceWithConst(res_ty, 0))
+        }
+        Opcode::Or | Opcode::Xor | Opcode::Add if ops.len() >= 2 => {
+            let (a, b) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+            match (is_undef(a), is_undef(b)) {
+                (true, true) => Some(Action::ReplaceWithConst(res_ty, 0)),
+                (true, false) => Some(Action::ReplaceWithValue(b)),
+                (false, true) => Some(Action::ReplaceWithValue(a)),
+                (false, false) => None,
+            }
+        }
+        Opcode::Sub if ops.len() >= 2 => {
+            let (a, b) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+            if is_undef(b) {
+                Some(if is_undef(a) {
+                    Action::ReplaceWithConst(res_ty, 0)
+                } else {
+                    Action::ReplaceWithValue(a)
+                })
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 #[path = "instcombine_pack_fold_tests.rs"]
 mod tests;

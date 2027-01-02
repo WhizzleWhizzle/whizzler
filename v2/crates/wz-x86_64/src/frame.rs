@@ -956,6 +956,7 @@ pub(crate) fn vcode_may_touch_vec_scratch(
             | MKind::IncMem { .. }
             | MKind::BitMem { .. }
             | MKind::AluMem { .. }
+            | MKind::ShiftMem { .. }
             | MKind::LockRmw { .. }
             | MKind::LockCmpXchg { .. }
             | MKind::LockCmpXchg16B { .. }

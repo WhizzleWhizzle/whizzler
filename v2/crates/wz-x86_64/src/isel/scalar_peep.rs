@@ -226,6 +226,50 @@ fn nonzero_implies_target(func: &Function, op_val: ValueId, target: ValueId) -> 
     false
 }
 
+/// Returns `true` if taking branch edge `taken_true` on `cond` proves `a != b`.
+fn cond_proves_ne(func: &Function, mut cond: ValueId, mut taken_true: bool, a: ValueId, b: ValueId) -> bool {
+    for _ in 0..4 {
+        let Some(cdef) = def_inst_of(func, cond) else { return false };
+        if cdef.op == Opcode::Not {
+            let Some(&inner) = func.inst_raw_operands(&cdef).first() else { return false };
+            cond = ValueId::new(inner);
+            taken_true = !taken_true;
+            continue;
+        }
+        if cdef.op != Opcode::ICmp { return false; }
+        let Some(raw_pred) = ICmpPred::from_u16(cdef.aux) else { return false };
+        let cops = func.inst_raw_operands(&cdef);
+        if cops.len() < 2 { return false; }
+        let (cl, cr) = (ValueId::new(cops[0]), ValueId::new(cops[1]));
+        if !((cl == a && cr == b) || (cl == b && cr == a)) { return false; }
+        let eff = if taken_true { raw_pred } else { invert_pred(raw_pred) };
+        return matches!(eff, ICmpPred::Ne | ICmpPred::Ult | ICmpPred::Ugt | ICmpPred::Slt | ICmpPred::Sgt);
+    }
+    false
+}
+
+/// Resolves the IR `(pred_ir, cond, taken_true)` branch edge entering `cur_ir` from `pred_mb`
+/// (stepping back through a 1-pred critical-edge split block when needed).
+fn pred_branch_edge(
+    ctx: &LowerCtx<'_>,
+    cur_ir: wz_ir::BlockId,
+    mut pred_mb: u32,
+) -> Option<(wz_ir::BlockId, ValueId, bool)> {
+    if ctx.cfg.blocks[pred_mb as usize].ir.is_none() {
+        let pp = &ctx.cfg.blocks[pred_mb as usize].preds;
+        if pp.len() != 1 { return None; }
+        pred_mb = pp[0];
+    }
+    let pred_ir = ctx.cfg.blocks[pred_mb as usize].ir?;
+    let term = ctx.func.blocks[pred_ir.index()].last_inst;
+    if !term.is_valid() || ctx.func.insts[term.index()].op != Opcode::Branch { return None; }
+    let bops = ctx.func.inst_raw_operands(&ctx.func.insts[term.index()]);
+    if bops.len() < 3 { return None; }
+    let (t_bb, f_bb) = (wz_ir::BlockId::new(bops[1]), wz_ir::BlockId::new(bops[2]));
+    (t_bb != f_bb && (cur_ir == t_bb || cur_ir == f_bb))
+        .then(|| (pred_ir, ValueId::new(bops[0]), cur_ir == t_bb))
+}
+
 /// Returns `true` if taking branch edge `taken_true` on `cond` proves `target != 0`.
 fn cond_proves_nonzero(
     ctx: &LowerCtx<'_>,
@@ -234,6 +278,13 @@ fn cond_proves_nonzero(
     target: ValueId,
 ) -> bool {
     let func = ctx.func;
+    if let Some(tdef) = def_inst_of(func, target)
+        && matches!(tdef.op, Opcode::Xor | Opcode::Sub)
+        && let &[ta, tb] = func.inst_raw_operands(&tdef)
+        && cond_proves_ne(func, cond, taken_true, ValueId::new(ta), ValueId::new(tb))
+    {
+        return true;
+    }
     for _ in 0..4 {
         let Some(cdef) = def_inst_of(func, cond) else {
             return false;
@@ -316,32 +367,12 @@ pub(super) fn is_known_nonzero(ctx: &LowerCtx<'_>, v: ValueId) -> bool {
             break;
         }
         let preds = &ctx.cfg.blocks[cur as usize].preds;
-        if preds.len() == 1 {
-            let pred_mb = preds[0];
-            if let (Some(cur_ir), Some(pred_ir)) = (
-                ctx.cfg.blocks[cur as usize].ir,
-                ctx.cfg.blocks[pred_mb as usize].ir,
-            ) {
-                let term = ctx.func.blocks[pred_ir.index()].last_inst;
-                if term.is_valid() && ctx.func.insts[term.index()].op == Opcode::Branch {
-                    let bops = ctx.func.inst_raw_operands(&ctx.func.insts[term.index()]);
-                    if bops.len() >= 3 {
-                        let t_bb = wz_ir::BlockId::new(bops[1]);
-                        let f_bb = wz_ir::BlockId::new(bops[2]);
-                        if t_bb != f_bb && (cur_ir == t_bb || cur_ir == f_bb) {
-                            let taken_true = cur_ir == t_bb;
-                            if cond_proves_nonzero(
-                                ctx,
-                                ValueId::new(bops[0]),
-                                taken_true,
-                                v,
-                            ) {
-                                return true;
-                            }
-                        }
-                    }
-                }
-            }
+        if preds.len() == 1
+            && let Some(cur_ir) = ctx.cfg.blocks[cur as usize].ir
+            && let Some((_, cond, taken_true)) = pred_branch_edge(ctx, cur_ir, preds[0])
+            && cond_proves_nonzero(ctx, cond, taken_true, v)
+        {
+            return true;
         }
         if ctx.idom.is_empty() {
             break;
@@ -375,6 +406,42 @@ pub(super) fn is_known_nonzero(ctx: &LowerCtx<'_>, v: ValueId) -> bool {
         Opcode::ZExt | Opcode::SExt => {
             let ops = ctx.func.inst_raw_operands(&def);
             is_known_nonzero(ctx, ValueId::new(ops[0]))
+        }
+        Opcode::Phi => {
+            let cur_preds = &ctx.cfg.blocks[ctx.cur_mblock as usize].preds;
+            let Some(cur_ir) = ctx.cfg.blocks[ctx.cur_mblock as usize].ir else { return false };
+            if !(2..=40).contains(&cur_preds.len()) || ctx.func.inst_links[meta.def as usize].block != cur_ir { return false; }
+            cur_preds.iter().all(|&pmb| {
+                pred_branch_edge(ctx, cur_ir, pmb).is_some_and(|(pred_ir, cond, tt)| {
+                    ctx.func.phi_incomings(&def).into_iter().find(|&(p, _)| p == pred_ir)
+                        .is_some_and(|(_, iv)| cond_proves_nonzero(ctx, cond, tt, iv))
+                })
+            })
+        }
+        Opcode::Xor | Opcode::Sub => {
+            let cur_preds = &ctx.cfg.blocks[ctx.cur_mblock as usize].preds;
+            let Some(cur_ir) = ctx.cfg.blocks[ctx.cur_mblock as usize].ir else { return false };
+            if !(2..=40).contains(&cur_preds.len()) { return false; }
+            let &[a_raw, b_raw] = ctx.func.inst_raw_operands(&def) else { return false };
+            let (a, b) = (ValueId::new(a_raw), ValueId::new(b_raw));
+            let resolve_in = |val: ValueId, pred_ir: wz_ir::BlockId| -> Option<ValueId> {
+                let vm = &ctx.func.values[val.index()];
+                if !vm.flags.contains(ValueFlags::IS_PARAM)
+                    && vm.def != u32::MAX
+                    && ctx.func.inst_links[vm.def as usize].block == cur_ir
+                    && ctx.func.insts[vm.def as usize].op == Opcode::Phi
+                {
+                    return ctx.func.phi_incomings(&ctx.func.insts[vm.def as usize])
+                        .into_iter().find(|&(p, _)| p == pred_ir).map(|(_, iv)| iv);
+                }
+                Some(val)
+            };
+            cur_preds.iter().all(|&pmb| {
+                pred_branch_edge(ctx, cur_ir, pmb).is_some_and(|(pred_ir, cond, tt)| {
+                    resolve_in(a, pred_ir).zip(resolve_in(b, pred_ir))
+                        .is_some_and(|(ai, bi)| cond_proves_ne(ctx.func, cond, tt, ai, bi))
+                })
+            })
         }
         _ => false,
     }
@@ -1879,6 +1946,48 @@ mod tests {
         assert!(
             !vc.insts.iter().any(|i| matches!(i.kind, MKind::MovExtend { .. })),
             "ZExt(And(i8, 0x3f)) must not emit MovExtend: {:?}",
+            vc.insts
+        );
+    }
+
+    #[test]
+    fn ctz_xor_dominated_by_ne_elides_cmove_on_single_and_phi_merge_exits() {
+        let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+        let mut m = Module::new(target);
+        let sig = Signature::new(vec![TypeId::I64, TypeId::I64, TypeId::I64], vec![TypeId::I64], CallingConv::Win64);
+        let fid = m.define_function("ctz_ne", sig, Some(wz_ir::FunctionMeta::new(target.features)));
+        let f = m.defined_func_mut(fid).unwrap();
+        let (a, b_v, c) = (f.params[0], f.params[1], f.params[2]);
+        let bb0 = f.create_block();
+        let bb1 = f.create_block();
+        let bb_mis = f.create_block();
+        let bb_eq = f.create_block();
+        let mut b = FunctionBuilder::new(f);
+        b.switch_to_block(bb0);
+        let ne0 = b.icmp(ICmpPred::Ne, a, b_v);
+        b.branch(ne0, bb_mis, bb1);
+        b.switch_to_block(bb1);
+        let ne1 = b.icmp(ICmpPred::Ne, b_v, c);
+        b.branch(ne1, bb_mis, bb_eq);
+        b.switch_to_block(bb_mis);
+        let (_, x) = b.phi(TypeId::I64, &[(bb0, a), (bb1, b_v)]);
+        let (_, y) = b.phi(TypeId::I64, &[(bb0, b_v), (bb1, c)]);
+        let diff = b.binop(Opcode::Xor, InstFlags::NONE, x, y);
+        let tz = b.unop(Opcode::Ctz, InstFlags::NONE, diff);
+        b.ret(&[tz]);
+        b.switch_to_block(bb_eq);
+        let z = b.const_int(TypeId::I64, 0);
+        b.ret(&[z]);
+
+        let vc = compile_vcode(&m);
+        assert!(
+            vc.insts.iter().any(|i| matches!(i.kind, MKind::UnaryR { op: UnaryOp::Bsf, .. })),
+            "expected bsf for baseline x86_64 ctz: {:?}",
+            vc.insts
+        );
+        assert!(
+            !vc.insts.iter().any(|i| matches!(i.kind, MKind::CmovCc { .. })),
+            "ctz(phi_x ^ phi_y) where every pred proves x != y must elide cmove: {:?}",
             vc.insts
         );
     }

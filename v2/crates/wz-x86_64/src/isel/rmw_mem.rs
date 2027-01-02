@@ -11,6 +11,7 @@ use wz_ir::{Inst, InstId, Opcode, TypeId, ValueId};
 use wz_regalloc::Operand;
 
 use crate::CodegenError;
+use crate::enc::encode::ShiftOp;
 use crate::enc::regs::GprSize;
 use crate::vcode::{AluOp, BitMemOp, MKind, VAddr, use_any};
 
@@ -24,6 +25,7 @@ pub(crate) enum FoldedRmwMem {
     Bit(BitMemOp, u8),
     AluImm(AluOp, i32),
     AluReg(AluOp, ValueId),
+    ShiftImm(ShiftOp, u8),
 }
 
 #[inline]
@@ -186,13 +188,17 @@ pub(super) fn try_fold_rmw_mem(
     if !next_inst.result.is_valid() || ctx.total_uses[next_inst.result.index()] != 1 {
         return false;
     }
-    let alu_op = match next_inst.op {
-        Opcode::Add => AluOp::Add,
-        Opcode::Sub => AluOp::Sub,
-        Opcode::And => AluOp::And,
-        Opcode::Or => AluOp::Or,
-        Opcode::Xor => AluOp::Xor,
-        Opcode::PtrOffset if ty == TypeId::PTR => AluOp::Add,
+    enum RmwOp { Alu(AluOp), Shift(ShiftOp) }
+    let rmw_op = match next_inst.op {
+        Opcode::Add => RmwOp::Alu(AluOp::Add),
+        Opcode::Sub => RmwOp::Alu(AluOp::Sub),
+        Opcode::And => RmwOp::Alu(AluOp::And),
+        Opcode::Or => RmwOp::Alu(AluOp::Or),
+        Opcode::Xor => RmwOp::Alu(AluOp::Xor),
+        Opcode::PtrOffset if ty == TypeId::PTR => RmwOp::Alu(AluOp::Add),
+        Opcode::Shl if ty != TypeId::PTR => RmwOp::Shift(ShiftOp::Shl),
+        Opcode::LShr if ty != TypeId::PTR => RmwOp::Shift(ShiftOp::Shr),
+        Opcode::AShr if ty != TypeId::PTR => RmwOp::Shift(ShiftOp::Sar),
         _ => return false,
     };
 
@@ -203,7 +209,10 @@ pub(super) fn try_fold_rmw_mem(
     let rhs_v = if bops[0] == inst.result.raw() {
         ValueId::new(bops[1])
     } else if bops[1] == inst.result.raw()
-        && !matches!(next_inst.op, Opcode::Sub | Opcode::PtrOffset)
+        && !matches!(
+            next_inst.op,
+            Opcode::Sub | Opcode::PtrOffset | Opcode::Shl | Opcode::LShr | Opcode::AShr
+        )
     {
         ValueId::new(bops[0])
     } else {
@@ -242,6 +251,21 @@ pub(super) fn try_fold_rmw_mem(
     }
 
     let const_rhs = ctx.const_int_val(rhs_v);
+
+    // 0. Shift-by-immediate RMW (`shl`/`shr`/`sar [addr], imm8`) on i8/i16/i32/i64.
+    let alu_op = match rmw_op {
+        RmwOp::Alu(op) => op,
+        RmwOp::Shift(shift_op) => {
+            let max_bits = u128::from(gpr_sz.bytes()) * 8;
+            let Some(c) = const_rhs.filter(|&c| c >= 1 && c < max_bits) else {
+                return false;
+            };
+            ctx.folded_rmw_loads.insert(inst.result);
+            ctx.folded_rmw_mems
+                .insert(next_inst.result, FoldedRmwMem::ShiftImm(shift_op, c as u8));
+            return true;
+        }
+    };
 
     // 1. `inc [addr]` (`add [addr], 1` on i32/i64/ptr).
     if matches!(next_inst.op, Opcode::Add | Opcode::PtrOffset)
@@ -369,6 +393,9 @@ pub(super) fn try_lower_folded_rmw_store(
                 &ops,
             );
         }
+        FoldedRmwMem::ShiftImm(op, imm) => {
+            ctx.vcode.push_inst(MKind::ShiftMem { op, size, addr, imm }, addr_ops);
+        }
     }
     Ok(true)
 }
@@ -479,5 +506,35 @@ mod tests {
         let compiled = compile_module(&m, &ctx).expect("compile_module");
         // `xor eax, eax; ret` = `31 C0 C3` (3 bytes vs 6 bytes for `mov eax, 0; ret`).
         assert_eq!(compiled.functions[0].bytes, &[0x31, 0xC0, 0xC3]);
+    }
+
+    #[test]
+    fn folds_shift_mem_imm_for_byte_shr1_and_skips_variable_shift() {
+        use crate::enc::encode::ShiftOp;
+        use crate::enc::regs::GprSize;
+        use wz_ir::{InstFlags, Opcode};
+        // `*[ptr: *mut u8] >>= 1` -> single `shr byte ptr [rcx], 1` (`D0 29 C3`), zero Load/Store.
+        let (vc_shr1, bytes_shr1) = compile_vcode(|b, p, _| {
+            let ld = b.load(p, TypeId::I8, 1);
+            let c1 = b.const_int(TypeId::I8, 1);
+            let res = b.binop(Opcode::LShr, InstFlags::NONE, ld, c1);
+            b.store(p, res, 1);
+            b.ret(&[]);
+        });
+        assert!(vc_shr1.insts.iter().any(|i| matches!(
+            i.kind,
+            MKind::ShiftMem { op: ShiftOp::Shr, size: GprSize::B8, imm: 1, .. }
+        )));
+        assert!(!vc_shr1.insts.iter().any(|i| matches!(i.kind, MKind::Load { .. } | MKind::Store { .. })));
+        assert_eq!(bytes_shr1, &[0xD0, 0x29, 0xC3]);
+
+        // Variable shift `*[ptr] <<= x` must NOT fold into ShiftMem.
+        let (vc_var, _) = compile_vcode(|b, p, x| {
+            let ld = b.load(p, TypeId::I64, 8);
+            let res = b.binop(Opcode::Shl, InstFlags::NONE, ld, x);
+            b.store(p, res, 8);
+            b.ret(&[]);
+        });
+        assert!(!vc_var.insts.iter().any(|i| matches!(i.kind, MKind::ShiftMem { .. })));
     }
 }

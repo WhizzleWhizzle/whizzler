@@ -1636,3 +1636,85 @@ fn tiny_internal_wrapper_defers_cold_heavy_sret_callee_to_hot_caller() {
         "hot join loop must inline both MaybeDone wrapper and its sret future: {remaining:?}"
     );
 }
+
+#[test]
+fn inlines_zero_slot_hint_iterator_into_large_default_caller_with_local_slot() {
+    // Mirrors `url::Parser::parse_path_start` (>420 non-cold insts at Tier::Default) calling
+    // zero-slot single-loop `#[inline]` `url::parser::Input::next(&mut local_slot)`.
+    let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+    let mut mb = ModuleBuilder::new(target);
+    let next_fn = mb.declare_function("input_next", vec![TypeId::PTR], vec![TypeId::I32], CallingConv::Win64);
+    let caller = mb.declare_function("parse_path_start", vec![TypeId::PTR, TypeId::PTR], vec![TypeId::I32], CallingConv::Win64);
+    {
+        let mut b = mb.build_function(next_fn);
+        let entry = b.create_block();
+        let ret_none = b.create_block();
+        let lp = b.create_block();
+        let ret_some = b.create_block();
+        b.switch_to_block(entry);
+        let p = b.param(0);
+        let c8 = b.const_int(TypeId::I64, 8);
+        let end_p = b.ptr_offset(p, c8);
+        let end = b.load(end_p, TypeId::PTR, 8);
+        let cur0 = b.load(p, TypeId::PTR, 8);
+        let empty = b.icmp(ICmpPred::Eq, cur0, end);
+        b.branch(empty, ret_none, lp);
+        b.switch_to_block(ret_none);
+        let none_v = b.const_int(TypeId::I32, 0xFFFF_FFFF);
+        b.ret(&[none_v]);
+        b.switch_to_block(lp);
+        let (cur_id, cur) = b.phi(TypeId::PTR, &[(entry, cur0)]);
+        let ch = b.load(cur, TypeId::I8, 1);
+        let c1 = b.const_int(TypeId::I64, 1);
+        let nxt = b.ptr_offset(cur, c1);
+        let mut acc = b.cast(Opcode::ZExt, ch, TypeId::I32);
+        // Pad to ~45 insts (above the 32-inst small-default limit, well below 145).
+        let k1 = b.const_int(TypeId::I32, 1);
+        for _ in 0..38 {
+            acc = b.binop(Opcode::Xor, InstFlags::NONE, acc, k1);
+        }
+        let ctab = b.const_int(TypeId::I32, 9);
+        let is_tab = b.icmp(ICmpPred::Eq, acc, ctab);
+        b.add_phi_incoming(cur_id, lp, nxt);
+        b.branch(is_tab, lp, ret_some);
+        b.switch_to_block(ret_some);
+        b.store(p, nxt, 8);
+        b.ret(&[acc]);
+        b.finish();
+    }
+    {
+        let mut b = mb.build_function(caller);
+        let slot = b.create_slot(16, 8);
+        let bb = b.create_block();
+        b.switch_to_block(bb);
+        let sp = b.addr_of_slot(slot);
+        let c8 = b.const_int(TypeId::I64, 8);
+        let sp8 = b.ptr_offset(sp, c8);
+        b.store(sp, b.param(0), 8);
+        b.store(sp8, b.param(1), 8);
+        let mut v = b.call(next_fn, &[sp], TypeId::I32, None, None).unwrap();
+        let one = b.const_int(TypeId::I32, 1);
+        // Make caller > 500 non-cold insts (above `MAX_CALLER_TOTAL_INSTS_DEFAULT = 420`).
+        for _ in 0..500 {
+            v = b.add(v, one);
+        }
+        b.ret(&[v]);
+        b.finish();
+    }
+    let mut m = mb.finish();
+    m.defined_func_mut(next_fn).unwrap().meta.inline_hint = true;
+    m.defined_func_mut(next_fn).unwrap().meta.linkage = Linkage::Internal;
+    verify_module(&m).unwrap();
+
+    let mut pipe = OptPipeline::empty(OptPipelineConfig::for_level(OptLevel::Aggressive, target));
+    pipe.add_module_pass(InlinePass);
+    pipe.run_module(&mut m, None).unwrap();
+    verify_module(&m).unwrap();
+
+    let cf = m.defined_func(caller).unwrap();
+    let has_call = (0..cf.blocks.len()).any(|bi| {
+        cf.block_insts(wz_ir::BlockId::from_usize(bi))
+            .any(|iid| cf.insts[iid.index()].op == Opcode::Call)
+    });
+    assert!(!has_call, "zero-slot #[inline] iterator must inline into >420-inst Tier::Default caller");
+}

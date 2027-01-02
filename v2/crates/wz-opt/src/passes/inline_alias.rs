@@ -1092,8 +1092,8 @@ pub(super) fn small_hint_pure_leaf_threshold(
         return 360;
     }
     // Zero-slot pure-leaf single-loop `#[inline]` iterators/decoders with a tiny entry
-    // fast-return guard (e.g. `url::parser::Input::next`): adds zero stack slots and zero
-    // calls, so safe even in recursive parsers and lets SROA keep cursors in registers.
+    // fast-return guard: adds zero stack slots and zero calls, so safe even in recursive
+    // parsers and lets SROA keep cursors in registers.
     if callee_loop_count <= 1
         && callee.slots.is_empty()
         && callee_inst_count <= 145

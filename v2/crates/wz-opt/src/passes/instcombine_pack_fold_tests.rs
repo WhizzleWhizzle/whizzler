@@ -1123,3 +1123,67 @@ fn folds_i128_bit_test_to_64bit_select_and_lshr_bit_exact() {
         }
     }
 }
+
+#[test]
+fn folds_const_undef_enum_packing_chain_to_constant() {
+    let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+    let mut mb = ModuleBuilder::new(target);
+    let f_pack = mb.declare_function("pack_undef", vec![], vec![TypeId::I64], CallingConv::Win64);
+    let f_or_x = mb.declare_function("or_undef", vec![TypeId::I64], vec![TypeId::I64], CallingConv::Win64);
+    {
+        // Mirrors `Event::serialize` padding chain:
+        // `(((zext(undef:i16) << 16) | 0x100) | (zext(undef:i32) << 32)) & !0xFF00 | 0x200 -> 0x200`
+        let mut b = mb.build_function(f_pack);
+        let bb = b.create_block();
+        b.switch_to_block(bb);
+        let u16_v = b.const_undef(TypeId::I16);
+        let u32_v = b.const_undef(TypeId::I32);
+        let z16 = b.cast(Opcode::ZExt, u16_v, TypeId::I64);
+        let c16 = b.const_int(TypeId::I64, 16);
+        let s16 = b.binop(Opcode::Shl, InstFlags::NONE, z16, c16);
+        let c100 = b.const_int(TypeId::I64, 0x100);
+        let o1 = b.binop(Opcode::Or, InstFlags::NONE, s16, c100);
+        let z32 = b.cast(Opcode::ZExt, u32_v, TypeId::I64);
+        let c32 = b.const_int(TypeId::I64, 32);
+        let s32 = b.binop(Opcode::Shl, InstFlags::NONE, z32, c32);
+        let o2 = b.binop(Opcode::Or, InstFlags::NONE, o1, s32);
+        let mask = b.const_int(TypeId::I64, !0xFF00u64 as u128);
+        let masked = b.binop(Opcode::And, InstFlags::NONE, o2, mask);
+        let c200 = b.const_int(TypeId::I64, 0x200);
+        let res = b.binop(Opcode::Or, InstFlags::NONE, masked, c200);
+        b.ret(&[res]);
+        b.finish();
+    }
+    {
+        // `((x | undef) + undef) ^ undef -> x`.
+        let mut b = mb.build_function(f_or_x);
+        let bb = b.create_block();
+        b.switch_to_block(bb);
+        let x = b.param(0);
+        let u = b.const_undef(TypeId::I64);
+        let a = b.binop(Opcode::Or, InstFlags::NONE, x, u);
+        let c = b.binop(Opcode::Add, InstFlags::NUW, a, u);
+        let out = b.binop(Opcode::Xor, InstFlags::NONE, c, u);
+        b.ret(&[out]);
+        b.finish();
+    }
+    let orig = mb.finish();
+    verify_module(&orig).unwrap();
+    let mut opt = orig.clone();
+    for fid in [f_pack, f_or_x] {
+        run_ic_and_dce(opt.defined_func_mut(fid).unwrap(), target);
+    }
+    verify_module(&opt).unwrap();
+
+    let fp = opt.defined_func(f_pack).unwrap();
+    let ops: Vec<Opcode> = fp.block_insts(wz_ir::BlockId::new(0)).map(|id| fp.insts[id.index()].op).collect();
+    assert_eq!(ops, vec![Opcode::ConstInt, Opcode::Return], "pack_undef must fold to const 0x200: {ops:?}");
+    let out = Interpreter::new(&opt, InterpConfig::default()).run(f_pack, &[]).unwrap();
+    assert_eq!(out.status, wz_ir::InterpStatus::Returned(vec![InterpValue::i64(0x200)]));
+
+    let fx = opt.defined_func(f_or_x).unwrap();
+    let ops_x: Vec<Opcode> = fx.block_insts(wz_ir::BlockId::new(0)).map(|id| fx.insts[id.index()].op).collect();
+    assert_eq!(ops_x, vec![Opcode::Return], "or_undef must fold directly to param x: {ops_x:?}");
+    let out_x = Interpreter::new(&opt, InterpConfig::default()).run(f_or_x, &[InterpValue::i64(0x1234_5678)]).unwrap();
+    assert_eq!(out_x.status, wz_ir::InterpStatus::Returned(vec![InterpValue::i64(0x1234_5678)]));
+}

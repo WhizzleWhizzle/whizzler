@@ -3,6 +3,91 @@
 //! the loop values on the precise iteration that took the side edge.
 use super::*;
 
+/// Returns `true` when an innermost hot pure-read early-exit compare loop (`<= 3` blocks,
+/// `<= 26` insts, `>= 2` scalar loads, 2 exits) may be checked up to `trip = 32` for full
+/// unrolling with a shared side exit.
+pub(super) fn allow_trip32(
+    func: &Function,
+    lp: &LoopInfo,
+    cold_tiers: &ColdTierMap,
+    total_insts: usize,
+) -> bool {
+    if !(lp.children.is_empty()
+        && lp.blocks.len() <= 3
+        && total_insts <= 26
+        && cold_tiers.tier(lp.header) == Tier::Hot
+        && lp.exit_blocks.len() == 2
+        && !lp
+            .blocks
+            .iter()
+            .any(|b| func.blocks[b.index()].region.is_valid()))
+    {
+        return false;
+    }
+    let mut scalar_loads = 0usize;
+    for &bb in &lp.blocks {
+        for iid in func.block_insts(bb) {
+            let inst = func.insts[iid.index()];
+            match inst.op {
+                Opcode::Load => {
+                    if inst.flags.contains(InstFlags::VOLATILE)
+                        || func.value_type(inst.result).is_some_and(TypeId::is_vec)
+                    {
+                        return false;
+                    }
+                    scalar_loads += 1;
+                }
+                Opcode::Phi
+                | Opcode::ConstInt
+                | Opcode::ConstZero
+                | Opcode::ConstUndef
+                | Opcode::ConstPoison
+                | Opcode::Add
+                | Opcode::Sub
+                | Opcode::And
+                | Opcode::Or
+                | Opcode::Xor
+                | Opcode::Not
+                | Opcode::Shl
+                | Opcode::LShr
+                | Opcode::AShr
+                | Opcode::ZExt
+                | Opcode::SExt
+                | Opcode::Trunc
+                | Opcode::Bitcast
+                | Opcode::PtrOffset
+                | Opcode::PtrToInt
+                | Opcode::ICmp
+                | Opcode::Select
+                | Opcode::Branch
+                | Opcode::Jump
+                | Opcode::LifetimeStart
+                | Opcode::LifetimeEnd => {}
+                _ => return false,
+            }
+        }
+    }
+    scalar_loads >= 2
+}
+
+/// Allows full unrolling (`9..=32` iterations) with shared side-exit Phi merging on hot
+/// pure-read early-exit comparison loops (e.g. deflate's 32×8-byte ring-buffer match loop),
+/// collapsing induction counters, backedges, and loop-carried address updates into direct
+/// `base + const` loads with a single shared mismatch exit.
+pub(super) fn wants_early_exit_unroll(
+    func: &Function,
+    lp: &LoopInfo,
+    cold_tiers: &ColdTierMap,
+    arch: wz_target::Arch,
+    total_insts: usize,
+    trip: usize,
+) -> bool {
+    matches!(arch, wz_target::Arch::AArch64 | wz_target::Arch::X86_64)
+        && (9..=32).contains(&trip)
+        && total_insts.saturating_mul(trip) <= 864
+        && allow_trip32(func, lp, cold_tiers, total_insts)
+}
+
 /// Allows shared side-exit Phi merging on small fixed-trip pointer-IV loops
 /// (e.g. `httparse`'s 8-byte `TOKEN_MAP` SWAR tail loop over `[u8; 8]` on the stack,
 /// whose early-break block stores the updated pointer before jumping to the merge).
@@ -336,6 +421,106 @@ mod tests {
             let r1 = i1.run(fid, &[InterpValue::i64(w as i64), p1]).unwrap().status;
             let r2 = i2.run(fid, &[InterpValue::i64(w as i64), p2]).unwrap().status;
             assert_eq!(r1, r2, "return mismatch for word {w:#018x}");
+        }
+    }
+
+    #[test]
+    fn unrolls_32iter_ring_buffer_match_loop_with_shared_mismatch_exit() {
+        use crate::passes::{CfgSimplifyPass, DseAdcePass, InstCombinePass};
+        use crate::pipeline::OptPipeline;
+        use wz_ir::Interpreter;
+
+        let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "match_len_32x8",
+            vec![TypeId::PTR, TypeId::I64, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Win64,
+        );
+        {
+            let mut b = mb.build_function(fid);
+            let (dict, a0, b0) = (b.param(0), b.param(1), b.param(2));
+            let pre = b.create_block();
+            let hdr = b.create_block();
+            let latch = b.create_block();
+            let mis = b.create_block();
+            let done = b.create_block();
+            b.switch_to_block(pre);
+            let c0 = b.const_int(TypeId::I32, 0);
+            let c1 = b.const_int(TypeId::I32, 1);
+            let c32 = b.const_int(TypeId::I32, 32);
+            let c8 = b.const_int(TypeId::I64, 8);
+            let mask = b.const_int(TypeId::I64, 0xFF);
+            let c256 = b.const_int(TypeId::I64, 256);
+            b.jump(hdr);
+
+            b.switch_to_block(hdr);
+            let (i_id, i) = b.phi(TypeId::I32, &[(pre, c0)]);
+            let (pa_id, pa) = b.phi(TypeId::I64, &[(pre, a0)]);
+            let (pb_id, pb) = b.phi(TypeId::I64, &[(pre, b0)]);
+            let ma = b.binop(Opcode::And, InstFlags::NONE, pa, mask);
+            let mb_v = b.binop(Opcode::And, InstFlags::NONE, pb, mask);
+            let p1 = b.ptr_offset(dict, ma);
+            let p2 = b.ptr_offset(dict, mb_v);
+            let w1 = b.load(p1, TypeId::I64, 1);
+            let w2 = b.load(p2, TypeId::I64, 1);
+            let eq = b.icmp(ICmpPred::Eq, w1, w2);
+            b.branch(eq, latch, mis);
+
+            b.switch_to_block(latch);
+            let na = b.add(pa, c8);
+            let nb = b.add(pb, c8);
+            let ni = b.add(i, c1);
+            b.add_phi_incoming(i_id, latch, ni);
+            b.add_phi_incoming(pa_id, latch, na);
+            b.add_phi_incoming(pb_id, latch, nb);
+            let cont = b.icmp(ICmpPred::Slt, ni, c32);
+            b.branch(cont, hdr, done);
+
+            b.switch_to_block(mis);
+            let diff = b.binop(Opcode::Xor, InstFlags::NONE, w1, w2);
+            let tz = b.unop(Opcode::Ctz, InstFlags::NONE, diff);
+            let c3 = b.const_int(TypeId::I64, 3);
+            let bytes = b.binop(Opcode::LShr, InstFlags::NONE, tz, c3);
+            let off = b.sub(pa, a0);
+            let res = b.add(off, bytes);
+            b.ret(&[res]);
+
+            b.switch_to_block(done);
+            b.ret(&[c256]);
+            b.finish();
+        }
+        let orig = mb.finish();
+        verify_module(&orig).unwrap();
+        let mut opt = orig.clone();
+        let mut pipe = OptPipeline::empty(OptPipelineConfig::for_level(OptLevel::Aggressive, target));
+        pipe.add_function_pass(SmallConstLoopUnrollPass);
+        pipe.add_function_pass(CfgSimplifyPass);
+        pipe.add_function_pass(InstCombinePass);
+        pipe.add_function_pass(DseAdcePass);
+        pipe.run_module(&mut opt, None).unwrap();
+        verify_module(&opt).unwrap();
+
+        let f = opt.defined_func(fid).unwrap();
+        let cfg = CfgInfo::compute(f);
+        assert!(
+            !crate::pipeline::cfg_has_rpo_back_edge(&cfg),
+            "32-iter pure-read early-exit loop must fully unroll"
+        );
+        let mut buf = [0x5Au8; 264];
+        for mismatch_at in [0usize, 3, 7, 8, 19, 100, 255, 260] {
+            buf.fill(0x5A);
+            if mismatch_at < 256 {
+                buf[mismatch_at] = 0xA5;
+            }
+            let mut i1 = Interpreter::new(&orig, InterpConfig::default());
+            let mut i2 = Interpreter::new(&opt, InterpConfig::default());
+            let p1 = InterpValue::Ptr(i1.memory_mut().alloc_external(&buf, 8, false));
+            let p2 = InterpValue::Ptr(i2.memory_mut().alloc_external(&buf, 8, false));
+            let r1 = i1.run(fid, &[p1, InterpValue::i64(0), InterpValue::i64(8)]).unwrap().status;
+            let r2 = i2.run(fid, &[p2, InterpValue::i64(0), InterpValue::i64(8)]).unwrap().status;
+            assert_eq!(r1, r2, "mismatch_at={mismatch_at}");
         }
     }
 }

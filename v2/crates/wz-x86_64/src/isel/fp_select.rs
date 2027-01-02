@@ -1214,6 +1214,37 @@ pub(super) fn try_emit_icmp_zero_flags(
     {
         return Ok(Some(cc));
     }
+    // Reuse `ZF` directly from an immediately preceding same-block `Xor(lhs, rhs)`
+    // (`(a ^ b) == 0` iff `a == b`, allowing at most one intervening `MovExtend`), eliminating
+    // a redundant `cmp a, b` after `InstCombine` canonicalized `(a ^ b) == 0 -> a == b`
+    // without disturbing `Sub`+`MovImm(0)` xor-zeroing or `cmp+jcc` macro-fusion elsewhere.
+    if matches!(pred, ICmpPred::Eq | ICmpPred::Ne) {
+        let blk_start = ctx.vcode.blocks[ctx.cur_mblock as usize].start as usize;
+        if ctx.vcode.insts.len() > blk_start
+            && ctx.const_int_val(lhs_v).is_none()
+            && ctx.const_int_val(rhs_v).is_none()
+            && let (Ok(lr), Ok(rr)) = (ctx.val_reg(lhs_v), ctx.val_reg(rhs_v))
+        {
+            let mut scan = ctx.vcode.insts.len() - 1;
+            for _ in 0..=1 {
+                let kind = &ctx.vcode.insts[scan].kind;
+                if matches!(kind, MKind::AluRR { op: AluOp::Xor, size: s } if *s == size) {
+                    let ops = ctx.vcode.inst_ops(wz_regalloc::Inst(scan as u32));
+                    if ops.len() >= 2 {
+                        let (u0, u1) = (ops[0].vreg(), ops[1].vreg());
+                        if (u0 == Some(lr) && u1 == Some(rr)) || (u0 == Some(rr) && u1 == Some(lr)) {
+                            return Ok(Some(icmp_to_cc(pred)));
+                        }
+                    }
+                    break;
+                }
+                if scan == blk_start || !matches!(kind, MKind::MovExtend { .. }) {
+                    break;
+                }
+                scan -= 1;
+            }
+        }
+    }
     // 0. Fold `(x & single_bit) == single_bit` / `!= single_bit` into `test x, single_bit`
     //    (with inverted Eq/Ne sense), also peeling `LShr(base, k)`.
     if matches!(pred, ICmpPred::Eq | ICmpPred::Ne)

@@ -752,7 +752,7 @@ fn analyze_loop(
         return None;
     }
 
-    let max_trip = if late { 32 } else { MAX_TRIP };
+    let max_trip = if late || side_values::allow_trip32(func, lp, cold_tiers, total_insts) { 32 } else { MAX_TRIP };
     let mut ptr_iv_opt: Option<ptr_bound::PtrIv> = None;
     let mut matched = None;
     for (shape, exit_src, exit_bb, exit_cond, cont_on_true) in shapes {
@@ -884,8 +884,7 @@ fn analyze_loop(
     {
         return None;
     }
-    // Recursion over a bitset often tests (1 << (iv & mask)).
-    // Exposing a constant bit gives the selector a direct bit-test branch.
+    let early_exit_32 = !recursive && ptr_iv_opt.is_none() && side_values::wants_early_exit_unroll(func, lp, cold_tiers, arch, total_insts, trip);
     if trip > NORMAL_TRIP && recursive {
         if trip > 12
             || !lp.blocks.iter().any(|&bb| {
@@ -917,8 +916,7 @@ fn analyze_loop(
         {
             return None;
         }
-    } else if trip > NORMAL_TRIP
-        && !late
+    } else if trip > NORMAL_TRIP && !late && !early_exit_32
         && !((lp.children.is_empty()
             && cold_tiers.tier(hdr) == Tier::Hot
             && total_insts * trip <= 288
@@ -928,7 +926,7 @@ fn analyze_loop(
                 && dispatch::wants_extended_unroll(func, lp, iv, total_insts, trip)))
     {
         let iv = hdr_phis[iv_idx].1;
-        if total_insts.saturating_mul(trip) > MAX_DIV_EXPANSION
+        if trip > MAX_TRIP || total_insts.saturating_mul(trip) > MAX_DIV_EXPANSION
             || !lp.children.is_empty()
             || !lp.blocks.iter().any(|&bb| {
                 func.block_insts(bb).any(|id| {
@@ -961,7 +959,7 @@ fn analyze_loop(
         {
             return None;
         }
-    } else if total_insts.saturating_mul(trip) > if late { 864 } else { MAX_EXPANDED_INSTS } {
+    } else if total_insts.saturating_mul(trip) > if late || early_exit_32 { 864 } else { MAX_EXPANDED_INSTS } {
         return None;
     }
 
@@ -1009,7 +1007,7 @@ fn analyze_loop(
     if mask_only && masks.is_none() {
         return None;
     }
-    let share = (can_share && (lp.blocks.len() > MAX_LOOP_BLOCKS || masks.is_some()))
+    let share = early_exit_32 || (can_share && (lp.blocks.len() > MAX_LOOP_BLOCKS || masks.is_some()))
         || (has_switch && !lp.blocks.iter().any(|b| func.blocks[b.index()].region.is_valid()))
         || side_values::can_share_ptr_iv(func, arch, lp, ptr_iv_opt.is_some(), trip, total_insts, shape);
     let mut side_values = side_values::Exits::default();

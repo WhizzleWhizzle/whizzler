@@ -2495,11 +2495,10 @@ fn try_combine_inst(
         return try_lower_memcmp_call(func, module, users, inst);
     }
 
-    if inst.result.is_invalid() {
-        return None;
-    }
+    if inst.result.is_invalid() { return None; }
     let res_ty = func.value_type(inst.result)?;
     let ops = func.inst_raw_operands(inst);
+    if let Some(act) = pack_fold::fold_const_undef(func, inst, res_ty, ops) { return Some(act); }
 
     match inst.op {
         Opcode::Add if res_ty.is_int() && ops.len() >= 2 => {
@@ -3616,7 +3615,7 @@ fn try_combine_inst(
                     }
                     // `(x ^ y) == 0` <=> `x == y` and `(x ^ y) != 0` <=> `x != y`
                     // (collapses inlined memcmp `xor + icmp ne 0` directly to `icmp ne`),
-                    // and unconditionally `(x - y) == 0` <=> `x == y` / `(x - y) != 0` <=> `x != y`.
+                    // and single-use `(x - y) == 0` <=> `x == y` / `(x - y) != 0` <=> `x != y`.
                     let zero_cmp_side =
                         if const_int_of(func, b).is_some_and(|(c, _)| (c & mask) == 0) {
                             Some(a)
@@ -3631,16 +3630,9 @@ fn try_combine_inst(
                     {
                         let xops = func.inst_raw_operands(&xdef);
                         if xops.len() == 2 {
-                            let xl = ValueId::new(xops[0]);
-                            let xr = ValueId::new(xops[1]);
-                            if func.value_type(xl) == Some(op_ty)
-                                && func.value_type(xr) == Some(op_ty)
-                            {
-                                return Some(Action::RewriteICmp {
-                                    pred,
-                                    lhs: xl,
-                                    rhs: xr,
-                                });
+                            let (xl, xr) = (ValueId::new(xops[0]), ValueId::new(xops[1]));
+                            if func.value_type(xl) == Some(op_ty) && func.value_type(xr) == Some(op_ty) {
+                                return Some(Action::RewriteICmp { pred, lhs: xl, rhs: xr });
                             }
                         }
                     }

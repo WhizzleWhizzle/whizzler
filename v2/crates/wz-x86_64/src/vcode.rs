@@ -20,6 +20,7 @@ use wz_regalloc::{
 };
 use wz_target::CallingConv;
 
+use crate::enc::encode::ShiftOp;
 use crate::enc::regs::{Cc, Gpr, GprSize, LabelId, Scale, Segment, SymRef, SymReloc, VecReg, VecWidth};
 use crate::simd::ShufflePlan;
 
@@ -767,6 +768,8 @@ pub enum MKind {
     },
     /// Ordinary (unlocked) read-modify-write ALU memory update (`add`/`sub`/`and`/`or`/`xor [addr], reg|imm`).
     AluMem { op: AluOp, size: GprSize, addr: VAddr, imm: Option<i32>, lock: bool },
+    /// Ordinary (unlocked) read-modify-write shift-by-immediate memory update (`shl`/`shr`/`sar [addr], imm`).
+    ShiftMem { op: ShiftOp, size: GprSize, addr: VAddr, imm: u8 },
     /// Atomic `lock` read-modify-write (`xchg`, `lock xadd`, or `lock cmpxchg` loop).
     LockRmw {
         op: AtomicRmwOp,
@@ -1201,6 +1204,7 @@ impl MKind {
             | MKind::IncMem { addr, .. }
             | MKind::BitMem { addr, .. }
             | MKind::AluMem { addr, .. }
+            | MKind::ShiftMem { addr, .. }
             | MKind::LockRmw { addr, .. }
             | MKind::LockCmpXchg { addr, .. }
             | MKind::LockCmpXchg16B { addr }

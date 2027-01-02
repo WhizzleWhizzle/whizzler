@@ -186,14 +186,9 @@ pub(super) fn emit_scalar_inst(
             }
             Ok(())
         }
+        MKind::ShiftMem { op, size, addr, imm } => { asm.shift_imm(*op, *size, GprRm::Mem(resolve_vaddr(*addr, ctx.alloc, inst, ctx.frame)?), *imm)?; Ok(()) }
         MKind::LockRmw { op, size, order: _, addr } => emit_lock_rmw(asm, ctx, inst, *op, *size, *addr),
-        MKind::LockCmpXchg {
-            size,
-            success: _,
-            failure: _,
-            weak: _,
-            addr,
-        } => emit_lock_cmpxchg(asm, ctx, inst, *size, *addr),
+        MKind::LockCmpXchg { size, addr, .. } => emit_lock_cmpxchg(asm, ctx, inst, *size, *addr),
         MKind::LockCmpXchg16B { addr } => emit_lock_cmpxchg16b(asm, ctx, inst, *addr),
         MKind::LockStore16B { addr } => emit_lock_store16b(asm, ctx, inst, *addr),
         MKind::LockRmw128 { op, addr } => emit_lock_rmw128(asm, ctx, inst, *op, *addr),
@@ -232,7 +227,7 @@ pub(super) fn emit_scalar_inst(
         MKind::LeaMem { addr } => {
             let dst = def_gpr(ctx, inst, 0)?;
             let mem = resolve_vaddr(*addr, ctx.alloc, inst, ctx.frame)?;
-            asm.lea(GprSize::B64, dst, mem)?;
+            if !matches!(mem, Mem::Base { base, disp: 0, seg: None } if base == dst) { asm.lea(GprSize::B64, dst, mem)?; }
             Ok(())
         }
         MKind::TlsAddr { sym, model } => super::tls::emit_tls_addr(asm, ctx, inst, *sym, *model),
