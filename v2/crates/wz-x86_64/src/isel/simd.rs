@@ -18,6 +18,8 @@ use crate::vcode::{
 
 #[path = "simd_const.rs"]
 mod simd_const;
+#[path = "simd_ptest.rs"]
+pub(super) mod simd_ptest;
 
 use super::LowerCtx;
 
@@ -451,16 +453,7 @@ fn lower_vec_shuffle(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenEr
 }
 
 fn lower_vec_movemask(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> {
-    ctx.flush_carry_before_clobber();
-    let vec_v = ValueId::new(ctx.func.inst_raw_operands(&inst)[0]);
-    let (width, lane, _) = vec_type_info(ctx.val_ty(vec_v), ctx.features, true)?;
-    let vec = ctx.val_reg(vec_v)?;
-    let dst = ctx.val_reg(inst.result)?;
-    ctx.vcode.push_inst(
-        MKind::VecMovemask { width, lane },
-        &[use_any(vec), def_any(dst)],
-    );
-    Ok(())
+    simd_ptest::lower_vec_movemask_opt(ctx, inst)
 }
 
 /// Matches `VecSelect(ICmp(pred, a, b), a, b)` (or `(b, a)`) when the target

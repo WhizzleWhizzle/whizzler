@@ -31,42 +31,67 @@ fn resolve_asm_mem(
 ) -> Result<ResolvedMem, CodegenError> {
     match mem {
         AsmMem::Base {
-            base, disp, seg, ..
-        } => Ok(ResolvedMem::Mem(Mem::Base {
-            base: resolve_asm_reg(ctx, inst, base)?,
+            base,
             disp,
             seg,
-        })),
+            addr32,
+            ..
+        } => {
+            let m = Mem::Base {
+                base: resolve_asm_reg(ctx, inst, base)?,
+                disp,
+                seg,
+            };
+            Ok(if addr32 {
+                ResolvedMem::Mem32(m)
+            } else {
+                ResolvedMem::Mem(m)
+            })
+        }
         AsmMem::BaseIndex {
             base,
             index,
             scale,
             disp,
             seg,
+            addr32,
             ..
         } => {
             let b = resolve_asm_reg(ctx, inst, base)?;
             let idx = resolve_asm_reg(ctx, inst, index)?;
-            Ok(ResolvedMem::Mem(Mem::BaseIndex {
+            let m = Mem::BaseIndex {
                 base: b,
                 index: idx,
                 scale,
                 disp,
                 seg,
-            }))
+            };
+            Ok(if addr32 {
+                ResolvedMem::Mem32(m)
+            } else {
+                ResolvedMem::Mem(m)
+            })
         }
         AsmMem::IndexDisp {
             index,
             scale,
             disp,
             seg,
+            addr32,
             ..
-        } => Ok(ResolvedMem::Mem(Mem::IndexDisp {
-            index: resolve_asm_reg(ctx, inst, index)?,
-            scale,
-            disp,
-            seg,
-        })),
+        } => {
+            let m = Mem::IndexDisp {
+                index: resolve_asm_reg(ctx, inst, index)?,
+                scale,
+                disp,
+                seg,
+            };
+            Ok(if addr32 {
+                ResolvedMem::Mem32(m)
+            } else {
+                ResolvedMem::Mem(m)
+            })
+        }
         AsmMem::SegAbs { seg, disp, .. } => Ok(ResolvedMem::SegAbs { seg, disp }),
         AsmMem::RipSym {
             sym, reloc, addend, ..
@@ -828,12 +853,15 @@ fn emit_memop_binary(
                 ));
             };
             let dg = resolve_asm_reg(ctx, inst, d)?;
-            let ResolvedMem::Mem(mem) = resolve_asm_mem(ctx, inst, local_labels, m)? else {
-                return Err(CodegenError::unsupported(
-                    "inline asm `lea` does not support segment-absolute addressing",
-                ));
-            };
-            asm.lea(size, dg, mem)?;
+            match resolve_asm_mem(ctx, inst, local_labels, m)? {
+                ResolvedMem::Mem(mem) => asm.lea(size, dg, mem)?,
+                ext @ ResolvedMem::Mem32(_) => asm.lea_rmem(size, dg, ext)?,
+                ResolvedMem::SegAbs { .. } => {
+                    return Err(CodegenError::unsupported(
+                        "inline asm `lea` does not support segment-absolute addressing",
+                    ));
+                }
+            }
         }
     }
     Ok(())
@@ -926,41 +954,41 @@ fn emit_memop_vec_binary(
                         ));
                     }
                 }
-            } else if let ResolvedVecRm::Mem(ResolvedMem::SegAbs { seg, disp }) = rrm {
+            } else if let ResolvedVecRm::Mem(ext @ (ResolvedMem::SegAbs { .. } | ResolvedMem::Mem32(_))) = rrm {
                 match op {
                     AsmVecBinOp::Movdqa => {
-                        asm.sse_vec_seg_abs(Some(0x66), &[0x0F, 0x6F], d, seg, disp)?;
+                        asm.sse_vec_ext_mem(Some(0x66), &[0x0F, 0x6F], d, ext)?;
                     }
                     AsmVecBinOp::Movdqu => {
-                        asm.sse_vec_seg_abs(Some(0xF3), &[0x0F, 0x6F], d, seg, disp)?;
+                        asm.sse_vec_ext_mem(Some(0xF3), &[0x0F, 0x6F], d, ext)?;
                     }
                     AsmVecBinOp::Movaps => {
-                        asm.sse_vec_seg_abs(None, &[0x0F, 0x28], d, seg, disp)?;
+                        asm.sse_vec_ext_mem(None, &[0x0F, 0x28], d, ext)?;
                     }
                     AsmVecBinOp::Movups => {
-                        asm.sse_vec_seg_abs(None, &[0x0F, 0x10], d, seg, disp)?;
+                        asm.sse_vec_ext_mem(None, &[0x0F, 0x10], d, ext)?;
                     }
                     AsmVecBinOp::Movsd => {
-                        asm.sse_vec_seg_abs(Some(0xF2), &[0x0F, 0x10], d, seg, disp)?;
+                        asm.sse_vec_ext_mem(Some(0xF2), &[0x0F, 0x10], d, ext)?;
                     }
                     AsmVecBinOp::Movss => {
-                        asm.sse_vec_seg_abs(Some(0xF3), &[0x0F, 0x10], d, seg, disp)?;
+                        asm.sse_vec_ext_mem(Some(0xF3), &[0x0F, 0x10], d, ext)?;
                     }
                     AsmVecBinOp::Vmovdqa => {
-                        asm.vex_vec_seg_abs(width, 1, 0x6F, d, seg, disp)?;
+                        asm.vex_vec_ext_mem(width, 1, 0x6F, d, ext)?;
                     }
                     AsmVecBinOp::Vmovdqu => {
-                        asm.vex_vec_seg_abs(width, 2, 0x6F, d, seg, disp)?;
+                        asm.vex_vec_ext_mem(width, 2, 0x6F, d, ext)?;
                     }
                     AsmVecBinOp::Vmovaps => {
-                        asm.vex_vec_seg_abs(width, 0, 0x28, d, seg, disp)?;
+                        asm.vex_vec_ext_mem(width, 0, 0x28, d, ext)?;
                     }
                     AsmVecBinOp::Vmovups => {
-                        asm.vex_vec_seg_abs(width, 0, 0x10, d, seg, disp)?;
+                        asm.vex_vec_ext_mem(width, 0, 0x10, d, ext)?;
                     }
                     _ => {
                         return Err(CodegenError::unsupported(
-                            "inline asm vector op does not support segment-absolute addressing",
+                            "inline asm vector op does not support segment-absolute or 32-bit addressing",
                         ));
                     }
                 }
@@ -987,40 +1015,40 @@ fn emit_memop_vec_binary(
                         ));
                     }
                 },
-                ResolvedMem::SegAbs { seg, disp } => match op {
+                ext @ (ResolvedMem::SegAbs { .. } | ResolvedMem::Mem32(_)) => match op {
                     AsmVecBinOp::Movdqa => {
-                        asm.sse_vec_seg_abs(Some(0x66), &[0x0F, 0x7F], s, seg, disp)?;
+                        asm.sse_vec_ext_mem(Some(0x66), &[0x0F, 0x7F], s, ext)?;
                     }
                     AsmVecBinOp::Movdqu => {
-                        asm.sse_vec_seg_abs(Some(0xF3), &[0x0F, 0x7F], s, seg, disp)?;
+                        asm.sse_vec_ext_mem(Some(0xF3), &[0x0F, 0x7F], s, ext)?;
                     }
                     AsmVecBinOp::Movaps => {
-                        asm.sse_vec_seg_abs(None, &[0x0F, 0x29], s, seg, disp)?;
+                        asm.sse_vec_ext_mem(None, &[0x0F, 0x29], s, ext)?;
                     }
                     AsmVecBinOp::Movups => {
-                        asm.sse_vec_seg_abs(None, &[0x0F, 0x11], s, seg, disp)?;
+                        asm.sse_vec_ext_mem(None, &[0x0F, 0x11], s, ext)?;
                     }
                     AsmVecBinOp::Movsd => {
-                        asm.sse_vec_seg_abs(Some(0xF2), &[0x0F, 0x11], s, seg, disp)?;
+                        asm.sse_vec_ext_mem(Some(0xF2), &[0x0F, 0x11], s, ext)?;
                     }
                     AsmVecBinOp::Movss => {
-                        asm.sse_vec_seg_abs(Some(0xF3), &[0x0F, 0x11], s, seg, disp)?;
+                        asm.sse_vec_ext_mem(Some(0xF3), &[0x0F, 0x11], s, ext)?;
                     }
                     AsmVecBinOp::Vmovdqa => {
-                        asm.vex_vec_seg_abs(width, 1, 0x7F, s, seg, disp)?;
+                        asm.vex_vec_ext_mem(width, 1, 0x7F, s, ext)?;
                     }
                     AsmVecBinOp::Vmovdqu => {
-                        asm.vex_vec_seg_abs(width, 2, 0x7F, s, seg, disp)?;
+                        asm.vex_vec_ext_mem(width, 2, 0x7F, s, ext)?;
                     }
                     AsmVecBinOp::Vmovaps => {
-                        asm.vex_vec_seg_abs(width, 0, 0x29, s, seg, disp)?;
+                        asm.vex_vec_ext_mem(width, 0, 0x29, s, ext)?;
                     }
                     AsmVecBinOp::Vmovups => {
-                        asm.vex_vec_seg_abs(width, 0, 0x11, s, seg, disp)?;
+                        asm.vex_vec_ext_mem(width, 0, 0x11, s, ext)?;
                     }
                     _ => {
                         return Err(CodegenError::unsupported(
-                            "inline asm vector store does not support segment-absolute addressing",
+                            "inline asm vector store does not support segment-absolute or 32-bit addressing",
                         ));
                     }
                 },

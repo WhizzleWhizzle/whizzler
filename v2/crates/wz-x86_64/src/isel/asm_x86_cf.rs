@@ -712,6 +712,7 @@ fn normalize_sib(
     index: Option<(AsmRegRef, Scale)>,
     disp: i32,
     seg: Option<Segment>,
+    addr32: bool,
     size: Option<GprSize>,
     raw: &str,
 ) -> Result<AsmMem, CodegenError> {
@@ -720,6 +721,7 @@ fn normalize_sib(
             base: b,
             disp,
             seg,
+            addr32,
             size,
         }),
         (Some(b), Some((idx, scale))) => {
@@ -742,6 +744,7 @@ fn normalize_sib(
                 scale,
                 disp,
                 seg,
+                addr32,
                 size,
             })
         }
@@ -756,6 +759,7 @@ fn normalize_sib(
                 scale,
                 disp,
                 seg,
+                addr32,
                 size,
             })
         }
@@ -857,24 +861,34 @@ pub(super) fn parse_mem_ex(
                 CodegenError::unsupported(&format!("inline asm displacement overflow `{raw}`"))
             })?
         };
+        let mut addr_sz: Option<GprSize> = None;
         let base_opt = if parts[0].is_empty() {
             None
         } else {
             let (b, sz) = parse_reg_token(parts[0], true, slots)?;
-            if sz != GprSize::B64 {
+            if !matches!(sz, GprSize::B64 | GprSize::B32) {
                 return Err(CodegenError::unsupported(&format!(
-                    "inline asm non-64-bit memory base register `{raw}`"
+                    "inline asm invalid memory base register width `{raw}`"
                 )));
             }
+            addr_sz = Some(sz);
             Some(b)
         };
         let index_opt = if parts.len() >= 2 && !parts[1].is_empty() {
             let (idx, sz) = parse_reg_token(parts[1], true, slots)?;
-            if sz != GprSize::B64 {
+            if !matches!(sz, GprSize::B64 | GprSize::B32) {
                 return Err(CodegenError::unsupported(&format!(
-                    "inline asm non-64-bit SIB index register `{raw}`"
+                    "inline asm invalid SIB index register width `{raw}`"
                 )));
             }
+            if let Some(prev) = addr_sz
+                && prev != sz
+            {
+                return Err(CodegenError::unsupported(&format!(
+                    "inline asm mixed 32/64-bit memory address registers `{raw}`"
+                )));
+            }
+            addr_sz = Some(sz);
             let scale = if parts.len() == 3 && !parts[2].is_empty() {
                 parse_scale_value(parts[2], slots)?
             } else {
@@ -889,7 +903,16 @@ pub(super) fn parse_mem_ex(
             }
             None
         };
-        return normalize_sib(base_opt, index_opt, disp, seg, None, raw).map(Some);
+        return normalize_sib(
+            base_opt,
+            index_opt,
+            disp,
+            seg,
+            addr_sz == Some(GprSize::B32),
+            None,
+            raw,
+        )
+        .map(Some);
     }
 
     // AT&T segment-absolute without parens: `%fs:0x28`, `%gs:0x30`, `%%gs:0x60`.
@@ -1036,6 +1059,7 @@ fn parse_intel_mem_expr(
 
     let mut base: Option<AsmRegRef> = None;
     let mut index: Option<(AsmRegRef, Scale)> = None;
+    let mut addr_sz: Option<GprSize> = None;
     let mut disp = 0i64;
     if !outer_disp.is_empty() {
         let outer_terms = split_signed_terms(outer_disp);
@@ -1061,30 +1085,41 @@ fn parse_intel_mem_expr(
                     "invalid SIB scaled index in `{raw}`"
                 )));
             }
-            let (reg, scale) = if let Ok((r, sz)) = parse_reg_token(lhs, false, slots) {
-                if sz != GprSize::B64 {
-                    return Err(CodegenError::unsupported(&format!(
-                        "inline asm non-64-bit SIB index register `{raw}`"
-                    )));
-                }
-                (r, parse_scale_value(rhs, slots)?)
+            let (reg, sz, scale) = if let Ok((r, sz)) = parse_reg_token(lhs, false, slots) {
+                (r, sz, parse_scale_value(rhs, slots)?)
             } else {
                 let sc = parse_scale_value(lhs, slots)?;
                 let (r, sz) = parse_reg_token(rhs, false, slots)?;
-                if sz != GprSize::B64 {
-                    return Err(CodegenError::unsupported(&format!(
-                        "inline asm non-64-bit SIB index register `{raw}`"
-                    )));
-                }
-                (r, sc)
+                (r, sz, sc)
             };
+            if !matches!(sz, GprSize::B64 | GprSize::B32) {
+                return Err(CodegenError::unsupported(&format!(
+                    "inline asm invalid SIB index register width `{raw}`"
+                )));
+            }
+            if let Some(prev) = addr_sz
+                && prev != sz
+            {
+                return Err(CodegenError::unsupported(&format!(
+                    "inline asm mixed 32/64-bit memory address registers `{raw}`"
+                )));
+            }
+            addr_sz = Some(sz);
             index = Some((reg, scale));
         } else if let Ok((r, sz)) = parse_reg_token(term, false, slots) {
-            if sign != 1 || sz != GprSize::B64 {
+            if sign != 1 || !matches!(sz, GprSize::B64 | GprSize::B32) {
                 return Err(CodegenError::unsupported(&format!(
                     "inline asm invalid memory register term `{term}` in `{raw}`"
                 )));
             }
+            if let Some(prev) = addr_sz
+                && prev != sz
+            {
+                return Err(CodegenError::unsupported(&format!(
+                    "inline asm mixed 32/64-bit memory address registers `{raw}`"
+                )));
+            }
+            addr_sz = Some(sz);
             if base.is_none() {
                 base = Some(r);
             } else if index.is_none() {
@@ -1107,7 +1142,15 @@ fn parse_intel_mem_expr(
     let disp32 = i32::try_from(disp).map_err(|_| {
         CodegenError::unsupported(&format!("inline asm displacement overflow `{raw}`"))
     })?;
-    normalize_sib(base, index, disp32, seg, size, raw)
+    normalize_sib(
+        base,
+        index,
+        disp32,
+        seg,
+        addr_sz == Some(GprSize::B32),
+        size,
+        raw,
+    )
 }
 
 /// Parses a base+disp Intel memory operand (`[base]`, `[base + disp]`, `disp[base]`,

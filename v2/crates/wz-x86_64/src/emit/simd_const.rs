@@ -320,3 +320,21 @@ pub(super) fn emit_vec_cmp_unsigned(
     }
     Ok(())
 }
+
+/// Emits `(v)ptest a, b` setting `ZF = 1` iff `(a & b) == 0` across all bits of `width`.
+pub(super) fn emit_vec_test_zero(
+    asm: &mut Assembler,
+    width: VecWidth,
+    a: VecReg,
+    b: VecReg,
+    f: X86_64Features,
+) -> Result<(), CodegenError> {
+    if f.supports_avx() {
+        asm.vptest(width, a, VecRm::Reg(b))?;
+    } else if width == VecWidth::V128 && f.sse41 {
+        asm.ptest(a, VecRm::Reg(b))?;
+    } else {
+        return Err(CodegenError::unsupported("VecTestZero requires SSE4.1 or AVX"));
+    }
+    Ok(())
+}
