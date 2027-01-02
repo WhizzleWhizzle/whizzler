@@ -1680,7 +1680,7 @@ impl OptPipeline {
             let unroll_cleanup = || -> Vec<Box<dyn FunctionPass>> {
                 vec![Box::new(CfgSimplifyPass), Box::new(InstCombinePass), Box::new(SccpPass),
                      Box::new(DseAdcePass), Box::new(SroaMem2RegPass), Box::new(InstCombinePass),
-                     Box::new(LicmPass), Box::new(GvnPass), Box::new(CfgSimplifyPass), Box::new(DseAdcePass)]
+                     Box::new(LoadJoinPass), Box::new(LicmPass), Box::new(GvnPass), Box::new(CfgSimplifyPass), Box::new(DseAdcePass)]
             };
             pipe.add_function_then_cleanup(TinyConstLoopUnrollPass, unroll_cleanup());
             pipe.add_function_then_cleanup(

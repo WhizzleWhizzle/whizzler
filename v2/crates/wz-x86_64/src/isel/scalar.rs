@@ -698,7 +698,14 @@ fn lower_int_binop(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenErro
             _ => unreachable!(),
         }
     };
-    let alu_size = if size == GprSize::B8 && op == AluOp::Imul { GprSize::B32 } else { size };
+    let alu_size = if (size == GprSize::B8 && op == AluOp::Imul)
+        || (matches!(op, AluOp::And | AluOp::Or | AluOp::Xor)
+            && scalar_peep::is_zext_subword_bitwise(ctx, lhs_v, rhs_v, ty))
+    {
+        GprSize::B32
+    } else {
+        size
+    };
     let (lhs_v, rhs_v) = if matches!(inst.op, Opcode::Add | Opcode::Mul | Opcode::And | Opcode::Or | Opcode::Xor)
         && ctx.const_imm32(rhs_v, ty).is_none() && ctx.const_imm32(lhs_v, ty).is_some()
     { (rhs_v, lhs_v) } else { (lhs_v, rhs_v) };
@@ -3112,20 +3119,7 @@ fn producer_already_zero_extended(ctx: &LowerCtx<'_>, v: ValueId, src_ty: TypeId
     let def = ctx.func.insts[meta.def as usize];
     match src_ty {
         TypeId::I1 => matches!(def.op, Opcode::ICmp | Opcode::FCmp | Opcode::ConstZero | Opcode::ConstInt),
-        TypeId::I8 | TypeId::I16 => matches!(
-            def.op,
-            Opcode::Load
-                | Opcode::AtomicLoad
-                | Opcode::ICmp
-                | Opcode::FCmp
-                | Opcode::VecExtractLane
-                | Opcode::VecMovemask
-                | Opcode::Popcnt
-                | Opcode::Clz
-                | Opcode::Ctz
-                | Opcode::ConstInt
-                | Opcode::ConstZero
-        ) || scalar_peep::is_subword_and_const(ctx, def),
+        TypeId::I8 | TypeId::I16 => scalar_peep::is_subword_zero_extended(ctx, v, src_ty, 4),
         TypeId::I32 => matches!(
             def.op,
             Opcode::Load
