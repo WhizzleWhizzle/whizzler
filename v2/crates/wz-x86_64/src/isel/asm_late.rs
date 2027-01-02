@@ -78,7 +78,11 @@ pub(super) fn parse_x86_clobbers(
             continue;
         }
         match norm.as_str() {
-            "cc" | "memory" | "dirflag" | "fpsr" | "flags" => {}
+            "cc" | "memory" | "dirflag" | "fpsr" | "flags" | "mxcsr" | "fpcr"
+            | "mm0" | "mm1" | "mm2" | "mm3" | "mm4" | "mm5" | "mm6" | "mm7"
+            | "st" | "st(0)" | "st(1)" | "st(2)" | "st(3)" | "st(4)" | "st(5)" | "st(6)" | "st(7)"
+            | "st0" | "st1" | "st2" | "st3" | "st4" | "st5" | "st6" | "st7"
+            | "tmm0" | "tmm1" | "tmm2" | "tmm3" | "tmm4" | "tmm5" | "tmm6" | "tmm7" => {}
             "c" | "c-unwind" | "system" | "system-unwind" => {
                 clobber_set = clobber_set.union(call_clobbers_for_target(
                     &ctx.mi.module.target,
@@ -1391,6 +1395,42 @@ ret
         let bytes = compile_x86(X86_64Features::baseline(), &m)
             .expect("naked_asm with Intel leading-displacement memory operands should compile");
         assert!(bytes.len() >= 32);
+    }
+
+    #[test]
+    fn mmx_and_x87_clobbers_compile_cleanly() {
+        let mut m = Module::new(TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap());
+        let fid = m.define_function(
+            "sbpf_mmx_clobber_probe",
+            Signature::new(vec![], vec![], CallingConv::SysV64),
+            None,
+        );
+        {
+            let f = m.defined_func_mut(fid).unwrap();
+            let bb = f.create_block();
+            let mut fb = FunctionBuilder::new(f);
+            fb.switch_to_block(bb);
+            let _ = fb.inline_asm(
+                AsmData {
+                    template: "nop".into(),
+                    operands: vec![],
+                    clobbers: vec![
+                        "mm0".into(),
+                        "mm7".into(),
+                        "st(0)".into(),
+                        "st(7)".into(),
+                        "tmm0".into(),
+                        "mxcsr".into(),
+                    ],
+                    options: AsmOptions::default(),
+                },
+                TypeId::VOID,
+            );
+            fb.ret(&[]);
+        }
+        let bytes = compile_x86(X86_64Features::baseline(), &m)
+            .expect("MMX/x87/AMX inline asm clobbers should compile");
+        assert!(!bytes.is_empty());
     }
 }
 
