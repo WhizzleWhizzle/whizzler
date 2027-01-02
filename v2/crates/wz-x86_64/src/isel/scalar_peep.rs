@@ -12,7 +12,7 @@
 //! - Byte-only same-block `SetCc8` analysis and slot-aware EFLAGS preservation checking.
 
 use wz_ir::{Function, ICmpPred, Inst, InstFlags, Opcode, StackSlot, TypeId, ValueFlags, ValueId};
-use wz_regalloc::{RegClass, VReg};
+use wz_regalloc::{Operand, RegClass, VReg};
 
 use crate::CodegenError;
 use crate::enc::regs::{GprSize, Scale};
@@ -75,6 +75,7 @@ pub(in super::super) fn all_preserve_eflags_with_slots(
         | MKind::MovExtend { .. }
         | MKind::Load { .. }
         | MKind::Store { .. }
+        | MKind::StoreImm { .. }
         | MKind::LeaMem { .. }
         | MKind::LeaSym { .. }
         | MKind::LeaRip { .. }
@@ -482,7 +483,7 @@ pub(super) fn try_lower_clear_lsb_ctz(
 }
 
 /// Returns `true` when `def` is an `I8`/`I16` `Opcode::And` with a constant operand,
-/// which `try_lower_subword_and_imm` always lowers as a 32-bit zero-extending instruction.
+/// which `try_lower_subword_bitwise_imm` always lowers as a 32-bit zero-extending instruction.
 pub(super) fn is_subword_and_const(ctx: &LowerCtx<'_>, def: Inst) -> bool {
     if def.op != Opcode::And {
         return false;
@@ -493,10 +494,13 @@ pub(super) fn is_subword_and_const(ctx: &LowerCtx<'_>, def: Inst) -> bool {
             || ctx.const_int_val(ValueId::new(ops[1])).is_some())
 }
 
-/// Lowers `And(x: i8|i16, const)` at 32-bit width (`and r32, imm` or `movzx r32, r8/r16`) so
-/// bits `8..63` / `16..63` are already zeroed, eliminating trailing `movzx` in UTF-8/URL parsers.
-pub(super) fn try_lower_subword_and_imm(
+/// Lowers `And`/`Or`/`Xor` on `I8`/`I16` with a constant operand at 32-bit width (`and`/`or`/`xor r32, imm`)
+/// using a zero-masked immediate so bits `8..63`/`16..63` stay zeroed (eliminating partial-reg stalls and
+/// trailing `movzx` in UTF-8/URL/HTTP ASCII-folding loops). For `Or`/`Xor`, requires the non-constant operand
+/// to already be zero-extended.
+pub(super) fn try_lower_subword_bitwise_imm(
     ctx: &mut LowerCtx<'_>,
+    op: Opcode,
     lhs_v: ValueId,
     rhs_v: ValueId,
     ty: TypeId,
@@ -515,29 +519,59 @@ pub(super) fn try_lower_subword_and_imm(
         return Ok(false);
     };
     let imm_u = (raw_c as u64) & mask;
-    let sr = ctx.val_reg(src_v)?;
-    if imm_u == 0 {
-        ctx.materialize_const_into(dst, GprSize::B32, 0);
-    } else if imm_u == mask {
-        ctx.vcode.push_inst(
-            MKind::MovExtend {
-                src_size,
-                dst_size: GprSize::B32,
-                signed: false,
-            },
-            &[use_any(sr), def_any(dst)],
-        );
-    } else {
-        ctx.vcode.push_inst(
-            MKind::AluRI {
-                op: AluOp::And,
-                size: GprSize::B32,
-                imm: imm_u as i32,
-            },
-            &[use_any(sr), def_tied(dst, 0)],
-        );
+    match op {
+        Opcode::And => {
+            let sr = ctx.val_reg(src_v)?;
+            if imm_u == 0 {
+                ctx.materialize_const_into(dst, GprSize::B32, 0);
+            } else if imm_u == mask {
+                ctx.vcode.push_inst(
+                    MKind::MovExtend {
+                        src_size,
+                        dst_size: GprSize::B32,
+                        signed: false,
+                    },
+                    &[use_any(sr), def_any(dst)],
+                );
+            } else {
+                ctx.vcode.push_inst(
+                    MKind::AluRI {
+                        op: AluOp::And,
+                        size: GprSize::B32,
+                        imm: imm_u as i32,
+                    },
+                    &[use_any(sr), def_tied(dst, 0)],
+                );
+            }
+            Ok(true)
+        }
+        Opcode::Or | Opcode::Xor => {
+            if !is_subword_zero_extended(ctx, src_v, ty, 3) {
+                return Ok(false);
+            }
+            let sr = ctx.val_reg(src_v)?;
+            if imm_u == 0 {
+                ctx.vcode
+                    .push_inst(MKind::Copy, &[use_any(sr), def_any(dst)]);
+            } else {
+                let alu = if op == Opcode::Or {
+                    AluOp::Or
+                } else {
+                    AluOp::Xor
+                };
+                ctx.vcode.push_inst(
+                    MKind::AluRI {
+                        op: alu,
+                        size: GprSize::B32,
+                        imm: imm_u as i32,
+                    },
+                    &[use_any(sr), def_tied(dst, 0)],
+                );
+            }
+            Ok(true)
+        }
+        _ => Ok(false),
     }
-    Ok(true)
 }
 
 /// Returns `true` if the next non-constant instruction in the current block is an `ICmp`
@@ -724,6 +758,357 @@ pub(super) fn can_elide_trunc_to_copy(
         cur = ctx.func.inst_links[cur.index()].next;
     }
     false
+}
+
+/// Resolves a cross-block `AddrOfSlot` (with up to 4 chained constant `PtrOffset` displacements)
+/// into `(slot, disp)` when the slot has `align <= 16`, the function has no dynamic allocas,
+/// and the accumulated byte offset stays within `±16 MiB` so frame-offset addition cannot overflow.
+pub(in super::super) fn resolve_slot_offset(ctx: &LowerCtx<'_>, mut ptr: ValueId) -> Option<(u32, i32)> {
+    if ctx.has_dynamic_alloca {
+        return None;
+    }
+    const MAX_FOLDED_SLOT_DISP: i32 = 16 * 1024 * 1024;
+    let mut total_disp: i32 = 0;
+    for _ in 0..5 {
+        let def = def_inst_of(ctx.func, ptr)?;
+        match def.op {
+            Opcode::AddrOfSlot => {
+                let slot = ctx.func.inst_raw_operands(&def)[0];
+                if ctx
+                    .func
+                    .slots
+                    .get(slot as usize)
+                    .is_none_or(|s| s.align <= 16)
+                {
+                    return Some((slot, total_disp));
+                }
+                return None;
+            }
+            Opcode::PtrOffset => {
+                let ops = ctx.func.inst_raw_operands(&def);
+                let off_v = ValueId::new(ops[1]);
+                let disp = ctx.const_imm32(off_v, ctx.val_ty(off_v))?;
+                total_disp = total_disp.checked_add(disp)?;
+                if !(-MAX_FOLDED_SLOT_DISP..=MAX_FOLDED_SLOT_DISP).contains(&total_disp) {
+                    return None;
+                }
+                ptr = ValueId::new(ops[0]);
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Resolves a direct RIP-relative non-TLS data global (plus optional constant `PtrOffset` chain)
+/// into `(SymRef, SymReloc::PcRel, addend)` for `VAddr::RipSym` folding across blocks.
+pub(in super::super) fn resolve_rip_sym_offset(
+    ctx: &LowerCtx<'_>,
+    mut ptr: ValueId,
+) -> Option<(crate::enc::regs::SymRef, crate::enc::regs::SymReloc, i64)> {
+    const MAX_RIP_ADDEND: i64 = 1 << 30;
+    let mut total: i64 = 0;
+    for _ in 0..4 {
+        let def = def_inst_of(ctx.func, ptr)?;
+        match def.op {
+            Opcode::AddrOfGlobal => {
+                if def.flags.contains(InstFlags::GLOBAL_IS_FUNC)
+                    || super::super::tls::is_tls_addr_of_global(ctx, def)
+                {
+                    return None;
+                }
+                let raw_id = *ctx.func.inst_raw_operands(&def).first()?;
+                let (sym, reloc) =
+                    super::super::tls::global_sym_and_reloc(ctx.mi, raw_id, false).ok()?;
+                if reloc != crate::enc::regs::SymReloc::PcRel {
+                    return None;
+                }
+                return Some((sym, reloc, total));
+            }
+            Opcode::PtrOffset => {
+                let ops = ctx.func.inst_raw_operands(&def);
+                let off_v = ValueId::new(ops[1]);
+                let disp = i64::from(ctx.const_imm32(off_v, ctx.val_ty(off_v))?);
+                total = total.checked_add(disp)?;
+                if !(-MAX_RIP_ADDEND..=MAX_RIP_ADDEND).contains(&total) {
+                    return None;
+                }
+                ptr = ValueId::new(ops[0]);
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Returns `true` when every function-wide use of `base` (`PtrOffset(inner_base, inner_off)`)
+/// is a foldable memory or constant-offset `PtrOffset` address in the current block, so folding
+/// `PtrOffset(base, disp)` into `[inner_base + inner_off + disp]` lets VCode DCE delete `base`.
+fn all_uses_foldable_addr_in_block(ctx: &LowerCtx<'_>, base: ValueId) -> bool {
+    let total = ctx.total_uses.get(base.index()).copied().unwrap_or(0);
+    if total == 0 || total > 16 {
+        return false;
+    }
+    let Some(meta) = ctx.func.value_meta(base) else {
+        return false;
+    };
+    if meta.def == u32::MAX {
+        return false;
+    }
+    let raw = base.raw();
+    let mut seen = 0u32;
+    let mut cur = ctx.func.inst_links[meta.def as usize].next;
+    for _ in 0..96 {
+        if cur.is_invalid() {
+            break;
+        }
+        let u = ctx.func.insts[cur.index()];
+        let uops = ctx.func.inst_raw_operands(&u);
+        let occ = uops.iter().filter(|&&w| w == raw).count() as u32;
+        if occ > 0 {
+            let foldable = match u.op {
+                Opcode::Load | Opcode::AtomicLoad => occ == 1 && uops.first() == Some(&raw),
+                Opcode::Store | Opcode::AtomicStore => occ == 1 && uops.first() == Some(&raw),
+                Opcode::PtrOffset => {
+                    occ == 1
+                        && uops.len() >= 2
+                        && uops[0] == raw
+                        && ctx
+                            .const_imm32(ValueId::new(uops[1]), ctx.val_ty(ValueId::new(uops[1])))
+                            .is_some()
+                }
+                _ => false,
+            };
+            if !foldable {
+                return false;
+            }
+            seen += occ;
+            if seen == total {
+                return true;
+            }
+        }
+        cur = ctx.func.inst_links[cur.index()].next;
+    }
+    seen == total
+}
+
+/// Folds `PtrOffset(PtrOffset(inner_base, inner_off: I64), disp)` into `VAddr::BaseIndexDisp`
+/// (scaled power-of-2 index, odd-factor `{3,5,9}*2^k` index, or unscaled `Scale::S1` index
+/// when `base`'s uses are all foldable addresses in the current block).
+pub(in super::super) fn try_fold_inner_ptr_offset_addr(
+    ctx: &mut LowerCtx<'_>,
+    base: ValueId,
+    inner_base: ValueId,
+    inner_off: ValueId,
+    disp: i32,
+    def_bb: wz_ir::BlockId,
+) -> Result<Option<(VAddr, Vec<Operand>)>, CodegenError> {
+    if ctx.val_ty(inner_off) != TypeId::I64 {
+        return Ok(None);
+    }
+    if let Some((raw_idx, scale)) = ctx.match_scaled_index_in_block(inner_off, def_bb) {
+        let (idx_v, extra) =
+            super::scalar_w3a::peel_scaled_index_disp(ctx, raw_idx, scale, def_bb);
+        let (idx_v, total_disp) = match disp.checked_add(extra) {
+            Some(td) => (idx_v, td),
+            None => (raw_idx, disp),
+        };
+        let base_r = ctx.val_reg(inner_base)?;
+        let idx_r = ctx.val_reg(idx_v)?;
+        return Ok(Some((
+            VAddr::BaseIndexDisp {
+                base_op: 0,
+                index_op: 1,
+                scale,
+                disp: total_disp,
+                seg: None,
+            },
+            vec![use_any(base_r), use_any(idx_r)],
+        )));
+    }
+    if let Some(mdef) = ctx.same_block_def(inner_off)
+        && mdef.op == Opcode::Mul
+    {
+        let mops = ctx.func.inst_raw_operands(&mdef);
+        let mlhs = ValueId::new(mops[0]);
+        let mrhs = ValueId::new(mops[1]);
+        let pair = ctx
+            .const_int_val(mrhs)
+            .map(|c| (mlhs, c))
+            .or_else(|| ctx.const_int_val(mlhs).map(|c| (mrhs, c)));
+        if let Some((idx_v, k)) = pair
+            && k > 0
+        {
+            let tz = k.trailing_zeros();
+            let factor = k >> tz;
+            if matches!(tz, 1..=3)
+                && let Some((f_u8, f_scale)) = match factor {
+                    3 => Some((3u8, Scale::S2)),
+                    5 => Some((5u8, Scale::S4)),
+                    9 => Some((9u8, Scale::S8)),
+                    _ => None,
+                }
+            {
+                let sib_scale = match tz {
+                    1 => Scale::S2,
+                    2 => Scale::S4,
+                    _ => Scale::S8,
+                };
+                let scaled_r = get_or_emit_scaled_mul(ctx, idx_v, f_u8, f_scale)?;
+                let base_r = ctx.val_reg(inner_base)?;
+                return Ok(Some((
+                    VAddr::BaseIndexDisp {
+                        base_op: 0,
+                        index_op: 1,
+                        scale: sib_scale,
+                        disp,
+                        seg: None,
+                    },
+                    vec![use_any(base_r), use_any(scaled_r)],
+                )));
+            }
+        }
+    }
+    if all_uses_foldable_addr_in_block(ctx, base) {
+        let (idx_v, extra) =
+            super::scalar_w3a::peel_scaled_index_disp(ctx, inner_off, Scale::S1, def_bb);
+        let (idx_v, total_disp) = match disp.checked_add(extra) {
+            Some(td) => (idx_v, td),
+            None => (inner_off, disp),
+        };
+        let base_r = ctx.val_reg(inner_base)?;
+        let idx_r = ctx.val_reg(idx_v)?;
+        return Ok(Some((
+            VAddr::BaseIndexDisp {
+                base_op: 0,
+                index_op: 1,
+                scale: Scale::S1,
+                disp: total_disp,
+                seg: None,
+            },
+            vec![use_any(base_r), use_any(idx_r)],
+        )));
+    }
+    Ok(None)
+}
+
+/// Lowers `Store(addr, const_int)` directly to `MKind::StoreImm` (`mov [mem], imm`) when the
+/// immediate fits in a sign-extended `imm32` and won't bloat repeated zero-init chains.
+pub(super) fn try_lower_store_imm(
+    ctx: &mut LowerCtx<'_>,
+    val_v: ValueId,
+    ty: TypeId,
+    addr: VAddr,
+    addr_ops: &[Operand],
+) -> bool {
+    let size = match ty {
+        TypeId::I1 | TypeId::I8 => GprSize::B8,
+        TypeId::I16 => GprSize::B16,
+        TypeId::I32 => GprSize::B32,
+        TypeId::I64 | TypeId::PTR => GprSize::B64,
+        _ => return false,
+    };
+    let Some(imm) = ctx.const_imm32(val_v, ty) else {
+        return false;
+    };
+    let uses = ctx.total_uses.get(val_v.index()).copied().unwrap_or(0);
+    // Byte immediate stores (`mov byte [m], imm`, 3-4B) always beat `xor/mov reg + store`.
+    // For wider zero stores, avoid bloating adjacent memset-like store chains (3+ stores of the
+    // same constant within a bounded window in the current block share one `xor r, r` register).
+    if size != GprSize::B8 && uses > 2 {
+        let raw = val_v.raw();
+        let mut nearby_stores = 0u32;
+        let mut cur = ctx.func.blocks[ctx.cur_ir_bb.index()].first_inst;
+        for _ in 0..48 {
+            if cur.is_invalid() {
+                break;
+            }
+            let u = ctx.func.insts[cur.index()];
+            if u.op == Opcode::Store {
+                let uops = ctx.func.inst_raw_operands(&u);
+                if uops.len() >= 2 && uops[1] == raw {
+                    nearby_stores += 1;
+                    if (imm == 0 && nearby_stores >= 3) || (imm != 0 && nearby_stores >= 4) {
+                        return false;
+                    }
+                }
+            }
+            cur = ctx.func.inst_links[cur.index()].next;
+        }
+    }
+    ctx.vcode
+        .push_inst(MKind::StoreImm { size, addr, imm }, addr_ops);
+    true
+}
+
+/// Returns `true` if `v` (`I8` or `I16`) is already zero-extended in its 32/64-bit register
+/// (recursing up to `depth` through reg-reg `And`/`Or`/`Xor` that we promote to 32-bit).
+pub(super) fn is_subword_zero_extended(
+    ctx: &LowerCtx<'_>,
+    v: ValueId,
+    ty: TypeId,
+    depth: u8,
+) -> bool {
+    if !matches!(ty, TypeId::I8 | TypeId::I16) {
+        return false;
+    }
+    let Some(def) = def_inst_of(ctx.func, v) else {
+        return false;
+    };
+    if matches!(
+        def.op,
+        Opcode::Load
+            | Opcode::AtomicLoad
+            | Opcode::ICmp
+            | Opcode::FCmp
+            | Opcode::VecExtractLane
+            | Opcode::VecMovemask
+            | Opcode::Popcnt
+            | Opcode::Clz
+            | Opcode::Ctz
+            | Opcode::ConstInt
+            | Opcode::ConstZero
+    ) || is_subword_and_const(ctx, def)
+    {
+        return true;
+    }
+    if depth > 0 && matches!(def.op, Opcode::And | Opcode::Or | Opcode::Xor) {
+        let ops = ctx.func.inst_raw_operands(&def);
+        if ops.len() >= 2 {
+            let (a, b) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+            let a_const = ctx.const_int_val(a).is_some();
+            let b_const = ctx.const_int_val(b).is_some();
+            if !a_const && !b_const {
+                if is_subword_zero_extended(ctx, a, ty, depth - 1)
+                    && is_subword_zero_extended(ctx, b, ty, depth - 1)
+                {
+                    return true;
+                }
+            } else if matches!(def.op, Opcode::Or | Opcode::Xor) && (a_const ^ b_const) {
+                let src = if a_const { b } else { a };
+                if is_subword_zero_extended(ctx, src, ty, depth - 1) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` when reg-reg `And`/`Or`/`Xor` on `I8`/`I16` has both operands already
+/// zero-extended, so emitting 32-bit `and`/`or`/`xor r32, r32` drops the `0x66`/byte prefix,
+/// avoids partial-register stalls, and preserves zero-extension in bits 8..63 / 16..63.
+pub(super) fn is_zext_subword_bitwise(
+    ctx: &LowerCtx<'_>,
+    lhs_v: ValueId,
+    rhs_v: ValueId,
+    ty: TypeId,
+) -> bool {
+    matches!(ty, TypeId::I8 | TypeId::I16)
+        && ctx.const_int_val(lhs_v).is_none()
+        && ctx.const_int_val(rhs_v).is_none()
+        && is_subword_zero_extended(ctx, lhs_v, ty, 3)
+        && is_subword_zero_extended(ctx, rhs_v, ty, 3)
 }
 
 #[cfg(test)]

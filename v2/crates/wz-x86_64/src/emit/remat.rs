@@ -332,6 +332,27 @@ impl LeaRematTracker {
     }
 }
 
+/// Applies all register-allocator edits placed at one program point, optionally skipping
+/// `skip_idx` (when a non-`EdgeIn` `Edit::Move` was fused into a 3-operand `lea`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_edits_skip(
+    asm: &mut Assembler,
+    vcode: &VCode,
+    edits: &[PlacedEdit],
+    skip_idx: Option<usize>,
+    frame: &FrameLayout,
+    cfg: &EmitConfig,
+    mut tracker: Option<&mut LeaRematTracker>,
+    can_clobber_eflags: bool,
+) -> Result<(), CodegenError> {
+    if let Some(k) = skip_idx {
+        emit_edits(asm, vcode, &edits[..k], frame, cfg, tracker.as_deref_mut(), can_clobber_eflags)?;
+        emit_edits(asm, vcode, &edits[k + 1..], frame, cfg, tracker, can_clobber_eflags)
+    } else {
+        emit_edits(asm, vcode, edits, frame, cfg, tracker, can_clobber_eflags)
+    }
+}
+
 /// Applies all register-allocator edits placed at one program point.
 pub(super) fn emit_edits(
     asm: &mut Assembler,
@@ -768,6 +789,143 @@ fn emit_remat(
         }
     }
     Ok(())
+}
+
+/// Matches a non-`EdgeIn` `Edit::Move { from, to }` in `use_edits` (scanning backwards while
+/// subsequent edits neither read `to` nor write `from`/`to`) feeding a flag-dead 2-address tied
+/// `AluRI` (`Add`/`Sub`/`Shl 1..=3`) or `AluRR(Add)` (`B32`/`B64`), returning
+/// `(skip_idx, size, dst, mem)` so the emitter skips that move and emits one 3-operand `lea`.
+pub(super) fn match_fused_use_move_lea(
+    vcode: &VCode,
+    alloc: &AllocOutput,
+    inst_idx: u32,
+    blk_end: u32,
+    use_edits: &[PlacedEdit],
+    is_blk_start: bool,
+) -> Option<(usize, GprSize, Gpr, Mem)> {
+    if use_edits.is_empty() || !eflags_dead_from(vcode, inst_idx + 1, blk_end) {
+        return None;
+    }
+    let inst_id = Inst(inst_idx);
+    let allocs = alloc.inst_allocs(inst_id);
+    let to_p = match vcode.insts[inst_idx as usize].kind {
+        MKind::AluRI {
+            op: AluOp::Add | AluOp::Sub | AluOp::Shl,
+            size,
+            ..
+        } if matches!(size, GprSize::B32 | GprSize::B64)
+            && allocs.len() >= 2
+            && allocs[0] == allocs[1] =>
+        {
+            allocs[0]
+        }
+        MKind::AluRR {
+            op: AluOp::Add,
+            size,
+        } if matches!(size, GprSize::B32 | GprSize::B64)
+            && allocs.len() >= 3
+            && allocs[0] == allocs[2]
+            && allocs[1] != allocs[0] =>
+        {
+            allocs[0]
+        }
+        _ => return None,
+    };
+    let dst = gpr_of(to_p)?;
+    let mut matched_move = None;
+    for edit_idx in (0..use_edits.len()).rev() {
+        let pe = &use_edits[edit_idx];
+        if is_blk_start && pe.phase() == wz_regalloc::EditPhase::EdgeIn {
+            break;
+        }
+        if let Edit::Move {
+            from: from_p,
+            to,
+            class: RegClass::Gpr64,
+        } = pe.edit
+            && to == to_p
+            && from_p != to_p
+        {
+            let later_safe = use_edits[edit_idx + 1..].iter().all(|later| match later.edit {
+                Edit::Move { from, to, .. } => from != to_p && to != to_p && to != from_p,
+                Edit::Spill { src, .. } => src != to_p,
+                Edit::Reload { dst, .. } | Edit::Remat { dst, .. } => dst != to_p && dst != from_p,
+            });
+            if later_safe {
+                matched_move = Some((edit_idx, gpr_of(from_p)?));
+            }
+            break;
+        }
+        // Stop scanning if an intervening edit reads or writes `to_p`.
+        let touches_to = match pe.edit {
+            Edit::Move { from, to, .. } => from == to_p || to == to_p,
+            Edit::Spill { src, .. } => src == to_p,
+            Edit::Reload { dst, .. } | Edit::Remat { dst, .. } => dst == to_p,
+        };
+        if touches_to {
+            break;
+        }
+    }
+    let (skip_idx, orig_src) = matched_move?;
+    match vcode.insts[inst_idx as usize].kind {
+        MKind::AluRI { op, size, imm } => {
+            let mem = match op {
+                AluOp::Add => Mem::base(orig_src, imm),
+                AluOp::Sub => Mem::base(orig_src, imm.checked_neg()?),
+                AluOp::Shl if orig_src != Gpr::Rsp => match imm {
+                    1 => Mem::BaseIndex {
+                        base: orig_src,
+                        index: orig_src,
+                        scale: Scale::S1,
+                        disp: 0,
+                        seg: None,
+                    },
+                    2 => Mem::IndexDisp {
+                        index: orig_src,
+                        scale: Scale::S4,
+                        disp: 0,
+                        seg: None,
+                    },
+                    3 => Mem::IndexDisp {
+                        index: orig_src,
+                        scale: Scale::S8,
+                        disp: 0,
+                        seg: None,
+                    },
+                    _ => return None,
+                },
+                _ => return None,
+            };
+            Some((skip_idx, size, dst, mem))
+        }
+        MKind::AluRR {
+            op: AluOp::Add,
+            size,
+        } => {
+            let rhs = gpr_of(allocs[1])?;
+            let (base, index) = if rhs == Gpr::Rsp {
+                if orig_src == Gpr::Rsp {
+                    return None;
+                }
+                (rhs, orig_src)
+            } else {
+                (orig_src, rhs)
+            };
+            Some((
+                skip_idx,
+                size,
+                dst,
+                Mem::BaseIndex {
+                    base,
+                    index,
+                    scale: Scale::S1,
+                    disp: 0,
+                    seg: None,
+                },
+            ))
+        }
+        _ => None,
+    }
 }
 
 /// Emits a non-coalesced (`dst != src`) flag-dead `Add`/`Sub`/`Shl 1..=3` `AluRI` as a single

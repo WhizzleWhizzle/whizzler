@@ -40,7 +40,7 @@ fn int_gpr_size(ty: TypeId) -> Option<GprSize> {
         TypeId::I8 => Some(GprSize::B8),
         TypeId::I16 => Some(GprSize::B16),
         TypeId::I32 => Some(GprSize::B32),
-        TypeId::I64 => Some(GprSize::B64),
+        TypeId::I64 | TypeId::PTR => Some(GprSize::B64),
         _ => None,
     }
 }
@@ -51,29 +51,139 @@ fn fit_alu_mem_imm(ty: TypeId, raw: u128) -> Option<i32> {
         TypeId::I8 => Some(i32::from(raw as u8 as i8)),
         TypeId::I16 => Some(i32::from(raw as u16 as i16)),
         TypeId::I32 => Some(raw as u32 as i32),
-        TypeId::I64 => i32::try_from(raw as u64 as i64).ok(),
+        TypeId::I64 | TypeId::PTR => i32::try_from(raw as u64 as i64).ok(),
         _ => None,
     }
 }
 
-/// Attempts to fold a single-use non-volatile scalar `Load` (`inst`) paired with the
-/// next non-constant instruction (`next_inst` at `next_pos`) and a matching `Store`
-/// into a single `IncMem` / `BitMem` / `AluMem` instruction.
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum PtrBase {
+    Slot(u32),
+    Val(ValueId),
+}
+
+/// Peels constant `PtrOffset` displacements down to a canonical `(PtrBase, disp)` for
+/// sound intra-block non-aliasing checks between a folded RMW load and an intervening store.
+fn peel_const_ptr_base(ctx: &LowerCtx<'_>, mut ptr: ValueId) -> (PtrBase, i64) {
+    let mut disp = 0i64;
+    for _ in 0..4 {
+        let def_idx = ctx.func.values[ptr.index()].def;
+        if def_idx == u32::MAX {
+            return (PtrBase::Val(ptr), disp);
+        }
+        let def = ctx.func.insts[def_idx as usize];
+        match def.op {
+            Opcode::AddrOfSlot => return (PtrBase::Slot(u32::from(def.aux)), disp),
+            Opcode::PtrOffset => {
+                let ops = ctx.func.inst_raw_operands(&def);
+                let off_v = ValueId::new(ops[1]);
+                let Some(d) = ctx.const_imm32(off_v, ctx.val_ty(off_v)) else {
+                    return (PtrBase::Val(ptr), disp);
+                };
+                let Some(next) = disp.checked_add(i64::from(d)) else {
+                    return (PtrBase::Val(ptr), disp);
+                };
+                disp = next;
+                ptr = ValueId::new(ops[0]);
+            }
+            _ => return (PtrBase::Val(ptr), disp),
+        }
+    }
+    (PtrBase::Val(ptr), disp)
+}
+
+/// Returns `true` when `store_inst` provably cannot alias `[load_ptr .. load_ptr + load_bytes)`.
+fn store_disjoint_from_load(
+    ctx: &LowerCtx<'_>,
+    load_ptr: ValueId,
+    load_bytes: i64,
+    store_inst: Inst,
+) -> bool {
+    if store_inst.flags.contains(wz_ir::InstFlags::VOLATILE) {
+        return false;
+    }
+    let sops = ctx.func.inst_raw_operands(&store_inst);
+    if sops.len() < 2 {
+        return false;
+    }
+    let Some(store_bytes) = ctx.val_ty(ValueId::new(sops[1])).byte_size(8) else {
+        return false;
+    };
+    let (lb, ld) = peel_const_ptr_base(ctx, load_ptr);
+    let (sb, sd) = peel_const_ptr_base(ctx, ValueId::new(sops[0]));
+    match (lb, sb) {
+        (PtrBase::Slot(a), PtrBase::Slot(b)) if a != b => true,
+        (a, b) if a == b => {
+            let Some(l_end) = ld.checked_add(load_bytes) else {
+                return false;
+            };
+            let Some(s_end) = sd.checked_add(i64::from(store_bytes)) else {
+                return false;
+            };
+            l_end <= sd || s_end <= ld
+        }
+        _ => false,
+    }
+}
+
+/// Returns `true` when `mid` can safely execute before a sunk non-volatile `Load(load_ptr)`.
+fn can_sink_load_past(
+    ctx: &LowerCtx<'_>,
+    mid: Inst,
+    load_ptr: ValueId,
+    load_bytes: i64,
+) -> bool {
+    if is_pure_const_op(mid.op) || super::scalar::scalar_w3a::is_pure_non_mem_mid_op(ctx, mid) {
+        return true;
+    }
+    match mid.op {
+        Opcode::Load => !mid.flags.contains(wz_ir::InstFlags::VOLATILE),
+        Opcode::Store => store_disjoint_from_load(ctx, load_ptr, load_bytes, mid),
+        _ => false,
+    }
+}
+
+/// Attempts to fold a single-use non-volatile scalar `Load` (`inst` at `load_pos`) paired
+/// with a single-use scalar integer ALU or `PtrOffset` and a matching non-volatile `Store`
+/// in the same block (allowing bounded intervening pure ops, non-volatile loads, and
+/// provably-disjoint stores) into one `IncMem` / `BitMem` / `AluMem` instruction.
 /// Returns `true` if folded (recording the load in `ctx.folded_rmw_loads` and the ALU
 /// result in `ctx.folded_rmw_mems`).
 pub(super) fn try_fold_rmw_mem(
     ctx: &mut LowerCtx<'_>,
     inst: Inst,
     inst_ids: &[InstId],
-    next_pos: usize,
+    load_pos: usize,
     term_idx: usize,
 ) -> bool {
-    let next_inst = ctx.func.insts[inst_ids[next_pos].index()];
+    const MAX_SCAN: usize = 12;
     let ty = ctx.result_ty(inst);
-    if int_gpr_size(ty).is_none() || !next_inst.result.is_valid() {
+    let Some(gpr_sz) = int_gpr_size(ty) else {
         return false;
+    };
+    let load_bytes = i64::from(gpr_sz.bytes());
+    let load_ptr_raw = ctx.func.inst_raw_operands(&inst)[0];
+    let load_ptr = ValueId::new(load_ptr_raw);
+
+    // 1. Scan forward from `load_pos + 1` to locate the sole ALU/`PtrOffset` consumer of `inst`.
+    let alu_limit = (load_pos + 1 + MAX_SCAN).min(term_idx);
+    let mut alu_pos = None;
+    for (p, &iid) in inst_ids.iter().enumerate().take(alu_limit).skip(load_pos + 1) {
+        let cand = ctx.func.insts[iid.index()];
+        let cops = ctx.func.inst_raw_operands(&cand);
+        if cops.contains(&inst.result.raw()) {
+            alu_pos = Some(p);
+            break;
+        }
+        if !can_sink_load_past(ctx, cand, load_ptr, load_bytes) {
+            return false;
+        }
     }
-    if ctx.total_uses[next_inst.result.index()] != 1 {
+    let Some(alu_pos) = alu_pos else {
+        return false;
+    };
+    let next_inst = ctx.func.insts[inst_ids[alu_pos].index()];
+    if !next_inst.result.is_valid() || ctx.total_uses[next_inst.result.index()] != 1 {
         return false;
     }
     let alu_op = match next_inst.op {
@@ -82,25 +192,9 @@ pub(super) fn try_fold_rmw_mem(
         Opcode::And => AluOp::And,
         Opcode::Or => AluOp::Or,
         Opcode::Xor => AluOp::Xor,
+        Opcode::PtrOffset if ty == TypeId::PTR => AluOp::Add,
         _ => return false,
     };
-
-    let mut store_pos = next_pos + 1;
-    while store_pos < term_idx && is_pure_const_op(ctx.func.insts[inst_ids[store_pos].index()].op) {
-        store_pos += 1;
-    }
-    if store_pos >= term_idx {
-        return false;
-    }
-    let store = ctx.func.insts[inst_ids[store_pos].index()];
-    if store.op != Opcode::Store || store.flags.contains(wz_ir::InstFlags::VOLATILE) {
-        return false;
-    }
-    let load_ptr = ctx.func.inst_raw_operands(&inst)[0];
-    let store_ops = ctx.func.inst_raw_operands(&store);
-    if store_ops.len() < 2 || store_ops[0] != load_ptr || store_ops[1] != next_inst.result.raw() {
-        return false;
-    }
 
     let bops = ctx.func.inst_raw_operands(&next_inst);
     if bops.len() < 2 {
@@ -108,7 +202,9 @@ pub(super) fn try_fold_rmw_mem(
     }
     let rhs_v = if bops[0] == inst.result.raw() {
         ValueId::new(bops[1])
-    } else if bops[1] == inst.result.raw() && next_inst.op != Opcode::Sub {
+    } else if bops[1] == inst.result.raw()
+        && !matches!(next_inst.op, Opcode::Sub | Opcode::PtrOffset)
+    {
         ValueId::new(bops[0])
     } else {
         return false;
@@ -116,14 +212,41 @@ pub(super) fn try_fold_rmw_mem(
     if rhs_v == inst.result {
         return false;
     }
+    if next_inst.op == Opcode::PtrOffset
+        && ctx.val_ty(rhs_v) != TypeId::I64
+        && ctx.const_imm32(rhs_v, ctx.val_ty(rhs_v)).is_none()
+    {
+        return false;
+    }
+
+    // 2. Scan forward from `alu_pos + 1` to locate the sole matching non-volatile `Store`.
+    let store_limit = (alu_pos + 1 + MAX_SCAN).min(term_idx);
+    let mut store_pos = None;
+    for (p, &iid) in inst_ids.iter().enumerate().take(store_limit).skip(alu_pos + 1) {
+        let cand = ctx.func.insts[iid.index()];
+        if cand.op == Opcode::Store {
+            let sops = ctx.func.inst_raw_operands(&cand);
+            if sops.len() >= 2 && sops[1] == next_inst.result.raw() {
+                if !cand.flags.contains(wz_ir::InstFlags::VOLATILE) && sops[0] == load_ptr_raw {
+                    store_pos = Some(p);
+                }
+                break;
+            }
+        }
+        if !can_sink_load_past(ctx, cand, load_ptr, load_bytes) {
+            return false;
+        }
+    }
+    if store_pos.is_none() {
+        return false;
+    }
 
     let const_rhs = ctx.const_int_val(rhs_v);
 
-    // 1. `inc [addr]` (`add [addr], 1` on i32/i64).
-    if next_inst.op == Opcode::Add
+    // 1. `inc [addr]` (`add [addr], 1` on i32/i64/ptr).
+    if matches!(next_inst.op, Opcode::Add | Opcode::PtrOffset)
         && next_inst.flags == wz_ir::InstFlags::NONE
-        && matches!(ty, TypeId::I32 | TypeId::I64)
-        && store_pos == next_pos + 1
+        && matches!(ty, TypeId::I32 | TypeId::I64 | TypeId::PTR)
         && const_rhs == Some(1)
     {
         ctx.folded_rmw_loads.insert(inst.result);
@@ -199,6 +322,7 @@ pub(super) fn try_lower_folded_rmw_store(
     let Some(&folded) = ctx.folded_rmw_mems.get(&val_v) else {
         return Ok(false);
     };
+    ctx.flush_carry_before_clobber();
     let size = int_gpr_size(ty).ok_or_else(|| {
         CodegenError::new(format!("wz-x86_64: unsupported RMW memory type {ty:?}"))
     })?;

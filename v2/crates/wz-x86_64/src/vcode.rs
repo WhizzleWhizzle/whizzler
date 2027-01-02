@@ -738,6 +738,8 @@ pub enum MKind {
     },
     /// Scalar integer store (`mov [addr], r`).
     Store { size: GprSize, addr: VAddr },
+    /// Scalar immediate store (`mov [addr], imm32`, sign-extended for `B64`).
+    StoreImm { size: GprSize, addr: VAddr, imm: i32 },
     /// Ordinary (unlocked) load, wrapping increment and store at one address.
     IncMem { size: GprSize, addr: VAddr },
     /// Ordinary (unlocked) full-width single-bit memory update (`bts`/`btr`/`btc [addr], imm`).
@@ -1179,6 +1181,7 @@ impl MKind {
             | MKind::CmpMemReg { addr, .. }
             | MKind::Load { addr, .. }
             | MKind::Store { addr, .. }
+            | MKind::StoreImm { addr, .. }
             | MKind::IncMem { addr, .. }
             | MKind::BitMem { addr, .. }
             | MKind::AluMem { addr, .. }
@@ -1591,6 +1594,7 @@ fn is_flag_preserving_pure_x86(kind: &MKind, slots: &[wz_ir::StackSlot]) -> bool
     if matches!(
         kind,
         MKind::MovImm { .. } | MKind::MovExtend { .. } | MKind::Copy | MKind::SetCc { .. } | MKind::SetCc8 { .. }
+            | MKind::Load { addr: VAddr::InArg { .. }, .. } | MKind::VecLoad { addr: VAddr::InArg { .. }, .. }
     ) {
         return true;
     }

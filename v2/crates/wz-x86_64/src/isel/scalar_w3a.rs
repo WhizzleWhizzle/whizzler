@@ -391,6 +391,7 @@ pub(super) fn lower_atomic_rmw(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(),
 
 pub(super) fn lower_atomic_cmpxchg(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> {
     ctx.flush_carry_before_clobber();
+    ctx.live_select_flags = None; ctx.live_overflow_flags = None;
     let ops = ctx.func.inst_raw_operands(&inst);
     let ptr = ValueId::new(ops[0]);
     let expected_v = ValueId::new(ops[1]);
@@ -444,7 +445,7 @@ pub(super) fn lower_atomic_cmpxchg(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result
             return Ok(());
         }
         require_cx16(ctx)?;
-        let base = ctx.val_reg(ptr)?;
+        let (addr, mut mops) = ctx.lower_addr(ptr)?;
         let (exp_lo, exp_hi) = ctx.val_pair(expected_v)?;
         let (des_lo, des_hi) = ctx.val_pair(desired_v)?;
         let (old_lo, old_hi, ok_dst) = ctx.val_triple(inst.result)?;
@@ -462,25 +463,18 @@ pub(super) fn lower_atomic_cmpxchg(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result
             .push_inst(MKind::Copy, &[use_any(des_lo), def_any(b_v)]);
         ctx.vcode
             .push_inst(MKind::Copy, &[use_any(des_hi), def_any(c_v)]);
-        let addr = VAddr::BaseDisp {
-            base_op: 0,
-            disp: 0,
-            seg: None,
-        };
-        ctx.vcode.push_inst(
-            MKind::LockCmpXchg16B { addr },
-            &[
-                use_any(base),
-                use_fixed(a_v, preg_gpr(Gpr::Rax)),
-                use_fixed(d_v, preg_gpr(Gpr::Rdx)),
-                use_fixed(b_v, preg_gpr(Gpr::Rbx)),
-                use_fixed(c_v, preg_gpr(Gpr::Rcx)),
-                def_fixed(old_lo, preg_gpr(Gpr::Rax)),
-                def_fixed(old_hi, preg_gpr(Gpr::Rdx)),
-            ],
-        );
+        mops.extend_from_slice(&[
+            use_fixed(a_v, preg_gpr(Gpr::Rax)),
+            use_fixed(d_v, preg_gpr(Gpr::Rdx)),
+            use_fixed(b_v, preg_gpr(Gpr::Rbx)),
+            use_fixed(c_v, preg_gpr(Gpr::Rcx)),
+            def_fixed(old_lo, preg_gpr(Gpr::Rax)),
+            def_fixed(old_hi, preg_gpr(Gpr::Rdx)),
+        ]);
+        ctx.vcode.push_inst(MKind::LockCmpXchg16B { addr }, &mops);
         ctx.vcode
             .push_inst(MKind::SetCc { cc: Cc::E }, &[def_any(ok_dst)]);
+        ctx.live_overflow_flags = Some((inst.result, Cc::E));
         return Ok(());
     }
     let success = AtomicOrder::from_u8((inst.aux & 0xFF) as u8).unwrap_or(AtomicOrder::SeqCst);
@@ -488,15 +482,15 @@ pub(super) fn lower_atomic_cmpxchg(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result
     let weak = inst.flags.contains(InstFlags::WEAK);
     let size = int_gpr_size(ty)?;
 
-    let base = ctx.val_reg(ptr)?;
+    let (addr, mut mops) = ctx.lower_addr(ptr)?;
     let expected = ctx.val_reg(expected_v)?;
     let desired = ctx.val_reg(desired_v)?;
     let (old_dst, ok_dst) = ctx.val_pair(inst.result)?;
-    let addr = VAddr::BaseDisp {
-        base_op: 0,
-        disp: 0,
-        seg: None,
-    };
+    mops.extend_from_slice(&[
+        use_fixed(expected, preg_gpr(Gpr::Rax)),
+        use_any(desired),
+        def_fixed(old_dst, preg_gpr(Gpr::Rax)),
+    ]);
 
     ctx.vcode.push_inst(
         MKind::LockCmpXchg {
@@ -506,15 +500,11 @@ pub(super) fn lower_atomic_cmpxchg(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result
             weak,
             addr,
         },
-        &[
-            use_any(base),
-            use_fixed(expected, preg_gpr(Gpr::Rax)),
-            use_any(desired),
-            def_fixed(old_dst, preg_gpr(Gpr::Rax)),
-        ],
+        &mops,
     );
     ctx.vcode
         .push_inst(MKind::SetCc { cc: Cc::E }, &[def_any(ok_dst)]);
+    ctx.live_overflow_flags = Some((inst.result, Cc::E));
     Ok(())
 }
 

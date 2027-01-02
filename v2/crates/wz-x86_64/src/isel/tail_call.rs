@@ -297,6 +297,7 @@ pub(super) fn can_direct_tail_call(
     ctx: &LowerCtx<'_>,
     sig: &Signature,
     layout: &CallAbiLayout,
+    args: &[ValueId],
 ) -> bool {
     let caller_cc = ctx.func_abi.calling_conv;
     let callee_cc = layout.calling_conv;
@@ -338,16 +339,29 @@ pub(super) fn can_direct_tail_call(
         return false;
     }
 
-    // 5. No callee stack arguments, `byval` arguments, SysV64 variadic `al` count, or
-    //    outgoing shadow space exceeding the caller's incoming argument/home area.
-    let has_stack_or_byval_args = layout.args.iter().any(|a| {
-        a.locs
-            .iter()
-            .any(|l| matches!(l, ArgLoc::Stack(_) | ArgLoc::IndirectStack(_)))
-            || matches!(a.kind, ParamKind::ByVal { .. })
+    // 5. No `byval` arguments, SysV64 variadic `al` count, or outgoing arg area exceeding the
+    //    caller's incoming argument/home area. Stack arguments (`ArgLoc::Stack`) are permitted
+    //    when passed through untouched from the identical incoming caller parameter slot.
+    let stack_args_ok = layout.args.iter().enumerate().all(|(i, a)| {
+        if matches!(a.kind, ParamKind::ByVal { .. }) {
+            return false;
+        }
+        if a.locs.iter().any(|l| matches!(l, ArgLoc::IndirectStack(_))) {
+            return false;
+        }
+        if a.locs.iter().any(|l| matches!(l, ArgLoc::Stack(_))) {
+            return !ctx.func.sig.variadic
+                && !sig.variadic
+                && args.get(i).copied() == ctx.func.params.get(i).copied()
+                && ctx.func.sig.params.get(i) == sig.params.get(i)
+                && ctx.func_abi.params.get(i).is_some_and(|cp| {
+                    cp.locs == a.locs && cp.kind == a.kind && cp.ext == a.ext
+                });
+        }
+        true
     });
     let caller_arg_area = ctx.func_abi.shadow_space_bytes + ctx.func_abi.incoming_stack_bytes;
-    !has_stack_or_byval_args
+    stack_args_ok
         && layout.al_xmm_count.is_none()
         && layout.outgoing_arg_bytes <= caller_arg_area
 }
@@ -376,13 +390,20 @@ impl LowerCtx<'_> {
             self.features,
         )?;
 
-        if can_direct_tail_call(self, &sig, &layout) {
+        if can_direct_tail_call(self, &sig, &layout, &args) {
             let mut fixed_uses = Vec::new();
             if let Some(r) = callee_vreg {
                 fixed_uses.push(use_fixed(r, preg_gpr(Gpr::Rax)));
             }
             let mut passes_wide_avx = false;
             for (i, slot) in layout.args.iter().enumerate() {
+                if !slot
+                    .locs
+                    .iter()
+                    .any(|l| matches!(l, ArgLoc::Reg(_) | ArgLoc::Indirect(_)))
+                {
+                    continue;
+                }
                 let v = args[i];
                 let ty = arg_tys[i];
                 let parts: Vec<(VReg, TypeId)> = match self.val_reps[v.index()] {

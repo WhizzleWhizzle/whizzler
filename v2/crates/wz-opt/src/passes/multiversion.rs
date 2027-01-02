@@ -582,7 +582,7 @@ pub(crate) fn ensure_v3_probe_func(module: &mut Module) -> FuncId {
 }
 
 fn can_use_tail_call(func: &Function, target_os_windows: bool) -> bool {
-    if func_has_eh(func) {
+    if func_has_eh(func) || func.sig.variadic {
         return false;
     }
     let is_win64 = matches!(func.meta.calling_conv, CallingConv::Win64)
@@ -629,9 +629,6 @@ fn can_use_tail_call(func: &Function, target_os_windows: bool) -> bool {
         _ => return false,
     }
     if is_win64 {
-        if func.sig.params.len() > 4 {
-            return false;
-        }
         func.sig.params.iter().all(|&ty| {
             matches!(
                 ty,
@@ -646,22 +643,19 @@ fn can_use_tail_call(func: &Function, target_os_windows: bool) -> bool {
             )
         })
     } else {
-        let mut gpr = 0usize;
-        let mut xmm = 0usize;
-        for &ty in &func.sig.params {
-            match ty {
+        func.sig.params.iter().all(|&ty| {
+            matches!(
+                ty,
                 TypeId::I1
-                | TypeId::I8
-                | TypeId::I16
-                | TypeId::I32
-                | TypeId::I64
-                | TypeId::PTR => gpr += 1,
-                TypeId::F32 | TypeId::F64 => xmm += 1,
-                t if t.is_vec() && t.byte_size(8) == Some(16) => xmm += 1,
-                _ => return false,
-            }
-        }
-        gpr <= 6 && xmm <= 8
+                    | TypeId::I8
+                    | TypeId::I16
+                    | TypeId::I32
+                    | TypeId::I64
+                    | TypeId::PTR
+                    | TypeId::F32
+                    | TypeId::F64
+            ) || (ty.is_vec() && ty.byte_size(8) == Some(16))
+        })
     }
 }
 

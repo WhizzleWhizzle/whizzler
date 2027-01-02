@@ -681,7 +681,8 @@ fn lower_int_binop(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenErro
         if inst.op == Opcode::And && fp_select::try_lower_and_zext_mask(ctx, lhs_v, rhs_v, size, dst)? {
             return Ok(());
         }
-    } else if inst.op == Opcode::And && scalar_peep::try_lower_subword_and_imm(ctx, lhs_v, rhs_v, ty, dst)? {
+    } else if matches!(inst.op, Opcode::And | Opcode::Or | Opcode::Xor)
+        && scalar_peep::try_lower_subword_bitwise_imm(ctx, inst.op, lhs_v, rhs_v, ty, dst)? {
         return Ok(());
     }
 
@@ -698,7 +699,14 @@ fn lower_int_binop(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenErro
             _ => unreachable!(),
         }
     };
-    let alu_size = if size == GprSize::B8 && op == AluOp::Imul { GprSize::B32 } else { size };
+    let alu_size = if (size == GprSize::B8 && op == AluOp::Imul)
+        || (matches!(op, AluOp::And | AluOp::Or | AluOp::Xor)
+            && scalar_peep::is_zext_subword_bitwise(ctx, lhs_v, rhs_v, ty))
+    {
+        GprSize::B32
+    } else {
+        size
+    };
     let (lhs_v, rhs_v) = if matches!(inst.op, Opcode::Add | Opcode::Mul | Opcode::And | Opcode::Or | Opcode::Xor)
         && ctx.const_imm32(rhs_v, ty).is_none() && ctx.const_imm32(lhs_v, ty).is_some()
     { (rhs_v, lhs_v) } else { (lhs_v, rhs_v) };
@@ -2819,16 +2827,10 @@ fn lower_icmp(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> {
             ICmpPred::Eq | ICmpPred::Ne => {
                 let x0 = emit_alu_rr(ctx, AluOp::Xor, GprSize::B64, alo, blo);
                 let x1 = emit_alu_rr(ctx, AluOp::Xor, GprSize::B64, ahi, bhi);
-                let combined = emit_alu_rr(ctx, AluOp::Or, GprSize::B64, x0, x1);
-                ctx.vcode.push_inst(
-                    MKind::Test {
-                        size: GprSize::B64,
-                        imm: None,
-                    },
-                    &[use_any(combined), use_any(combined)],
-                );
+                let _ = emit_alu_rr(ctx, AluOp::Or, GprSize::B64, x0, x1);
                 let cc = if pred == ICmpPred::Eq { Cc::E } else { Cc::Ne };
                 ctx.vcode.push_inst(MKind::SetCc { cc }, &[def_any(dst)]);
+                ctx.live_select_flags = Some((inst.result, cc));
             }
             _ => {
                 let (l_lo, l_hi, r_lo, r_hi, cc) = match pred {
@@ -2862,6 +2864,7 @@ fn lower_icmp(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> {
                     &[use_any(l_hi), use_any(r_hi), def_tied(d1, 0)],
                 );
                 ctx.vcode.push_inst(MKind::SetCc { cc }, &[def_any(dst)]);
+                ctx.live_select_flags = Some((inst.result, cc));
             }
         }
         return Ok(());
@@ -3112,20 +3115,7 @@ fn producer_already_zero_extended(ctx: &LowerCtx<'_>, v: ValueId, src_ty: TypeId
     let def = ctx.func.insts[meta.def as usize];
     match src_ty {
         TypeId::I1 => matches!(def.op, Opcode::ICmp | Opcode::FCmp | Opcode::ConstZero | Opcode::ConstInt),
-        TypeId::I8 | TypeId::I16 => matches!(
-            def.op,
-            Opcode::Load
-                | Opcode::AtomicLoad
-                | Opcode::ICmp
-                | Opcode::FCmp
-                | Opcode::VecExtractLane
-                | Opcode::VecMovemask
-                | Opcode::Popcnt
-                | Opcode::Clz
-                | Opcode::Ctz
-                | Opcode::ConstInt
-                | Opcode::ConstZero
-        ) || scalar_peep::is_subword_and_const(ctx, def),
+        TypeId::I8 | TypeId::I16 => scalar_peep::is_subword_zero_extended(ctx, v, src_ty, 4),
         TypeId::I32 => matches!(
             def.op,
             Opcode::Load
@@ -4377,24 +4367,14 @@ fn lower_ptr_offset(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenErr
     let dst = ctx.val_reg(inst.result)?;
 
     if let Some(disp) = ctx.const_imm32(off_v, off_ty) {
-        if let Some(bdef) = ctx.same_block_def(base_v)
-            && bdef.op == Opcode::AddrOfSlot
+        if let Some((slot, total_disp)) = scalar_peep::resolve_slot_offset(ctx, base_v)
+            .and_then(|(s, d1)| d1.checked_add(disp).filter(|d| (-16_777_216..=16_777_216).contains(d)).map(|d| (s, d)))
         {
-            let slot = ctx.func.inst_raw_operands(&bdef)[0];
-            if ctx
-                .func
-                .slots
-                .get(slot as usize)
-                .is_none_or(|s| s.align <= 16)
-            {
-                ctx.vcode
-                    .push_inst(MKind::LeaSlot { slot, addend: disp }, &[def_any(dst)]);
-                let remat_idx = ctx.vcode.remat_tables.slots.len() as u32;
-                ctx.vcode.remat_tables.slots.push((slot, disp));
-                ctx.vcode
-                    .set_remat(dst, RematKind::StackSlotAddr(remat_idx));
-                return Ok(());
-            }
+            ctx.vcode.push_inst(MKind::LeaSlot { slot, addend: total_disp }, &[def_any(dst)]);
+            let remat_idx = ctx.vcode.remat_tables.slots.len() as u32;
+            ctx.vcode.remat_tables.slots.push((slot, total_disp));
+            ctx.vcode.set_remat(dst, RematKind::StackSlotAddr(remat_idx));
+            return Ok(());
         }
         let base = ctx.val_reg(base_v)?;
         ctx.vcode.push_inst(
@@ -4543,6 +4523,9 @@ fn lower_store(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> {
         let orig_v = ValueId::new(ctx.func.inst_raw_operands(&trunc_def)[0]);
         let val = ctx.val_reg(orig_v)?;
         return ctx.emit_store_typed(val, ty, addr, &addr_ops);
+    }
+    if scalar_peep::try_lower_store_imm(ctx, val_v, ty, addr, &addr_ops) {
+        return Ok(());
     }
     let val = ctx.val_reg(val_v)?;
     ctx.emit_store_typed(val, ty, addr, &addr_ops)
