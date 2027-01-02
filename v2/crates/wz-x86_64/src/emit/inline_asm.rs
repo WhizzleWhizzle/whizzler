@@ -243,6 +243,9 @@ fn emit_inline_asm_inst(
                 let d = resolve_asm_vec_reg(ctx, inst, *dst)?;
                 let rm = resolve_asm_vec_rm(ctx, inst, *src)?;
                 match op {
+                    AsmVecBinImmOp::Pclmulqdq if ctx.cfg.features.supports_avx() => {
+                        asm.vpclmulqdq(VecWidth::V128, d, d, rm, *imm)?
+                    }
                     AsmVecBinImmOp::Pclmulqdq => asm.pclmulqdq(d, rm, *imm)?,
                     AsmVecBinImmOp::Sha1rnds4 => asm.sha1rnds4(d, rm, *imm)?,
                     AsmVecBinImmOp::Cmpps => asm.cmpps(d, rm, *imm)?,

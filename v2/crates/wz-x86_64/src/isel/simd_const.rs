@@ -202,8 +202,9 @@ pub(super) fn try_lower_vec_arith_const(
 }
 
 /// Fuses `VecInsertLane(VecSplat(VecExtractLane(v256, 0/2)), 1, VecExtractLane(v256, 1/3))`
-/// on `V128_F64`/`V128_I64` into a single `ExtractLo128` (free / 1 move) or `ExtractHi128`
-/// (`vextractf128` / `vextracti128`) instruction.
+/// or `VecInsertLane(VecInsertLane(_, 0, VecExtractLane(v256, 0/2)), 1, VecExtractLane(v256, 1/3))`
+/// (and symmetric lane order `1` then `0`) on `V128_F64`/`V128_I64` into a single `ExtractLo128`
+/// (free / 1 move) or `ExtractHi128` (`vextractf128` / `vextracti128`) instruction.
 pub(super) fn try_lower_extract_v256_half(
     ctx: &mut LowerCtx<'_>,
     inst: Inst,
@@ -212,7 +213,7 @@ pub(super) fn try_lower_extract_v256_half(
 ) -> Result<bool, CodegenError> {
     if width != VecWidth::V128
         || !matches!(lane, LaneType::F64 | LaneType::I64)
-        || inst.aux != 1
+        || inst.aux > 1
         || !ctx.features.supports_avx()
     {
         return Ok(false);
@@ -221,19 +222,33 @@ pub(super) fn try_lower_extract_v256_half(
     if ops.len() < 2 {
         return Ok(false);
     }
-    let Some(splat) = ctx.same_block_def(ValueId::new(ops[0])) else {
+    let Some(prev) = ctx.same_block_def(ValueId::new(ops[0])) else {
         return Ok(false);
     };
-    if splat.op != Opcode::VecSplat {
-        return Ok(false);
-    }
-    let Some(&lo_raw) = ctx.func.inst_raw_operands(&splat).first() else {
+    let (lo_v, hi_v) = if inst.aux == 1 {
+        let prev_lo = match prev.op {
+            Opcode::VecSplat => ctx.func.inst_raw_operands(&prev).first().copied(),
+            Opcode::VecInsertLane if prev.aux == 0 => {
+                ctx.func.inst_raw_operands(&prev).get(1).copied()
+            }
+            _ => None,
+        };
+        let Some(lo_raw) = prev_lo else {
+            return Ok(false);
+        };
+        (ValueId::new(lo_raw), ValueId::new(ops[1]))
+    } else if prev.op == Opcode::VecInsertLane && prev.aux == 1 {
+        let Some(&hi_raw) = ctx.func.inst_raw_operands(&prev).get(1) else {
+            return Ok(false);
+        };
+        (ValueId::new(ops[1]), ValueId::new(hi_raw))
+    } else {
         return Ok(false);
     };
-    let Some(ex0) = ctx.same_block_def(ValueId::new(lo_raw)) else {
+    let Some(ex0) = ctx.same_block_def(lo_v) else {
         return Ok(false);
     };
-    let Some(ex1) = ctx.same_block_def(ValueId::new(ops[1])) else {
+    let Some(ex1) = ctx.same_block_def(hi_v) else {
         return Ok(false);
     };
     if ex0.op != Opcode::VecExtractLane || ex1.op != Opcode::VecExtractLane {

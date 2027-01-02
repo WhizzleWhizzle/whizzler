@@ -1689,8 +1689,11 @@ fn match_vec_concat_halves(
             return None;
         }
         let ext_idx = ext.aux as u8;
+        let uniform_zero = ctx
+            .same_block_def(src_vec)
+            .is_some_and(|d| d.op == Opcode::ConstZero);
         if expected >= half_lanes {
-            if ext_idx != expected - half_lanes {
+            if ext_idx != expected - half_lanes && !(uniform_zero && ext_idx == 0) {
                 return None;
             }
             if let Some(prev) = hi_vec {
@@ -1701,7 +1704,7 @@ fn match_vec_concat_halves(
                 hi_vec = Some(src_vec);
             }
         } else {
-            if ext_idx != expected {
+            if ext_idx != expected && !(uniform_zero && ext_idx == 0) {
                 return None;
             }
             if let Some(prev) = lo_vec {

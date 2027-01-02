@@ -113,22 +113,92 @@ pub(crate) fn propagate_copy_remat(vcode: &mut VCode) {
     }
 }
 
+/// Finds the deepest `loop_depth == 0` non-cold block that strictly dominates every
+/// `loop_depth > 0` block in `vcode` by walking from `Block(0)` down single-predecessor
+/// edges, stepping past early-exit `Jcc` branches whose other arm cannot reach any loop.
+fn find_movabs_hoist_block(vcode: &VCode) -> Option<usize> {
+    let nb = vcode.blocks.len();
+    // Reverse BFS from all `loop_depth > 0` blocks to mark every block that can reach a loop.
+    let mut can_reach_loop = vec![false; nb];
+    let mut stack: Vec<usize> = Vec::new();
+    for bi in 0..nb {
+        if vcode.blocks[bi].loop_depth > 0 {
+            can_reach_loop[bi] = true;
+            stack.push(bi);
+        }
+    }
+    if stack.is_empty() {
+        return None;
+    }
+    while let Some(b) = stack.pop() {
+        for &p in &vcode.blocks[b].preds {
+            let pi = p.index();
+            if pi < nb && !can_reach_loop[pi] {
+                can_reach_loop[pi] = true;
+                stack.push(pi);
+            }
+        }
+    }
+    let mut cur = 0usize;
+    let mut visited = vec![false; nb];
+    visited[0] = true;
+    loop {
+        let blk = &vcode.blocks[cur];
+        if blk.end <= blk.start {
+            break;
+        }
+        let term = &vcode.insts[(blk.end - 1) as usize];
+        let next = match term.kind {
+            MKind::Jmp { target } => Some(target as usize),
+            MKind::Jcc { taken, not_taken, .. } => {
+                let (t, nt) = (taken as usize, not_taken as usize);
+                let rt = t < nb && can_reach_loop[t];
+                let rnt = nt < nb && can_reach_loop[nt];
+                match (rt, rnt) {
+                    (true, false) => Some(t),
+                    (false, true) => Some(nt),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        let Some(n) = next else {
+            break;
+        };
+        if n >= nb
+            || visited[n]
+            || vcode.blocks[n].loop_depth != 0
+            || vcode.blocks[n].cold
+            || vcode.blocks[n].preds.len() != 1
+            || vcode.blocks[n].preds[0].index() != cur
+        {
+            break;
+        }
+        let n_end = vcode.blocks[n].end;
+        let n_start = vcode.blocks[n].start;
+        if n_end <= n_start || vcode.insts[(n_end - 1) as usize].is_call {
+            break;
+        }
+        visited[n] = true;
+        cur = n;
+    }
+    let cblk = &vcode.blocks[cur];
+    if cblk.end <= cblk.start || vcode.insts[(cblk.end - 1) as usize].is_call {
+        return None;
+    }
+    Some(cur)
+}
+
 /// Hoists and deduplicates rematerializable 64-bit `MKind::MovImm` instructions from hot
-/// loop blocks (`loop_depth > 0 && !cold`) into entry `Block(0)` right before its terminator.
+/// loop blocks (`loop_depth > 0 && !cold`) into the deepest dominating preheader block
+/// (skipping early-exit fast paths) right before its terminator.
 pub(crate) fn hoist_loop_movabs(vcode: &mut VCode) {
     if vcode.blocks.len() < 2 {
         return;
     }
-    let entry_start = vcode.blocks[0].start;
-    let entry_end = vcode.blocks[0].end;
-    if entry_end <= entry_start {
+    let Some(hoist_bi) = find_movabs_hoist_block(vcode) else {
         return;
-    }
-    // Never insert before a call/invoke terminator in `Block(0)`.
-    let entry_term_idx = (entry_end - 1) as usize;
-    if vcode.insts[entry_term_idx].is_call {
-        return;
-    }
+    };
 
     // Count definitions per VReg so we only hoist strict single-def SSA constants.
     let mut def_counts = vec![0u32; vcode.classes.len()];
@@ -238,7 +308,7 @@ pub(crate) fn hoist_loop_movabs(vcode: &mut VCode) {
         let old_start = vcode.blocks[bi].start;
         let old_end = vcode.blocks[bi].end;
         let new_start = new_insts.len() as u32;
-        if bi == 0 {
+        if bi == hoist_bi {
             let mut insert_at = old_end - 1;
             while insert_at > old_start
                 && matches!(
@@ -373,5 +443,67 @@ mod tests {
         let mut out = AllocOutput::default();
         allocate_into(&vc, &env, &opts, &mut out)
             .expect("hoisted VCode must pass wz-regalloc verifier");
+    }
+
+    #[test]
+    fn hoists_movabs_past_early_exit_branch_into_loop_preheader() {
+        let mut vc = VCode::new();
+        let len = vc.new_vreg(RegClass::Gpr64);
+        let km = vc.new_vreg(RegClass::Gpr64);
+        let magic: u64 = 0x0000_0001_4A7F_E880;
+
+        // b0: if len < 256 goto b_early else b_pre
+        let b0 = vc.begin_block(0);
+        vc.push_inst(
+            MKind::MovImm { size: GprSize::B64, imm: 10 },
+            &[Operand::Def(len, Constraint::AnyReg)],
+        );
+        vc.push_inst(
+            MKind::Cmp { size: GprSize::B64, imm: Some(256) },
+            &[Operand::Use(len, Constraint::AnyReg)],
+        );
+        vc.push_inst(
+            MKind::Jcc { cc: crate::enc::Cc::B, taken: 1, not_taken: 2 },
+            &[],
+        );
+        vc.end_block(b0, &[1, 2]);
+
+        // b1: early exit (cannot reach loop)
+        let b1 = vc.begin_block(0);
+        vc.push_inst(MKind::Ret, &[]);
+        vc.end_block(b1, &[]);
+
+        // b2: preheader (strictly dominates loop b3)
+        let b2 = vc.begin_block(0);
+        vc.push_inst(MKind::Jmp { target: 3 }, &[]);
+        vc.end_block(b2, &[3]);
+
+        // b3: hot loop using 64-bit magic movabs
+        let b3 = vc.begin_block(1);
+        vc.push_inst(
+            MKind::MovImm { size: GprSize::B64, imm: magic },
+            &[Operand::Def(km, Constraint::AnyReg)],
+        );
+        vc.set_remat(km, RematKind::ConstInt(magic));
+        vc.push_inst(
+            MKind::Cmp { size: GprSize::B64, imm: Some(0) },
+            &[Operand::Use(km, Constraint::AnyReg)],
+        );
+        vc.push_inst(
+            MKind::Jcc { cc: crate::enc::Cc::Ne, taken: 3, not_taken: 1 },
+            &[],
+        );
+        vc.end_block(b3, &[3, 1]);
+        vc.finalize_preds();
+
+        hoist_loop_movabs(&mut vc);
+
+        let has_magic = |bi: usize| {
+            (vc.blocks[bi].start..vc.blocks[bi].end)
+                .any(|i| matches!(vc.insts[i as usize].kind, MKind::MovImm { imm, .. } if imm == magic))
+        };
+        assert!(!has_magic(0), "early-exit entry block must not execute loop movabs");
+        assert!(has_magic(2), "loop movabs must hoist into preheader b2");
+        assert!(!has_magic(3), "loop movabs must be removed from loop b3");
     }
 }

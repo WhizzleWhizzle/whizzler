@@ -583,6 +583,9 @@ pub(super) fn emit_memop_asm(
             };
             let vrm = VecRm::Mem(m);
             match op {
+                AsmVecBinImmOp::Pclmulqdq if ctx.cfg.features.supports_avx() => {
+                    asm.vpclmulqdq(VecWidth::V128, d, d, vrm, imm)?
+                }
                 AsmVecBinImmOp::Pclmulqdq => asm.pclmulqdq(d, vrm, imm)?,
                 AsmVecBinImmOp::Sha1rnds4 => asm.sha1rnds4(d, vrm, imm)?,
                 AsmVecBinImmOp::Cmpps => asm.cmpps(d, vrm, imm)?,

@@ -1016,7 +1016,7 @@ pub(crate) fn emit_function_detailed(
             } else if suppress_naked_term {
                 active_flags = None;
             } else if (matches!(kind_ref, MKind::MovImm { .. } | MKind::ScalarFpConst { .. } | MKind::VecConst { .. } | MKind::LeaSlot { .. } | MKind::LeaMem { .. } | MKind::LeaSym { .. } | MKind::LeaRip { .. })
-                && remat::is_dead_pure_const_in_block(vcode, alloc, inst_idx, blk.end))
+                && remat::is_dead_pure_const_in_block(vcode, alloc, bi, inst_idx, blk.end))
                 || (matches!(kind_ref, MKind::Cmp { .. })
                     && remat::check_and_update_active_flags(&mut active_flags, vcode, alloc, inst_id, kind_ref, false))
             {

@@ -3,8 +3,8 @@
 //! spill/reload helpers for x86-64.
 
 use wz_regalloc::{
-    AllocOutput, Edit, Inst, InstPoint, Loc, Operand, PReg, PlacedEdit, RegClass, RematKind,
-    SpillSlot, VReg,
+    AllocOutput, Edit, EditPhase, Inst, InstPoint, Loc, Operand, PReg, PlacedEdit, RegClass,
+    RematKind, SpillSlot, VReg,
 };
 
 use super::{
@@ -83,12 +83,14 @@ pub(super) fn eflags_dead_from(vcode: &VCode, start_idx: u32, blk_end: u32) -> b
 }
 
 /// Returns `true` if `inst_idx` (a single-def pure constant such as `MovImm`,
-/// `ScalarFpConst`, or `VecConst`) writes a GPR or vector register that is provably
-/// overwritten later in the same basic block before any read (typically a rematerialized
-/// constant whose uses all switched to `Edit::Remat`).
+/// `ScalarFpConst`, `VecConst`, or `Lea*`) writes a GPR or vector register that is provably
+/// dead before any read: either overwritten later in the same basic block, or not live-in
+/// (nor read by `EdgeIn`/passthrough `EdgeOut` edits) across any successor block (e.g. a
+/// hoisted `movabs` or `lea` whose uses all switched to `Edit::Remat`).
 pub(super) fn is_dead_pure_const_in_block(
     vcode: &VCode,
     alloc: &AllocOutput,
+    blk_idx: usize,
     inst_idx: u32,
     blk_end: u32,
 ) -> bool {
@@ -205,7 +207,71 @@ pub(super) fn is_dead_pure_const_in_block(
             return res;
         }
     }
-    false
+    // Reached `blk_end` with no read/overwrite in `blk_idx` (and no call/ret/asm/switch).
+    // When full regalloc populated `block_entry_locs`, check whether `dst_reg` is dead on
+    // every outgoing edge into every successor block.
+    if alloc.stats.fast_path || blk_idx >= vcode.blocks.len() {
+        return false;
+    }
+    let succs = &vcode.blocks[blk_idx].succs;
+    if succs.is_empty() {
+        return false;
+    }
+    for &succ_blk in succs {
+        let succ = succ_blk.index();
+        if succ == 0
+            || succ >= vcode.blocks.len()
+            || succ + 1 >= alloc.block_entry_start.len()
+        {
+            return false;
+        }
+        let sblk = &vcode.blocks[succ];
+        if sblk.start >= sblk.end {
+            return false;
+        }
+        let is_single_inst = sblk.end == sblk.start + 1;
+        let head_edits = alloc.edits_at(InstPoint::use_pt(Inst(sblk.start)));
+        let mut overwritten_on_edge = false;
+        for pe in head_edits {
+            let phase = pe.phase();
+            if phase != EditPhase::EdgeIn && !(is_single_inst && phase == EditPhase::EdgeOut) {
+                continue;
+            }
+            match pe.edit {
+                Edit::Move { from, to, .. } => {
+                    if reg_of(from) == Some(dst_reg) {
+                        return false;
+                    }
+                    if reg_of(to) == Some(dst_reg) {
+                        overwritten_on_edge = true;
+                        break;
+                    }
+                }
+                Edit::Spill { src, .. } => {
+                    if reg_of(src) == Some(dst_reg) {
+                        return false;
+                    }
+                }
+                Edit::Reload { dst, .. } | Edit::Remat { dst, .. } => {
+                    if reg_of(dst) == Some(dst_reg) {
+                        overwritten_on_edge = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if overwritten_on_edge {
+            continue;
+        }
+        for &(_, loc) in alloc.entry_locs(succ_blk) {
+            if let Loc::Reg(p) = loc
+                && reg_of(p) == Some(dst_reg)
+            {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Per-block live-value tracker enabling safe post-allocation index-shift `lea`
@@ -1258,7 +1324,40 @@ mod tests {
             block_entry_locs: vec![],
             stats: Default::default(),
         };
-        assert!(is_dead_pure_const_in_block(&vc, &alloc, 0, 3));
+        assert!(is_dead_pure_const_in_block(&vc, &alloc, 0, 0, 3));
+
+        // Verify cross-block dead pure const detection: b0 defines r10 (not live-in to b1)
+        // and rbx (live-in to b1 via block_entry_locs) before jumping to b1.
+        let mut vc2 = VCode::new();
+        let v_dead = vc2.new_vreg(RegClass::Gpr64);
+        let v_live = vc2.new_vreg(RegClass::Gpr64);
+        let b0 = vc2.begin_block(0);
+        vc2.push_inst(
+            MKind::MovImm { size: GprSize::B64, imm: 0x1122_3344_5566_7788 },
+            &[Operand::Def(v_dead, Constraint::AnyReg)],
+        );
+        vc2.push_inst(
+            MKind::MovImm { size: GprSize::B64, imm: 99 },
+            &[Operand::Def(v_live, Constraint::AnyReg)],
+        );
+        vc2.push_inst(MKind::Jmp { target: 1 }, &[]);
+        vc2.end_block(b0, &[1]);
+        let b1 = vc2.begin_block(0);
+        vc2.push_inst(MKind::Ret, &[]);
+        vc2.end_block(b1, &[]);
+        vc2.finalize_preds();
+        let alloc2 = AllocOutput {
+            inst_op_start: vec![0, 1, 2, 2, 2],
+            allocs: vec![p_r10, p_rbx],
+            edits: vec![],
+            spill_slots: Default::default(),
+            clobbered_callee_saved: PRegSet::empty(),
+            block_entry_start: vec![0, 0, 1],
+            block_entry_locs: vec![(v_live, Loc::Reg(p_rbx))],
+            stats: Default::default(),
+        };
+        assert!(is_dead_pure_const_in_block(&vc2, &alloc2, 0, 0, 3));
+        assert!(!is_dead_pure_const_in_block(&vc2, &alloc2, 0, 1, 3));
 
         // Verify ActiveFlags skips duplicate cmp across fallthrough b0 -> b1.
         let mut af = None;
