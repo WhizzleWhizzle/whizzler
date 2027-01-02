@@ -98,7 +98,7 @@ impl FunctionPass for LicmPass {
                 let mut active_ph = orig_ph;
 
                 let loop_blocks: FxHashSet<BlockId> = lp.blocks.iter().copied().collect();
-                let loop_param_safe = licm_outer::param_safe_for_loop(func, &cfg_info, lp, effects, &param_safe);
+                let (loop_param_safe, loop_escapes) = (licm_outer::param_safe_for_loop(func, &cfg_info, lp, effects, &param_safe), licm_outer::escapes_for_loop(func, &cfg_info, lp, effects, &escapes));
                 let (loop_has_call, loop_has_hot_call) = super::licm_store_sink::classify_loop_calls(func, &lp.blocks);
                 let mut spec_hoisted = 0usize;
 
@@ -153,7 +153,7 @@ impl FunctionPass for LicmPass {
                                                     inst_id,
                                                     ptr_bytes,
                                                     effects,
-                                                    &escapes,
+                                                    &loop_escapes,
                                                     &loop_param_safe,
                                                     cfg.allow_uninit_memcpy_scalarize,
                                                 )
@@ -165,7 +165,7 @@ impl FunctionPass for LicmPass {
                                             &dom,
                                             effects,
                                             readonly_funcs,
-                                            &escapes,
+                                            &loop_escapes,
                                             &loop_param_safe,
                                             lp,
                                             inst_id,
@@ -215,8 +215,8 @@ impl FunctionPass for LicmPass {
                     &mut offsets,
                     &loop_blocks,
                     effects,
-                    &escapes,
-                    &param_safe,
+                    &loop_escapes,
+                    &loop_param_safe,
                     ptr_bytes,
                     cfg.allow_uninit_memcpy_scalarize,
                     &mut round_cfg_changed,
@@ -229,7 +229,7 @@ impl FunctionPass for LicmPass {
                 }
 
                 if orig_ph.is_some() && super::licm_store_sink::try_constantize_loop_exit_conds(func, &cfg_info, &dom, lp, &loop_blocks) { changed = true; }
-                if super::licm_store_sink::try_sink_loop_invariant_store(func, module, &cfg_info, lp, orig_ph, split_branch, &loop_blocks, effects, &escapes, &param_safe, ptr_bytes) { changed = true; cfg_changed = true; round_cfg_changed = true; break; }
+                if super::licm_store_sink::try_sink_loop_invariant_store(func, module, &cfg_info, lp, orig_ph, split_branch, &loop_blocks, effects, &loop_escapes, &loop_param_safe, ptr_bytes) || licm_outer::try_sink_loop_dag_stores(func, module, &cfg_info, lp, &loop_blocks, &loop_escapes, &loop_param_safe, ptr_bytes) { changed = true; cfg_changed = true; round_cfg_changed = true; break; }
                 if let Some((ph, _)) = orig_ph && lp.children.is_empty()
                     && try_delete_empty_counted_loop(func, &cfg_info, &dom, lp, ph, &loop_blocks, (ptr_bytes * 8) as u8)
                 {

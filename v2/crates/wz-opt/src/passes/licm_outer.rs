@@ -50,6 +50,602 @@ pub(super) fn param_safe_for_loop<'a>(
     Cow::Owned(compute_noalias_param_safe_in_blocks(func, &reaching, effects))
 }
 
+/// Computes loop-scoped stack-slot [`EscapeKind`] over the predecessor-closed reachable block set
+/// reaching `lp` (including `lp.blocks`), excluding sibling branches and post-loop blocks that
+/// cannot execute before or during `lp` (e.g., `url::Parser::parse_host` taking `&mut input` only
+/// on its non-special fallback branch).
+pub(super) fn escapes_for_loop<'a>(
+    func: &Function,
+    cfg_info: &CfgInfo,
+    lp: &LoopInfo,
+    effects: Option<&FxHashMap<FuncId, FnEffectSummary>>,
+    fn_escapes: &'a [EscapeKind],
+) -> Cow<'a, [EscapeKind]> {
+    let num_slots = func.slots.len();
+    if num_slots == 0 || fn_escapes.iter().all(|&e| e == EscapeKind::NoEscape) {
+        return Cow::Borrowed(fn_escapes);
+    }
+    let mut visited = vec![false; func.blocks.len()];
+    let mut reaching: Vec<BlockId> = Vec::with_capacity(lp.blocks.len().saturating_add(8));
+    for &bb in &lp.blocks {
+        if bb.index() < visited.len() && cfg_info.is_reachable(bb) && !visited[bb.index()] {
+            visited[bb.index()] = true;
+            reaching.push(bb);
+        }
+    }
+    let mut cursor = 0usize;
+    while cursor < reaching.len() {
+        let bb = reaching[cursor];
+        cursor += 1;
+        for &pred in cfg_info.preds(bb) {
+            if pred.index() < visited.len() && cfg_info.is_reachable(pred) && !visited[pred.index()] {
+                visited[pred.index()] = true;
+                reaching.push(pred);
+            }
+        }
+    }
+    if reaching.len() >= func.blocks.len() {
+        return Cow::Borrowed(fn_escapes);
+    }
+
+    let words = num_slots.div_ceil(64);
+    let num_vals = func.values.len();
+    let mut val_slots = vec![0u64; num_vals * words];
+    let mut live_insts: Vec<InstId> = Vec::new();
+    let mut prop_insts: Vec<InstId> = Vec::new();
+    let mut saw_addr = false;
+
+    for &bb in &reaching {
+        for iid in func.block_insts(bb) {
+            live_insts.push(iid);
+            let inst = func.insts[iid.index()];
+            if inst.result.is_invalid() || inst.result.index() >= num_vals {
+                continue;
+            }
+            let dst = inst.result.index();
+            match inst.op {
+                Opcode::AddrOfSlot => {
+                    if let Some(&sraw) = func.inst_raw_operands(&inst).first()
+                        && (sraw as usize) < num_slots
+                    {
+                        saw_addr = true;
+                        val_slots[dst * words + (sraw as usize) / 64] |= 1u64 << ((sraw as usize) % 64);
+                    }
+                }
+                Opcode::PtrOffset => {
+                    if !func.inst_raw_operands(&inst).is_empty() {
+                        prop_insts.push(iid);
+                    }
+                }
+                Opcode::Bitcast if func.value_type(inst.result) == Some(TypeId::PTR) => {
+                    if !func.inst_raw_operands(&inst).is_empty() {
+                        prop_insts.push(iid);
+                    }
+                }
+                Opcode::Select
+                    if inst.ops_len >= 3 && func.value_type(inst.result) == Some(TypeId::PTR) =>
+                {
+                    prop_insts.push(iid);
+                }
+                Opcode::Phi
+                    if inst.ops_len >= 2 && func.value_type(inst.result) == Some(TypeId::PTR) =>
+                {
+                    prop_insts.push(iid);
+                }
+                _ => {}
+            }
+        }
+    }
+    if !saw_addr {
+        return Cow::Owned(vec![EscapeKind::NoEscape; num_slots]);
+    }
+
+    let union_into = |bits: &mut [u64], dst: usize, src: ValueId| -> bool {
+        if !src.is_valid() || src.index() >= num_vals || src.index() == dst {
+            return false;
+        }
+        let sb = src.index() * words;
+        let db = dst * words;
+        let mut ch = false;
+        for w in 0..words {
+            let v = bits[sb + w];
+            let next = bits[db + w] | v;
+            if next != bits[db + w] {
+                bits[db + w] = next;
+                ch = true;
+            }
+        }
+        ch
+    };
+    if !prop_insts.is_empty() {
+        for _ in 0..8 {
+            let mut any = false;
+            for &iid in &prop_insts {
+                let inst = func.insts[iid.index()];
+                let dst = inst.result.index();
+                let ops = func.inst_raw_operands(&inst);
+                match inst.op {
+                    Opcode::PtrOffset | Opcode::Bitcast => {
+                        any |= union_into(&mut val_slots, dst, ValueId::new(ops[0]));
+                    }
+                    Opcode::Select => {
+                        any |= union_into(&mut val_slots, dst, ValueId::new(ops[1]));
+                        any |= union_into(&mut val_slots, dst, ValueId::new(ops[2]));
+                    }
+                    Opcode::Phi => {
+                        for &(_, iv) in &func.phi_incomings(&inst) {
+                            any |= union_into(&mut val_slots, dst, iv);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !any {
+                break;
+            }
+        }
+    }
+
+    let mut escapes = vec![EscapeKind::NoEscape; num_slots];
+    let mark = |escapes: &mut [EscapeKind], v: ValueId, kind: EscapeKind| {
+        if !v.is_valid() || v.index() >= num_vals {
+            return;
+        }
+        let base = v.index() * words;
+        for w in 0..words {
+            let mut m = val_slots[base + w];
+            while m != 0 {
+                let tz = m.trailing_zeros() as usize;
+                let si = w * 64 + tz;
+                if si < num_slots && escapes[si] < kind {
+                    escapes[si] = kind;
+                }
+                m &= m - 1;
+            }
+        }
+    };
+
+    for &iid in &live_insts {
+        let inst = func.insts[iid.index()];
+        let ops = func.inst_raw_operands(&inst);
+        match inst.op {
+            Opcode::AddrOfSlot
+            | Opcode::PtrOffset
+            | Opcode::Phi
+            | Opcode::Select
+            | Opcode::Load
+            | Opcode::AtomicLoad
+            | Opcode::VecMaskedLoad
+            | Opcode::ICmp
+            | Opcode::LifetimeStart
+            | Opcode::LifetimeEnd
+            | Opcode::Memset
+            | Opcode::Memcpy
+            | Opcode::Memmove
+            | Opcode::ConstInt
+            | Opcode::ConstFloat
+            | Opcode::ConstZero
+            | Opcode::ConstUndef
+            | Opcode::ConstPoison
+            | Opcode::ConstVec
+            | Opcode::AddrOfGlobal
+            | Opcode::Fence
+            | Opcode::LandingPad
+            | Opcode::CatchPad
+            | Opcode::CleanupPad
+            | Opcode::Jump
+            | Opcode::Branch
+            | Opcode::Switch
+            | Opcode::Unreachable
+            | Opcode::Trap
+            | Opcode::CatchSwitch
+            | Opcode::CatchRet
+            | Opcode::CleanupRet => {}
+            Opcode::Bitcast => {
+                if func.value_type(inst.result) != Some(TypeId::PTR)
+                    && let Some(&s) = ops.first()
+                {
+                    mark(&mut escapes, ValueId::new(s), EscapeKind::GlobalEscape);
+                }
+            }
+            Opcode::Store | Opcode::AtomicStore | Opcode::AtomicRmw => {
+                if let Some(&v) = ops.get(1) {
+                    mark(&mut escapes, ValueId::new(v), EscapeKind::GlobalEscape);
+                }
+            }
+            Opcode::VecMaskedStore => {
+                if let Some(&v) = ops.get(2) {
+                    mark(&mut escapes, ValueId::new(v), EscapeKind::GlobalEscape);
+                }
+            }
+            Opcode::AtomicCmpXchg => {
+                if let Some(&e) = ops.get(1) {
+                    mark(&mut escapes, ValueId::new(e), EscapeKind::GlobalEscape);
+                }
+                if let Some(&d) = ops.get(2) {
+                    mark(&mut escapes, ValueId::new(d), EscapeKind::GlobalEscape);
+                }
+            }
+            Opcode::Call | Opcode::Invoke | Opcode::TailCall | Opcode::IndirectCall => {
+                let cd = func.aux_calls.get(inst.aux as usize);
+                match (inst.op, cd.map(|c| &c.target)) {
+                    (Opcode::Call | Opcode::TailCall, Some(CallTarget::Direct(callee))) => {
+                        let sum = effects.and_then(|m| m.get(callee));
+                        for (idx, &a) in ops.iter().enumerate() {
+                            let k = if sum.and_then(|s| s.nocapture_params.get(idx)) == Some(&true) {
+                                EscapeKind::ArgEscape
+                            } else {
+                                EscapeKind::GlobalEscape
+                            };
+                            mark(&mut escapes, ValueId::new(a), k);
+                        }
+                    }
+                    (Opcode::Invoke, Some(CallTarget::Direct(callee))) => {
+                        let sum = effects.and_then(|m| m.get(callee));
+                        for (idx, &a) in ops.iter().skip(2).enumerate() {
+                            let k = if sum.and_then(|s| s.nocapture_params.get(idx)) == Some(&true) {
+                                EscapeKind::ArgEscape
+                            } else {
+                                EscapeKind::GlobalEscape
+                            };
+                            mark(&mut escapes, ValueId::new(a), k);
+                        }
+                    }
+                    (Opcode::Invoke, _) => {
+                        for &a in ops.iter().skip(2) {
+                            mark(&mut escapes, ValueId::new(a), EscapeKind::GlobalEscape);
+                        }
+                    }
+                    _ => {
+                        for &a in ops {
+                            mark(&mut escapes, ValueId::new(a), EscapeKind::GlobalEscape);
+                        }
+                    }
+                }
+            }
+            Opcode::InlineAsm | Opcode::InlineAsmBr => {
+                if let Some(asm) = func.aux_asm.get(inst.aux as usize) {
+                    for op in &asm.operands {
+                        match *op {
+                            AsmOperandKind::In { value, .. }
+                            | AsmOperandKind::InOut { in_value: value, .. }
+                            | AsmOperandKind::InLateOut { in_value: value, .. } => {
+                                mark(&mut escapes, value, EscapeKind::GlobalEscape);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => {
+                for &raw in ops {
+                    mark(&mut escapes, ValueId::new(raw), EscapeKind::GlobalEscape);
+                }
+            }
+        }
+    }
+    Cow::Owned(escapes)
+}
+
+/// Sinks non-volatile, non-aliased stores to a single loop-invariant field across an
+/// innermost DAG-body pure/load-only loop (e.g. `url::Input::next`'s UTF-8 multi-path
+/// cursor updates inside a `\t\n\r`-skipping loop) onto the loop's exit edges whenever
+/// every path from `lp.header` to every exit edge is guaranteed to store to that field.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_sink_loop_dag_stores(
+    func: &mut Function,
+    module: Option<&Module>,
+    cfg_info: &CfgInfo,
+    lp: &LoopInfo,
+    loop_blocks: &FxHashSet<BlockId>,
+    escapes: &[EscapeKind],
+    param_safe: &[bool],
+    ptr_bytes: u32,
+) -> bool {
+    if !lp.children.is_empty() || lp.latches.is_empty() || lp.blocks.len() > 16 {
+        return false;
+    }
+    let backedges: FxHashSet<(BlockId, BlockId)> =
+        lp.latches.iter().map(|&l| (l, lp.header)).collect();
+    let Some(topo) = loop_dag_topo_order(cfg_info, lp, loop_blocks, &backedges) else {
+        return false;
+    };
+    // Reject irreducible blocks with outside predecessors other than `lp.header`.
+    if topo.iter().any(|&bb| {
+        bb != lp.header && cfg_info.preds(bb).iter().any(|p| !loop_blocks.contains(p))
+    }) {
+        return false;
+    }
+
+    // Collect exit edges and verify clean terminators / non-EH targets.
+    let mut exit_edges: Vec<(BlockId, BlockId)> = Vec::new();
+    for &bb in &topo {
+        let last = func.blocks[bb.index()].last_inst;
+        if !last.is_valid() {
+            return false;
+        }
+        let term = func.insts[last.index()];
+        if !matches!(term.op, Opcode::Jump | Opcode::Branch | Opcode::Switch) {
+            return false;
+        }
+        let mut seen_out: FxHashSet<BlockId> = FxHashSet::default();
+        for succ in func.terminator_succs(&term) {
+            if !loop_blocks.contains(&succ) {
+                if !seen_out.insert(succ) {
+                    return false;
+                }
+                let first = func.blocks[succ.index()].first_inst;
+                if first.is_valid() {
+                    let fop = func.insts[first.index()].op;
+                    if fop.is_eh_pad() || fop == Opcode::CatchSwitch {
+                        return false;
+                    }
+                }
+                exit_edges.push((bb, succ));
+            }
+        }
+    }
+    if exit_edges.is_empty() {
+        return false;
+    }
+
+    // Verify loop is pure/load-only except non-volatile stores, and group stores by `FieldAddrKey`.
+    let mut decomp_cache: FxHashMap<ValueId, PtrDecomp> = FxHashMap::default();
+    let mut loads: Vec<(ValueId, u64)> = Vec::new();
+    let mut all_stores: Vec<(FieldAddrKey, InstId, ValueId, u64, u32)> = Vec::new();
+    let mut key_rep: FxHashMap<FieldAddrKey, ValueId> = FxHashMap::default();
+    let mut key_ty: FxHashMap<FieldAddrKey, TypeId> = FxHashMap::default();
+    let mut bad_keys: FxHashSet<FieldAddrKey> = FxHashSet::default();
+    let mut key_order: Vec<FieldAddrKey> = Vec::new();
+
+    for &bb in &topo {
+        for iid in func.block_insts(bb) {
+            let inst = func.insts[iid.index()];
+            if inst.op.is_eh_pad() {
+                return false;
+            }
+            match inst.op {
+                Opcode::Store => {
+                    if inst.flags.contains(InstFlags::VOLATILE) || all_stores.len() >= 12 {
+                        return false;
+                    }
+                    let ops = func.inst_raw_operands(&inst);
+                    if ops.len() < 3 {
+                        return false;
+                    }
+                    let p = ValueId::new(ops[0]);
+                    let v = ValueId::new(ops[1]);
+                    let align = ops[2].max(1);
+                    let Some(ty) = func.value_type(v) else { return false; };
+                    if ty.is_token() || ty.is_pair() {
+                        return false;
+                    }
+                    let Some(sz) = ty.byte_size(ptr_bytes) else { return false; };
+                    let key = field_addr_key(func, module, &mut decomp_cache, p);
+                    if is_ptr_loop_invariant(func, p, loop_blocks) {
+                        key_rep.entry(key).or_insert(p);
+                    }
+                    if let Some(&prev_ty) = key_ty.get(&key) {
+                        if prev_ty != ty {
+                            bad_keys.insert(key);
+                        }
+                    } else {
+                        key_ty.insert(key, ty);
+                        key_order.push(key);
+                    }
+                    all_stores.push((key, iid, p, u64::from(sz), align));
+                }
+                Opcode::Load => {
+                    if inst.flags.contains(InstFlags::VOLATILE) {
+                        return false;
+                    }
+                    let ops = func.inst_raw_operands(&inst);
+                    if ops.is_empty() || !inst.result.is_valid() {
+                        return false;
+                    }
+                    let Some(ty) = func.value_type(inst.result) else { return false; };
+                    let Some(sz) = ty.byte_size(ptr_bytes) else { return false; };
+                    loads.push((ValueId::new(ops[0]), u64::from(sz)));
+                }
+                Opcode::Call
+                | Opcode::IndirectCall
+                | Opcode::TailCall
+                | Opcode::Invoke
+                | Opcode::InlineAsm
+                | Opcode::InlineAsmBr
+                | Opcode::Memcpy
+                | Opcode::Memmove
+                | Opcode::Memset
+                | Opcode::AtomicLoad
+                | Opcode::AtomicStore
+                | Opcode::AtomicRmw
+                | Opcode::AtomicCmpXchg
+                | Opcode::Fence
+                | Opcode::VecMaskedLoad
+                | Opcode::VecMaskedStore
+                | Opcode::UDiv
+                | Opcode::SDiv
+                | Opcode::URem
+                | Opcode::SRem
+                | Opcode::FPToSI
+                | Opcode::FPToUI
+                | Opcode::Trap
+                | Opcode::Unreachable
+                | Opcode::Resume
+                | Opcode::CatchSwitch
+                | Opcode::CatchRet
+                | Opcode::CleanupRet
+                | Opcode::LifetimeStart
+                | Opcode::LifetimeEnd => return false,
+                _ => {}
+            }
+        }
+    }
+
+    for key in key_order {
+        if bad_keys.contains(&key) {
+            continue;
+        }
+        let Some(&rep_ptr) = key_rep.get(&key) else {
+            continue;
+        };
+        if ptr_base_noescape_slot(func, escapes, rep_ptr).is_none()
+            && ptr_base_safe_noalias_param(func, param_safe, rep_ptr).is_none()
+        {
+            continue;
+        }
+        let ty = key_ty[&key];
+        let sz = u64::from(ty.byte_size(ptr_bytes).unwrap());
+        let d_st = decomp_cache
+            .entry(rep_ptr)
+            .or_insert_with(|| decompose_ptr(func, module, rep_ptr))
+            .clone();
+
+        // Must not alias any load or any non-matching store in the loop.
+        let disjoint_loads = loads.iter().all(|&(lp_v, lsz)| {
+            let d_l = decomp_cache
+                .entry(lp_v)
+                .or_insert_with(|| decompose_ptr(func, module, lp_v));
+            alias_decomposed_with_param_safe(func, escapes, param_safe, &d_st, sz, d_l, lsz)
+                == AliasResult::NoAlias
+        });
+        if !disjoint_loads {
+            continue;
+        }
+        let mut min_align = u32::MAX;
+        let mut match_iids: FxHashSet<InstId> = FxHashSet::default();
+        let mut alias_conflict = false;
+        for &(sk, siid, sp, ssz, salign) in &all_stores {
+            if sk == key {
+                match_iids.insert(siid);
+                min_align = min_align.min(salign);
+            } else {
+                let d_o = decomp_cache
+                    .entry(sp)
+                    .or_insert_with(|| decompose_ptr(func, module, sp));
+                if alias_decomposed_with_param_safe(func, escapes, param_safe, &d_st, sz, d_o, ssz)
+                    != AliasResult::NoAlias
+                {
+                    alias_conflict = true;
+                    break;
+                }
+            }
+        }
+        if alias_conflict || match_iids.is_empty() {
+            continue;
+        }
+
+        // Dry-run definite-store dataflow across the loop DAG: require every exiting block
+        // to be definitely written on every path from `lp.header` (so exit writeback needs
+        // no preheader load, no dirty flag, and introduces zero speculative writes).
+        let mut def_out: FxHashMap<BlockId, bool> = FxHashMap::default();
+        for &bb in &topo {
+            let mut written = if bb == lp.header {
+                false
+            } else {
+                let mut preds = cfg_info
+                    .preds(bb)
+                    .iter()
+                    .copied()
+                    .filter(|p| loop_blocks.contains(p) && !backedges.contains(&(*p, bb)));
+                preds.all(|p| def_out.get(&p).copied().unwrap_or(false))
+            };
+            for iid in func.block_insts(bb) {
+                if match_iids.contains(&iid) {
+                    written = true;
+                }
+            }
+            def_out.insert(bb, written);
+        }
+        if !exit_edges
+            .iter()
+            .all(|&(ex_src, _)| def_out.get(&ex_src).copied().unwrap_or(false))
+        {
+            continue;
+        }
+
+        // Commit: walk DAG in topo order building merge Phis as needed, unlink in-loop stores,
+        // and write back the final stored value once on each exiting edge.
+        let mut block_out_val: FxHashMap<BlockId, Option<ValueId>> = FxHashMap::default();
+        let mut to_unlink: Vec<InstId> = Vec::new();
+        for &bb in &topo {
+            let mut cur_val: Option<ValueId> = if bb == lp.header {
+                None
+            } else {
+                let incomings: Vec<(BlockId, Option<ValueId>)> = cfg_info
+                    .preds(bb)
+                    .iter()
+                    .copied()
+                    .filter(|p| loop_blocks.contains(p) && !backedges.contains(&(*p, bb)))
+                    .map(|p| (p, block_out_val.get(&p).copied().flatten()))
+                    .collect();
+                if incomings.is_empty() || incomings.iter().any(|&(_, v)| v.is_none()) {
+                    None
+                } else {
+                    let vals: Vec<(BlockId, ValueId)> =
+                        incomings.into_iter().map(|(p, v)| (p, v.unwrap())).collect();
+                    let first = vals[0].1;
+                    if vals.iter().all(|&(_, v)| v == first) {
+                        Some(first)
+                    } else {
+                        Some(emit_loop_merge_phi(
+                            func, cfg_info, loop_blocks, &backedges, bb, ty, &vals,
+                        ))
+                    }
+                }
+            };
+            let insts: Vec<InstId> = func.block_insts(bb).collect();
+            for iid in insts {
+                if match_iids.contains(&iid) {
+                    let ops = func.inst_raw_operands(&func.insts[iid.index()]);
+                    cur_val = Some(ValueId::new(ops[1]));
+                    to_unlink.push(iid);
+                }
+            }
+            block_out_val.insert(bb, cur_val);
+        }
+
+        for iid in to_unlink {
+            unlink_inst_clean(func, iid);
+        }
+        let align = min_align.max(1);
+        for (ex_src, ex_dst) in exit_edges {
+            let wb_val = block_out_val[&ex_src].expect("guaranteed written on exit");
+            let wb_bb = func.create_block();
+            func.blocks[wb_bb.index()].region = func.blocks[ex_dst.index()].region;
+            func.blocks[wb_bb.index()].cold = func.blocks[ex_dst.index()].cold;
+            let (s_start, s_len) = func.push_operands(&[rep_ptr.raw(), wb_val.raw(), align]);
+            func.append_inst(
+                wb_bb,
+                Inst {
+                    op: Opcode::Store,
+                    flags: InstFlags::NONE,
+                    result: ValueId::INVALID,
+                    ops_start: s_start,
+                    ops_len: s_len,
+                    aux: 0,
+                },
+            );
+            let (j_start, j_len) = func.push_operands(&[ex_dst.raw()]);
+            func.append_inst(
+                wb_bb,
+                Inst {
+                    op: Opcode::Jump,
+                    flags: InstFlags::NONE,
+                    result: ValueId::INVALID,
+                    ops_start: j_start,
+                    ops_len: j_len,
+                    aux: 0,
+                },
+            );
+            replace_terminator_target(func, ex_src, ex_dst, wb_bb);
+            rename_phi_pred(func, ex_dst, ex_src, wb_bb);
+        }
+        return true;
+    }
+    false
+}
+
 /// Profitability only. The caller still proves dereferenceability at the
 /// original entry edge and checks for loop clobbers before moving the load.
 pub(in crate::passes) fn allow_large_loop_load(
@@ -659,5 +1255,132 @@ mod tests {
             "load from NO_ALIAS param saved only to exit-read slot should hoist out of loop"
         );
         assert!(count(f, entry, Opcode::Load) >= 2);
+    }
+
+    #[test]
+    fn promotes_nested_cursor_slot_when_sibling_branch_escapes_slot() {
+        let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let escape_fn = mb.declare_extern(
+            "consume_cursor_ref",
+            wz_ir::Signature::new(vec![TypeId::PTR], vec![], CallingConv::C),
+        );
+        let fid = mb.declare_function(
+            "parse_host_like",
+            vec![TypeId::PTR, TypeId::PTR, TypeId::I64, TypeId::I1],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        let mut fb = mb.build_function(fid);
+        let start = fb.param(0);
+        let end = fb.param(1);
+        let count_n = fb.param(2);
+        let take_slow = fb.param(3);
+        let cur_slot = fb.create_slot(8, 8);
+        let holder_slot = fb.create_slot(8, 8);
+
+        let [entry, slow, pre, outer_hdr, inner_hdr, b1, b2, inner_join, outer_latch, exit] =
+            [(); 10].map(|_| fb.create_block());
+
+        fb.switch_to_block(entry);
+        let cur_p = fb.addr_of_slot(cur_slot);
+        let hold_p = fb.addr_of_slot(holder_slot);
+        fb.store(cur_p, start, 8);
+        let c0 = fb.const_int(TypeId::I64, 0);
+        let c1 = fb.const_int(TypeId::I64, 1);
+        let c2 = fb.const_int(TypeId::I64, 2);
+        let c128 = fb.const_int(TypeId::I8, 128);
+        let c_tab = fb.const_int(TypeId::I8, 9);
+        fb.branch(take_slow, slow, pre);
+
+        // Disjoint sibling branch escapes `cur_slot` by storing its address into `holder_slot`.
+        fb.switch_to_block(slow);
+        fb.store(hold_p, cur_p, 8);
+        fb.call(escape_fn, &[hold_p], TypeId::VOID, None, None);
+        fb.jump(exit);
+
+        fb.switch_to_block(pre);
+        let nonzero = fb.icmp(ICmpPred::Ne, count_n, c0);
+        fb.branch(nonzero, outer_hdr, exit);
+
+        fb.switch_to_block(outer_hdr);
+        let (rem_phi, rem) = fb.phi(TypeId::I64, &[(pre, count_n)]);
+        let cur0 = fb.load(cur_p, TypeId::PTR, 8);
+        let at_eof0 = fb.icmp(ICmpPred::Eq, cur0, end);
+        fb.branch(at_eof0, exit, inner_hdr);
+
+        fb.switch_to_block(inner_hdr);
+        let (in_cur_phi, in_cur) = fb.phi(TypeId::PTR, &[(outer_hdr, cur0)]);
+        let next1 = fb.ptr_offset(in_cur, c1);
+        fb.store(cur_p, next1, 8);
+        let ch = fb.load(in_cur, TypeId::I8, 1);
+        let is_ascii = fb.icmp(ICmpPred::Ult, ch, c128);
+        fb.branch(is_ascii, b1, b2);
+
+        fb.switch_to_block(b1);
+        fb.jump(inner_join);
+
+        fb.switch_to_block(b2);
+        let next2 = fb.ptr_offset(next1, c1);
+        fb.store(cur_p, next2, 8);
+        fb.jump(inner_join);
+
+        fb.switch_to_block(inner_join);
+        let (_, adv) = fb.phi(TypeId::PTR, &[(b1, next1), (b2, next2)]);
+        let is_tab = fb.icmp(ICmpPred::Eq, ch, c_tab);
+        let more_in = fb.icmp(ICmpPred::Ne, adv, end);
+        let skip_again = fb.binop(Opcode::And, wz_ir::InstFlags::NONE, is_tab, more_in);
+        fb.add_phi_incoming(in_cur_phi, inner_join, adv);
+        fb.branch(skip_again, inner_hdr, outer_latch);
+
+        fb.switch_to_block(outer_latch);
+        let rem_next = fb.sub(rem, c1);
+        fb.add_phi_incoming(rem_phi, outer_latch, rem_next);
+        let more_out = fb.icmp(ICmpPred::Ne, rem_next, c0);
+        fb.branch(more_out, outer_hdr, exit);
+
+        fb.switch_to_block(exit);
+        let fin = fb.load(cur_p, TypeId::PTR, 8);
+        let fin_i = fb.cast(Opcode::PtrToInt, fin, TypeId::I64);
+        let st_i = fb.cast(Opcode::PtrToInt, start, TypeId::I64);
+        let diff = fb.sub(fin_i, st_i);
+        let _ = c2;
+        fb.ret(&[diff]);
+        fb.finish();
+
+        let before = mb.finish();
+        let after = optimize(&before, fid);
+        let f = after.defined_func(fid).unwrap();
+        assert_eq!(count(f, inner_hdr, Opcode::Store), 0, "inner_hdr cursor store should sink");
+        assert_eq!(count(f, b2, Opcode::Store), 0, "b2 cursor store should sink");
+        assert_eq!(count(f, outer_hdr, Opcode::Load), 0, "outer_hdr cursor load should promote");
+
+        // Verify interpreter parity on fast path with tabs + ASCII + multi-byte bytes.
+        let bytes = b"a\t\tb\x80xc\td";
+        let eval = |m: &Module, n: i64| {
+            let mut interp = Interpreter::new(m, InterpConfig::default());
+            let base = interp.memory_mut().alloc_external(bytes, 1, false);
+            let end_p = wz_ir::Pointer {
+                alloc: base.alloc,
+                offset: base.offset + bytes.len() as i64,
+            };
+            interp
+                .run(
+                    fid,
+                    &[
+                        InterpValue::Ptr(base),
+                        InterpValue::Ptr(end_p),
+                        InterpValue::i64(n),
+                        InterpValue::bool_val(false),
+                    ],
+                )
+                .unwrap()
+                .status
+        };
+        for n in [0i64, 1, 2, 3, 4, 10] {
+            let exp = eval(&before, n);
+            assert!(matches!(&exp, InterpStatus::Returned(_)));
+            assert_eq!(eval(&after, n), exp);
+        }
     }
 }

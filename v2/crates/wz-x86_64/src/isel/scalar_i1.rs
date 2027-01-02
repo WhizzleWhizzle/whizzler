@@ -6,16 +6,212 @@
 //! in bits `0..7`) prevents `not al` (`0x00 -> 0xFF`, `0x01 -> 0xFE`), `neg al`,
 //! `add`/`sub`, and signed `cmp` from corrupting boolean comparisons or stores.
 
-use wz_ir::{FCmpPred, ICmpPred, Inst, Opcode, TypeId, ValueFlags, ValueId};
+use wz_ir::{FCmpPred, ICmpPred, Inst, InstFlags, Opcode, TypeId, ValueFlags, ValueId};
 use wz_regalloc::{RegClass, VReg};
 
 use crate::CodegenError;
 use crate::enc::regs::{Cc, Gpr, GprSize};
 use crate::regs::preg_gpr;
-use crate::vcode::{AluOp, Bmi2Op, MKind, UnaryOp, def_any, def_fixed, def_tied, use_any, use_fixed};
+use crate::vcode::{
+    AluOp, Bmi2Op, MKind, UnaryOp, VAddr, def_any, def_fixed, def_tied, use_any, use_fixed,
+};
 
 use super::super::LowerCtx;
 use super::int_gpr_size;
+
+/// Reuses the free `rdx` remainder from a same-block hardware `MKind::DivRem` when lowering
+/// `Sub(x, Mul(UDiv/SDiv(x, d), d))` (as rewritten by `gvn_overflow` for div+rem sharing),
+/// letting backend DCE delete the dead `imul`.
+pub(super) fn try_lower_sub_div_rem(
+    ctx: &mut LowerCtx<'_>,
+    ty: TypeId,
+    lhs_v: ValueId,
+    rhs_v: ValueId,
+    dst: VReg,
+) -> Result<bool, CodegenError> {
+    if ctx.div_rem_cache.is_empty() {
+        return Ok(false);
+    }
+    let Some(mul_inst) = ctx.same_block_def(rhs_v) else {
+        return Ok(false);
+    };
+    if mul_inst.op != Opcode::Mul {
+        return Ok(false);
+    }
+    let mops = ctx.func.inst_raw_operands(&mul_inst);
+    if mops.len() < 2 {
+        return Ok(false);
+    }
+    let (a, b) = (ValueId::new(mops[0]), ValueId::new(mops[1]));
+    let rem_vreg = ctx
+        .div_rem_cache
+        .get(&a)
+        .filter(|&&(qty, qlhs, qrhs, _)| qty == ty && qlhs == lhs_v && qrhs == b)
+        .or_else(|| {
+            ctx.div_rem_cache
+                .get(&b)
+                .filter(|&&(qty, qlhs, qrhs, _)| qty == ty && qlhs == lhs_v && qrhs == a)
+        })
+        .map(|&(_, _, _, r)| r);
+    let Some(rem) = rem_vreg else {
+        return Ok(false);
+    };
+    ctx.vcode
+        .push_inst(MKind::Copy, &[use_any(rem), def_any(dst)]);
+    Ok(true)
+}
+
+fn ensure_scalar_accessed_slots<'a>(ctx: &'a mut LowerCtx<'_>) -> &'a [bool] {
+    if ctx.scalar_accessed_slots.is_none() {
+        let mut accessed = vec![false; ctx.func.slots.len()];
+        if !accessed.is_empty() {
+            for blk in &ctx.cfg.blocks {
+                let Some(ir_bb) = blk.ir else { continue };
+                for iid in ctx.func.block_insts(ir_bb) {
+                    let inst = ctx.func.insts[iid.index()];
+                    if inst.flags.contains(InstFlags::VOLATILE) {
+                        continue;
+                    }
+                    let (ptr_v, ty) = match inst.op {
+                        Opcode::Load => {
+                            let ops = ctx.func.inst_raw_operands(&inst);
+                            if ops.is_empty() || !inst.result.is_valid() {
+                                continue;
+                            }
+                            (ValueId::new(ops[0]), ctx.result_ty(inst))
+                        }
+                        Opcode::Store => {
+                            let ops = ctx.func.inst_raw_operands(&inst);
+                            if ops.len() < 2 {
+                                continue;
+                            }
+                            (ValueId::new(ops[0]), ctx.val_ty(ValueId::new(ops[1])))
+                        }
+                        _ => continue,
+                    };
+                    if !matches!(ty.byte_size(8), Some(1 | 2 | 4 | 8)) || ty.is_vec() {
+                        continue;
+                    }
+                    if let Some((slot, _)) = super::scalar_peep::resolve_slot_offset(ctx, ptr_v)
+                        && (slot as usize) < accessed.len()
+                    {
+                        accessed[slot as usize] = true;
+                    }
+                }
+            }
+        }
+        ctx.scalar_accessed_slots = Some(accessed);
+    }
+    ctx.scalar_accessed_slots.as_deref().unwrap()
+}
+
+/// Lowers 16/24/32-byte non-volatile `Opcode::Memcpy` via 64-bit GPR load/store pairs
+/// whenever either endpoint points into a local `StackSlot` that has `<= 8`-byte scalar
+/// accesses in the function, avoiding 15-cycle Intel/AMD store-to-load forwarding (STLF)
+/// stalls from mismatched 16-byte `movdqu` vs 8-byte scalar `mov` traffic.
+pub(super) fn try_lower_gpr_inline_copy(
+    ctx: &mut LowerCtx<'_>,
+    dst_v: ValueId,
+    src_v: ValueId,
+    len: u128,
+) -> Result<bool, CodegenError> {
+    if !matches!(len, 16 | 24 | 32) || ctx.func.slots.is_empty() {
+        return Ok(false);
+    }
+    let dst_slot = super::scalar_peep::resolve_slot_offset(ctx, dst_v);
+    let src_slot = super::scalar_peep::resolve_slot_offset(ctx, src_v);
+    if dst_slot.is_none() && src_slot.is_none() {
+        return Ok(false);
+    }
+    let accessed = ensure_scalar_accessed_slots(ctx);
+    let hits_scalar_slot = dst_slot
+        .is_some_and(|(s, _)| accessed.get(s as usize).copied().unwrap_or(false))
+        || src_slot.is_some_and(|(s, _)| accessed.get(s as usize).copied().unwrap_or(false));
+    if !hits_scalar_slot {
+        return Ok(false);
+    }
+
+    const MAX_SLOT_DISP: i32 = 16 * 1024 * 1024;
+    let max_off = (len as i32) - 8;
+    let dst_frame = dst_slot.and_then(|(s, d)| {
+        let end = d.checked_add(max_off)?;
+        ((-MAX_SLOT_DISP..=MAX_SLOT_DISP).contains(&end)).then_some((s, d))
+    });
+    let src_frame = src_slot.and_then(|(s, d)| {
+        let end = d.checked_add(max_off)?;
+        ((-MAX_SLOT_DISP..=MAX_SLOT_DISP).contains(&end)).then_some((s, d))
+    });
+    let dst_reg = if dst_frame.is_none() { Some(ctx.val_reg(dst_v)?) } else { None };
+    let src_reg = if src_frame.is_none() { Some(ctx.val_reg(src_v)?) } else { None };
+
+    let chunks = (len / 8) as usize;
+    // Emit in 2-word batches (or 1 remaining) for dual-load ILP with low register pressure.
+    let mut i = 0usize;
+    while i < chunks {
+        let batch = (chunks - i).min(2);
+        let mut tmps = [VReg(0); 2];
+        for (k, slot_tmp) in tmps.iter_mut().enumerate().take(batch) {
+            let off = ((i + k) * 8) as i32;
+            let tmp = ctx.vcode.new_vreg(RegClass::Gpr64);
+            *slot_tmp = tmp;
+            if let Some((slot, base_disp)) = src_frame {
+                ctx.vcode.push_inst(
+                    MKind::Load {
+                        size: GprSize::B64,
+                        signed: false,
+                        addr: VAddr::FrameSlot {
+                            slot,
+                            disp: base_disp + off,
+                        },
+                    },
+                    &[def_any(tmp)],
+                );
+            } else {
+                ctx.vcode.push_inst(
+                    MKind::Load {
+                        size: GprSize::B64,
+                        signed: false,
+                        addr: VAddr::BaseDisp {
+                            base_op: 0,
+                            disp: off,
+                            seg: None,
+                        },
+                    },
+                    &[use_any(src_reg.unwrap()), def_any(tmp)],
+                );
+            }
+        }
+        for (k, &tmp) in tmps.iter().enumerate().take(batch) {
+            let off = ((i + k) * 8) as i32;
+            if let Some((slot, base_disp)) = dst_frame {
+                ctx.vcode.push_inst(
+                    MKind::Store {
+                        size: GprSize::B64,
+                        addr: VAddr::FrameSlot {
+                            slot,
+                            disp: base_disp + off,
+                        },
+                    },
+                    &[use_any(tmp)],
+                );
+            } else {
+                ctx.vcode.push_inst(
+                    MKind::Store {
+                        size: GprSize::B64,
+                        addr: VAddr::BaseDisp {
+                            base_op: 0,
+                            disp: off,
+                            seg: None,
+                        },
+                    },
+                    &[use_any(dst_reg.unwrap()), use_any(tmp)],
+                );
+            }
+        }
+        i += batch;
+    }
+    Ok(true)
+}
 
 /// Lowers `TypeId::I128` `ICmp`, short-circuiting `Eq`/`Ne` against zero (`or lo, hi`)
 /// and half-zero constants (`c_hi == 0` or `c_lo == 0`) to avoid redundant `xor r, 0`.
@@ -1246,6 +1442,72 @@ mod tests {
                 )),
                 "i128 {pred:?} 0 must not emit redundant Xor against 0"
             );
+        }
+    }
+
+    #[test]
+    fn sub_of_mul_div_reuses_hardware_divrem_remainder() {
+        for (div_op, ty) in [
+            (Opcode::UDiv, TypeId::I32),
+            (Opcode::SDiv, TypeId::I64),
+        ] {
+            let vc = lower_single_func(
+                |fb, ps| {
+                    let q = fb.binop(div_op, wz_ir::InstFlags::NONE, ps[0], ps[1]);
+                    let p = fb.mul(q, ps[1]);
+                    let r = fb.sub(ps[0], p);
+                    let sum = fb.add(q, r);
+                    fb.ret(&[sum]);
+                },
+                vec![ty, ty],
+                vec![ty],
+            );
+            assert!(
+                vc.insts
+                    .iter()
+                    .any(|i| matches!(i.kind, MKind::DivRem { .. })),
+                "expected hardware DivRem"
+            );
+            assert!(
+                !vc.insts.iter().any(|i| matches!(
+                    i.kind,
+                    MKind::AluRR { op: AluOp::Imul | AluOp::Sub, .. }
+                        | MKind::AluRI { op: AluOp::Imul | AluOp::Sub, .. }
+                )),
+                "Sub(x, Mul(Div(x, d), d)) must reuse DivRem remainder without imul/sub"
+            );
+        }
+    }
+
+    #[test]
+    fn memcpy_on_scalar_accessed_local_slot_uses_gpr_loads_and_stores() {
+        for len in [16u128, 24, 32] {
+            let vc = lower_single_func(
+                |fb, ps| {
+                    let slot = fb.create_slot(32, 8);
+                    let sp = fb.addr_of_slot(slot);
+                    let n = fb.const_int(TypeId::I64, len);
+                    fb.memcpy(sp, ps[0], n, 8, false);
+                    let off8 = fb.const_int(TypeId::I64, 8);
+                    let p8 = fb.ptr_offset(sp, off8);
+                    let v = fb.load(p8, TypeId::I64, 8);
+                    fb.ret(&[v]);
+                },
+                vec![TypeId::PTR],
+                vec![TypeId::I64],
+            );
+            assert!(
+                !vc.insts
+                    .iter()
+                    .any(|i| matches!(i.kind, MKind::InlineCopy { .. })),
+                "{len}B memcpy into scalar-accessed stack slot must avoid Vec128 InlineCopy"
+            );
+            let stores = vc
+                .insts
+                .iter()
+                .filter(|i| matches!(i.kind, MKind::Store { size: GprSize::B64, .. }))
+                .count();
+            assert_eq!(stores, (len / 8) as usize);
         }
     }
 }

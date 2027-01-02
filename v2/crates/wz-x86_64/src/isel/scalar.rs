@@ -543,6 +543,7 @@ fn lower_int_binop(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenErro
 
     let size = int_gpr_size(ty)?;
     let dst = ctx.val_reg(inst.result)?;
+    if inst.op == Opcode::Sub && scalar_i1::try_lower_sub_div_rem(ctx, ty, lhs_v, rhs_v, dst)? { return Ok(()); }
 
     // BMI1 / BMI2 and single-bit modify (`btr`/`bts`/`btc`) pattern matching on 32/64-bit ops.
     if matches!(size, GprSize::B32 | GprSize::B64) {
@@ -1243,9 +1244,8 @@ fn lower_div_rem(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError>
         ],
     );
     let dst = ctx.val_reg(inst.result)?;
-    let chosen = if want_rem { rem } else { quot };
-    ctx.vcode
-        .push_inst(MKind::Copy, &[use_any(chosen), def_any(dst)]);
+    let chosen = if want_rem { rem } else { ctx.div_rem_cache.insert(inst.result, (ty, lhs_v, rhs_v, rem)); quot };
+    ctx.vcode.push_inst(MKind::Copy, &[use_any(chosen), def_any(dst)]);
     Ok(())
 }
 
@@ -4478,10 +4478,9 @@ fn lower_mem_intrinsic(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), Codegen
                 } else {
                     32
                 };
-                if n == 0 {
-                    return Ok(());
-                }
+                if n == 0 { return Ok(()); }
                 if n <= max_inline {
+                    if !is_memmove && is_opt && scalar_i1::try_lower_gpr_inline_copy(ctx, ValueId::new(ops[0]), ValueId::new(ops[1]), n)? { return Ok(()); }
                     let len = n as u32;
                     let mut mops = vec![use_any(dst), use_any(arg1)];
                     if matches!(len, 3 | 5..=7 | 9..=15) {

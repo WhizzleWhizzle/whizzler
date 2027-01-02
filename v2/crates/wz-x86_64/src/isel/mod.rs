@@ -308,7 +308,7 @@ pub(super) struct LowerCtx<'a> {
     pub total_uses: Vec<u32>,
     /// `true` for `PtrOffset` values whose every use across all reachable blocks is a scalar/vector
     /// `Load`/`Store` address operand, enabling cross-block SIB/disp folding + backend DCE.
-    pub mem_only_ptr_offsets: Vec<bool>,
+    pub mem_only_ptr_offsets: Vec<bool>, pub scalar_accessed_slots: Option<Vec<bool>>,
     pub sret_vreg: Option<VReg>,
     pub has_calls: bool,
     pub max_out_stack: u32,
@@ -327,7 +327,7 @@ pub(super) struct LowerCtx<'a> {
     pub live_select_flags: Option<(ValueId, Cc)>, pub live_overflow_flags: Option<(ValueId, Cc)>,
     pub fp_cmp_mask_cache: FxHashMap<(ValueId, bool), VReg>,
     /// Same-block cache of signed power-of-2 bias-adjusted dividends `(lhs, size, k) -> adj`.
-    pub sdiv_pow2_adj_cache: FxHashMap<(ValueId, GprSize, u32), VReg>,
+    pub sdiv_pow2_adj_cache: FxHashMap<(ValueId, GprSize, u32), VReg>, pub div_rem_cache: FxHashMap<ValueId, (TypeId, ValueId, ValueId, VReg)>,
     /// Same-block single-use scalar `Load` results folded directly into an immediately following `ICmp(imm32)` or scalar FP op.
     pub folded_cmp_loads: FxHashSet<ValueId>, pub folded_fp_loads: FxHashSet<ValueId>,
     /// Same-block single-use scalar `Load` (`i8`/`i16`/`i32`) results folded directly into `SExt(..., i64)` (`movsx`/`movsxd`).
@@ -444,7 +444,7 @@ pub(crate) fn lower_function_with_cfg(
         func_abi,
         val_reps,
         total_uses,
-        mem_only_ptr_offsets,
+        mem_only_ptr_offsets, scalar_accessed_slots: None,
         sret_vreg,
         has_calls: false,
         max_out_stack: 0,
@@ -457,7 +457,7 @@ pub(crate) fn lower_function_with_cfg(
         fused_branch_cc: None, fused_branch_cc_pair: None,
         fused_select_conds: FxHashSet::default(),
         live_select_flags: None, live_overflow_flags: None, fp_cmp_mask_cache: FxHashMap::default(),
-        sdiv_pow2_adj_cache: FxHashMap::default(),
+        sdiv_pow2_adj_cache: FxHashMap::default(), div_rem_cache: FxHashMap::default(),
         folded_cmp_loads: FxHashSet::default(), folded_fp_loads: FxHashSet::default(),
         folded_sext_loads: FxHashSet::default(),
         folded_trunc_stores: FxHashSet::default(),
@@ -902,7 +902,7 @@ impl<'a> LowerCtx<'a> {
             self.fused_branch_cc = None; self.fused_branch_cc_pair = None;
             self.fused_select_conds.clear();
             self.live_select_flags = None; self.live_overflow_flags = None; self.fp_cmp_mask_cache.clear();
-            self.sdiv_pow2_adj_cache.clear();
+            self.sdiv_pow2_adj_cache.clear(); self.div_rem_cache.clear();
             self.folded_cmp_loads.clear(); self.folded_fp_loads.clear();
             self.folded_sext_loads.clear();
             self.folded_trunc_stores.clear();

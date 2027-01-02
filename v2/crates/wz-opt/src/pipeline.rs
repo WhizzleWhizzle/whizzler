@@ -1716,7 +1716,7 @@ impl OptPipeline {
                 Box::new(CfgSimplifyPass), Box::new(LicmPass), Box::new(InstCombinePass), Box::new(GvnPass),
                 Box::new(SimdLoopVecPass), Box::new(CfgSimplifyPass), Box::new(DseAdcePass),
             ]);
-            if level == OptLevel::Aggressive { pipe.add_function_then_cleanup(LoopUnswitchPass, vec![Box::new(SccpPass), Box::new(CfgSimplifyPass), Box::new(InstCombinePass), Box::new(DseAdcePass), Box::new(LicmPass), Box::new(SimdLoopVecPass), Box::new(CfgSimplifyPass), Box::new(DseAdcePass)]); }
+            if level == OptLevel::Aggressive { pipe.add_function_then_cleanup(LoopUnswitchPass, vec![Box::new(SccpPass), Box::new(CfgSimplifyPass), Box::new(InstCombinePass), Box::new(DseAdcePass), Box::new(LicmPass), Box::new(SimdLoopVecPass), Box::new(FillMemsetPass), Box::new(CfgSimplifyPass), Box::new(DseAdcePass)]); }
             pipe.add_function_then_cleanup(PtrIvFoldPass, vec![Box::new(DseAdcePass)]);
             pipe.add_function_then_cleanup(SwarToSimdPass, vec![Box::new(CfgSimplifyPass), Box::new(LicmPass), Box::new(InstCombinePass), Box::new(GvnPass), Box::new(CfgSimplifyPass), Box::new(DseAdcePass)]);
             pipe.add_function_then_cleanup(crate::passes::byte_membership::ByteMembershipPass, vec![Box::new(LicmPass)]);

@@ -8,6 +8,7 @@
 //! zero-trip and overflow-safe semantics. ARM64 can also broadcast a full
 //! integer word when its bytes differ.
 
+mod unroll4;
 mod wide;
 
 use rustc_hash::FxHashSet;
@@ -68,7 +69,9 @@ impl FunctionPass for FillMemsetPass {
         let ptr_bytes = cfg.target.target.pointer_bytes() as u32;
         let mut fills = Vec::new();
         let mut pair16s = Vec::new();
+        let mut unroll4s = Vec::new();
         let pair16_ok = wide::const_pair16_eligible(func, cfg);
+        let unroll4_ok = unroll4::eligible(func, cfg);
         let (cfg_info, dom, loops) = analyses.cfg_dom_loops(func);
         let escapes = compute_escape_map(func, None);
 
@@ -91,6 +94,10 @@ impl FunctionPass for FillMemsetPass {
                     wide::is_dead_prefix_init(func, m, cfg_info, dom, &plan)
                 });
                 pair16s.push((plan, dead));
+            } else if unroll4_ok
+                && let Some(plan) = unroll4::plan_struct_fill_unroll4(func, cfg_info, lp)
+            {
+                unroll4s.push(plan);
             }
         }
 
@@ -103,7 +110,7 @@ impl FunctionPass for FillMemsetPass {
         {
             changed = true;
         }
-        if fills.is_empty() && pair16s.is_empty() {
+        if fills.is_empty() && pair16s.is_empty() && unroll4s.is_empty() {
             if changed {
                 func.recompute_cfg();
                 return Ok(PreservedAnalyses::NONE);
@@ -138,6 +145,9 @@ impl FunctionPass for FillMemsetPass {
         );
         for (pair16, dead) in pair16s {
             wide::lower_const_pair16_loop(func, pair16, dead, use_avx2);
+        }
+        for plan in unroll4s {
+            unroll4::lower_struct_fill_unroll4(func, plan);
         }
         func.recompute_cfg();
         Ok(PreservedAnalyses::NONE)

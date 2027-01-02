@@ -295,20 +295,31 @@ fn lower_vec_insert_lane(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), Codeg
         );
         return Ok(());
     }
-    // `VecInsertLane(VecSplat(lo_f64), 1, hi_f64)` only needs `lo_f64`'s lane 0 for
-    // `(v)punpcklqdq`, letting VCode DCE eliminate the redundant `pshufd` splat.
+    // `VecInsertLane(VecSplat(lo_f64), 1, hi_f64)` or `VecInsertLane(VecInsertLane(_, lo_f64, 0), 1, hi_f64)`
+    // only needs `lo_f64`'s lane 0 for `(v)shufpd`/`(v)punpcklqdq`, letting VCode DCE eliminate
+    // the redundant splat or zero-init + lane-0 insert.
     // Furthermore, if `lo_f64 == VecExtractLane(v, 0)` and `hi_f64 == VecExtractLane(v, 1)`
     // from the same `V128_F64` vector `v`, the whole repack is an identity `Copy(v)`.
     if width == VecWidth::V128
         && lane == LaneType::F64
         && index == 1
         && !ctx.features.supports_avx512()
-        && let Some(splat) = ctx.same_block_def(vec_v)
-        && splat.op == Opcode::VecSplat
-        && let Some(&lo_raw) = ctx.func.inst_raw_operands(&splat).first()
-        && ctx.val_ty(ValueId::new(lo_raw)) == TypeId::F64
+        && let Some(prev) = ctx.same_block_def(vec_v)
+        && let Some(lo_v) = match prev.op {
+            Opcode::VecSplat => ctx
+                .func
+                .inst_raw_operands(&prev)
+                .first()
+                .map(|&r| ValueId::new(r)),
+            Opcode::VecInsertLane if prev.aux == 0 => ctx
+                .func
+                .inst_raw_operands(&prev)
+                .get(1)
+                .map(|&r| ValueId::new(r)),
+            _ => None,
+        }
+        && ctx.val_ty(lo_v) == TypeId::F64
     {
-        let lo_v = ValueId::new(lo_raw);
         if let Some(ex0) = ctx.same_block_def(lo_v)
             && ex0.op == Opcode::VecExtractLane
             && ex0.aux == 0
