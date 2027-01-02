@@ -559,6 +559,14 @@ impl<'a> LinkerNameKey<'a> {
     }
 }
 
+/// Whether a foreign symbol with this linkage may be missing.
+fn is_weak_linkage(linkage: IrLinkage) -> bool {
+    matches!(
+        linkage,
+        IrLinkage::WeakAny | IrLinkage::WeakOdr | IrLinkage::LinkOnceAny | IrLinkage::LinkOnceOdr
+    )
+}
+
 pub(crate) fn make_unique_linker_name<'a>(
     raw: &'a str,
     seen: &mut FxHashSet<LinkerNameKey<'a>>,
@@ -679,6 +687,42 @@ pub(crate) fn build_object_module_with_meta(
                 .collect()
         })
         .unwrap_or_default();
+
+    // 2a. A foreign static may name a function of the module, which then shares its symbol. A weak
+    //     static makes the symbol of a foreign function weak too.
+    let own_data_syms = data_sym_ids.first().copied().zip(data_sym_ids.last().copied());
+    let mut names_function = vec![false; module.data_objects.len()];
+    let mut foreign_statics: FxHashMap<LinkerNameKey<'_>, Vec<usize>> = FxHashMap::default();
+    for (idx, d) in module.data_objects.iter().enumerate() {
+        let is_alias = data_alias_map.get(&DataId(idx as u32)).is_some_and(|&(target_did, _, _)| {
+            target_did.index() < module.data_objects.len() && !is_extern_data(target_did.index())
+        });
+        if is_extern_data(idx) && !is_alias && d.section != IrDataSection::Tls && !d.name.is_empty() {
+            foreign_statics.entry(LinkerNameKey::from_raw(&d.name, obj_fmt)).or_default().push(idx);
+        }
+    }
+    if !foreign_statics.is_empty() {
+        let functions = module.func_index.iter().zip(&func_sym_ids).map(|(entry, &id)| match *entry {
+            FuncEntry::Defined(fi) => (module.functions[fi as usize].name.as_str(), id),
+            FuncEntry::Extern(ei) => (module.extern_funcs[ei as usize].name.as_str(), id),
+        });
+        let aliases = module.aliases.iter().zip(&alias_sym_ids).map(|(alias, &id)| (alias.name.as_str(), id));
+        for (name, id) in functions.chain(aliases) {
+            let Some(statics) = foreign_statics.remove(&LinkerNameKey::from_raw(name, obj_fmt)) else {
+                continue;
+            };
+            for idx in statics {
+                names_function[idx] = true;
+                data_sym_ids[idx] = id;
+                if is_weak_linkage(module.data_objects[idx].linkage)
+                    && let Some(function) = obj.extern_symbols.iter_mut().find(|symbol| symbol.id == id)
+                {
+                    function.linkage = ObjLinkage::ExternalWeak;
+                    function.weak_import = true;
+                }
+            }
+        }
+    }
 
     // 2b. On PE/COFF, synthesize paired `__imp_<linker_name>` IAT extern symbols (`SymbolKind::Data`)
     //     for `dllimport` functions and external data globals so machine codegen indirects through
@@ -997,9 +1041,7 @@ pub(crate) fn build_object_module_with_meta(
             }
         }
     }
-    if let (Some(&first_data_sym), Some(&last_data_sym)) =
-        (data_sym_ids.first(), data_sym_ids.last())
-    {
+    if let Some((first_data_sym, last_data_sym)) = own_data_syms {
         let mark_fn_relocs = |relocs: &[ObjRelocation], disallow: &mut [bool]| {
             for r in relocs {
                 if r.addend != 0
@@ -1067,6 +1109,9 @@ pub(crate) fn build_object_module_with_meta(
             continue;
         }
         if is_extern_data(idx) {
+            if names_function[idx] {
+                continue;
+            }
             let name = make_unique_name(
                 &d.name,
                 &mut seen_linker_names,
@@ -1809,5 +1854,79 @@ mod tests {
         assert!(coff_bytes.windows(b"__imp_dll_add".len()).any(|w| w == b"__imp_dll_add"));
         assert!(coff_bytes.windows(b"__imp_dll_magic".len()).any(|w| w == b"__imp_dll_magic"));
     }
-}
 
+    const NAME: &str = "hook";
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Function {
+        Defined,
+        Foreign,
+    }
+
+    /// Emits a module whose code and data refer to `hook` as a static, next to the function `hook`.
+    /// Returns the object and the symbol that code uses for the static.
+    fn static_that_names(function: Function, linkage: IrLinkage) -> (ObjectModule, ObjSymbolId) {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let holder = mb.add_data("holder", 8, IrDataSection::Data, vec![0; 8]);
+        let named = mb.add_data(NAME, 1, IrDataSection::Data, Vec::new());
+        match function {
+            Function::Foreign => {
+                mb.declare_extern(NAME, IrSignature::new(vec![], vec![], CallingConv::C));
+            }
+            Function::Defined => {
+                let hook = mb.declare_function(NAME, vec![], vec![], CallingConv::C);
+                let mut fb = mb.build_function(hook);
+                let entry = fb.create_block();
+                fb.switch_to_block(entry);
+                fb.ret(&[]);
+                fb.finish();
+            }
+        }
+        let mut module = mb.finish();
+        module.data_objects[named.index()].linkage = linkage;
+        module.data_objects[holder.index()].relocs =
+            vec![wz_ir::DataReloc::abs_ptr(0, GlobalRef::Data(named), 0)];
+        let in_code = std::cell::Cell::new(ObjSymbolId(u32::MAX));
+        let gen_code = |map: &ObjectSymbolMap| -> Result<MachineModuleCode, String> {
+            in_code.set(ObjSymbolId(map.data_syms[named.index()]));
+            let functions = module.func_index.iter().map(|_| Some(MachineFunctionCode::default())).collect();
+            Ok(MachineModuleCode { functions, ..MachineModuleCode::default() })
+        };
+        let extern_data = [named].into_iter().collect();
+        let options = EmitOptions::default();
+        let obj =
+            build_object_module_with_meta(&module, &extern_data, &target, &options, Some(&gen_code), None);
+        (obj.unwrap(), in_code.get())
+    }
+
+    fn assert_shares_a_symbol(function: Function) {
+        for linkage in [IrLinkage::External, IrLinkage::WeakAny] {
+            let (obj, in_code) = static_that_names(function, linkage);
+            let defined = obj.functions.iter().map(|f| &f.symbol);
+            let known: Vec<_> = defined.chain(&obj.extern_symbols).collect();
+            assert_eq!(known.len(), 1, "{known:?}");
+            assert_eq!((known[0].name.as_str(), known[0].id), (NAME, in_code));
+            assert_eq!(obj.data[0].relocs[0].symbol, in_code);
+        }
+    }
+
+    #[test]
+    fn code_and_data_use_the_symbol_that_a_foreign_static_shares_with_a_function() {
+        assert_shares_a_symbol(Function::Foreign);
+    }
+
+    #[test]
+    fn a_foreign_static_shares_the_symbol_of_a_defined_function() {
+        assert_shares_a_symbol(Function::Defined);
+    }
+
+    #[test]
+    fn a_weak_static_makes_the_foreign_function_with_its_name_weak() {
+        for (linkage, is_weak) in [(IrLinkage::External, false), (IrLinkage::WeakAny, true)] {
+            let (obj, _) = static_that_names(Function::Foreign, linkage);
+            let symbol = &obj.extern_symbols[0];
+            assert_eq!((symbol.linkage == ObjLinkage::ExternalWeak, symbol.weak_import), (is_weak, is_weak));
+        }
+    }
+}

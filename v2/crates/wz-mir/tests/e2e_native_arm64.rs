@@ -96,10 +96,9 @@ enum Backend {
 fn rustc(backend: Backend, src: &Path, out: &Path, args: &[&str], ir_dir: Option<&Path>) -> Output {
     let mut cmd = Command::new(nightly_rustc_path());
     if backend == Backend::Wz {
-        cmd.arg(format!("-Zcodegen-backend={}", backend_dylib_path().display()))
-            .env("RUSTC_BOOTSTRAP", "1");
+        cmd.arg(format!("-Zcodegen-backend={}", backend_dylib_path().display()));
     }
-    cmd.args(["--edition=2024", "-C", "codegen-units=1"])
+    cmd.env("RUSTC_BOOTSTRAP", "1").args(["--edition=2024", "-C", "codegen-units=1"])
         .args(args)
         .arg(src)
         .arg("-o")
@@ -495,5 +494,17 @@ fn issues_21_24_25_native_arm64_regressions() {
                 String::from_utf8_lossy(&out_ts.stdout)
             );
         }
+    }
+}
+
+/// A static with `extern_weak` linkage holds the address of the symbol it names.
+#[test]
+fn extern_weak_statics_hold_addresses() {
+    for opt in ["-Copt-level=0", "-Copt-level=3"] {
+        let out = diff_binary("extern_weak", "extern_weak.rs", &[opt]);
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "weak Some(5) direct 5 atoi 12345 environ true\n"
+        );
     }
 }

@@ -48,6 +48,7 @@ pub mod fast_delta;
 pub mod fast_deps;
 pub mod intrinsics;
 pub mod live_patch;
+pub(crate) mod import_linkage;
 pub(crate) mod llvm_intrinsics;
 pub(crate) mod llvm_intrinsics_ext;
 pub mod lto;
