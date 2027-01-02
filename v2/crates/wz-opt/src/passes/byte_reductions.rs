@@ -1,17 +1,7 @@
-//! Bounded-chunk 4×16B (`64B`/iter) byte-predicate and byte-`popcnt` reduction loop
-//! vectorizer (`06-wz-opt.md` §5.3).
-//!
-//! Vectorizes counted loops over contiguous byte slices `ptr[start..end]` accumulating
-//! either:
-//! - a pure byte predicate (`b == c`, `(b & m) == c`, `lo <= b && b <= hi`, `b == c1 || b == c2`,
-//!   general boolean combinations of byte comparisons), with `Delta_max = 1`, `K_max = 255`; OR
-//! - byte `popcnt` (`Popcnt(i8)` -> `ZExt` -> `Add`), with `Delta_max = 8`, `K_max = 31`.
-//!
-//! Maintains 4 independent `V128(I8)` accumulators (`acc0..acc3`) across bounded inner
-//! chunks of at most `K_max` iterations (mathematically guaranteeing zero 8-bit lane
-//! overflow), drains horizontally via `VecUDot(acc_r, [1u8; 16]) -> V128(I32)` +
-//! `VecReduceAdd -> I32` (+ `ZExt`), followed by a `1×16B` cleanup loop and an exact
-//! scalar remainder loop with zero speculative over-reads.
+//! Bounded-chunk 4×16B (`64B`/iter) byte-predicate, boolean OR/AND, and byte-`popcnt`
+//! reduction loop vectorizer (`06-wz-opt.md` §5.3).
+#[path = "byte_reductions_bool.rs"]
+mod bool_red;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use wz_ir::{
@@ -57,6 +47,7 @@ pub(crate) fn can_vectorize_byte_reduction(
     loops.loops.iter().rev().any(|lp| {
         lp.children.is_empty()
             && (analyze_byte_reduction_loop(func, cfg_info, lp, cold_tiers, cfg).is_some()
+                || bool_red::analyze_bool_byte_reduction_loop(func, cfg_info, lp, cold_tiers, cfg).is_some()
                 || analyze_word_popcnt_loop(func, lp, cold_tiers, cfg).is_some())
     })
 }
@@ -76,12 +67,10 @@ impl FunctionPass for ByteReductionsPass {
         cfg: &OptPipelineConfig,
         analyses: &mut FunctionAnalysisCache,
     ) -> Result<PreservedAnalyses, String> {
-        if func.blocks.is_empty()
-            || func.name.ends_with(".__wz_v3")
-            || !has_byte_reduction_candidate(func)
-        {
+        if func.blocks.is_empty() || !has_byte_reduction_candidate(func) {
             return Ok(PreservedAnalyses::ALL);
         }
+        let is_v3 = func.name.ends_with(".__wz_v3");
 
         let orig_blocks = func.blocks.len();
         let mut changed = false;
@@ -102,13 +91,15 @@ impl FunctionPass for ByteReductionsPass {
                     {
                         continue;
                     }
-                    if let Some(plan) =
-                        analyze_byte_reduction_loop(func, cfg_info, lp, cold_tiers, cfg)
-                    {
+                    if !is_v3 && let Some(plan) = analyze_byte_reduction_loop(func, cfg_info, lp, cold_tiers, cfg) {
                         found = Some(ReductionPlan::Byte(plan));
                         break;
                     }
-                    if let Some(plan) = analyze_word_popcnt_loop(func, lp, cold_tiers, cfg) {
+                    if let Some(plan) = bool_red::analyze_bool_byte_reduction_loop(func, cfg_info, lp, cold_tiers, cfg) {
+                        found = Some(ReductionPlan::Bool(plan));
+                        break;
+                    }
+                    if !is_v3 && let Some(plan) = analyze_word_popcnt_loop(func, lp, cold_tiers, cfg) {
                         found = Some(ReductionPlan::WordPopcnt(plan));
                         break;
                     }
@@ -130,6 +121,11 @@ impl FunctionPass for ByteReductionsPass {
                         &p,
                         cfg,
                     );
+                }
+                ReductionPlan::Bool(p) => {
+                    claimed.insert(p.hdr);
+                    let (cfg_info, dom) = analyses.take_cfg_and_dom();
+                    bool_red::emit_bool_byte_reduction_vectorized(func, cfg_info.as_ref().unwrap(), dom.as_ref().unwrap(), &p);
                 }
                 ReductionPlan::WordPopcnt(p) => {
                     claimed.insert(p.hdr);
@@ -279,6 +275,7 @@ impl ReductionKind {
 
 enum ReductionPlan {
     Byte(ByteReductionPlan),
+    Bool(bool_red::BoolByteReductionPlan),
     WordPopcnt(WordPopcntPlan),
 }
 

@@ -118,6 +118,56 @@ pub(super) fn fold(
     let a_def = defining_inst(func, a);
     let b_def = defining_inst(func, b);
 
+    // 0. Constant-reassociation: `(x + C1) - C2 -> x + (C1 - C2)` and `(x - C1) - C2 -> x - (C1 + C2)`.
+    if let (Some(ad), Some((c2, _))) = (a_def, const_int_of(func, b)) {
+        let a_ops = func.inst_raw_operands(&ad);
+        if a_ops.len() >= 2 {
+            let (a0, a1) = (ValueId::new(a_ops[0]), ValueId::new(a_ops[1]));
+            match ad.op {
+                Opcode::Add => {
+                    let pair = if let Some((c1, _)) = const_int_of(func, a1) {
+                        Some((a0, c1))
+                    } else if let Some((c1, _)) = const_int_of(func, a0) {
+                        Some((a1, c1))
+                    } else {
+                        None
+                    };
+                    if let Some((x, c1)) = pair {
+                        let d = mask_bits(c1.wrapping_sub(c2), bits);
+                        return Some(if d == 0 {
+                            Action::ReplaceWithValue(x)
+                        } else {
+                            Action::RewriteBinary {
+                                op: Opcode::Add,
+                                flags: InstFlags::NONE,
+                                lhs: x,
+                                rhs_const: d,
+                                ty: res_ty,
+                            }
+                        });
+                    }
+                }
+                Opcode::Sub => {
+                    if let Some((c1, _)) = const_int_of(func, a1) {
+                        let s = mask_bits(c1.wrapping_add(c2), bits);
+                        return Some(if s == 0 {
+                            Action::ReplaceWithValue(a0)
+                        } else {
+                            Action::RewriteBinary {
+                                op: Opcode::Sub,
+                                flags: InstFlags::NONE,
+                                lhs: a0,
+                                rhs_const: s,
+                                ty: res_ty,
+                            }
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     // 1. `a - (a - y) -> y` and `a - (a + c) -> -c` (exact mod 2^W).
     if let Some(bd) = b_def {
         let b_ops = func.inst_raw_operands(&bd);
@@ -635,6 +685,51 @@ mod tests {
                 .filter(|&iid| f.insts[iid.index()].op == Opcode::Sub)
                 .count();
             assert_eq!(subs, 0, "all three slice-length Sub expressions must cancel cleanly");
+        }
+    }
+
+    #[test]
+    fn folds_add_sub_const_reassoc_and_not_icmp() {
+        let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function("reassoc_and_not", vec![TypeId::I8], vec![TypeId::I8], CallingConv::Rust);
+        {
+            let mut fb = mb.build_function(fid);
+            let b = fb.param(0);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            let c10 = fb.const_int(TypeId::I8, 0x0A);
+            let c61 = fb.const_int(TypeId::I8, 0x61);
+            let c9 = fb.const_int(TypeId::I8, 9);
+            let t1 = fb.add(b, c10);
+            let hex = fb.sub(t1, c61);
+            let eq = fb.icmp(wz_ir::ICmpPred::Eq, b, c9);
+            let ne = fb.unop(Opcode::Not, wz_ir::InstFlags::NONE, eq);
+            let ne8 = fb.cast(Opcode::ZExt, ne, TypeId::I8);
+            let out = fb.add(hex, ne8);
+            fb.ret(&[out]);
+            fb.finish();
+        }
+        let m = mb.finish();
+        let mut pipe = OptPipeline::empty(OptPipelineConfig::for_level(OptLevel::Aggressive, target));
+        pipe.add_function_pass(InstCombinePass);
+        pipe.add_function_pass(DseAdcePass);
+        for &v in &[0u8, 9, b'a', b'f', 255] {
+            let after = diff_check_pipeline(
+                &m,
+                &pipe,
+                fid,
+                &[InterpValue::Int { bits: u128::from(v), width: 8 }],
+                InterpConfig::default(),
+            )
+            .unwrap();
+            let f = after.defined_func(fid).unwrap();
+            let ops: Vec<Opcode> = f
+                .block_insts(wz_ir::BlockId::new(0))
+                .map(|i| f.insts[i.index()].op)
+                .collect();
+            assert!(!ops.contains(&Opcode::Sub), "(b + 0x0A) - 0x61 must fold to single Add");
+            assert!(!ops.contains(&Opcode::Not), "Not(ICmp(Eq)) must fold to ICmp(Ne)");
         }
     }
 }

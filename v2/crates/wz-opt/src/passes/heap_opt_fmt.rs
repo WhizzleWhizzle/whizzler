@@ -130,6 +130,20 @@ fn direct(f: &Function, i: &Inst) -> Option<FuncId> {
     }
 }
 
+fn direct_allow_cleanup_funclet(f: &Function, i: &Inst) -> Option<FuncId> {
+    if !matches!(i.op, Opcode::Call | Opcode::Invoke | Opcode::TailCall) {
+        return None;
+    }
+    let cd = f.aux_calls.get(i.aux as usize)?;
+    let ok_funclet = cd
+        .funclet
+        .is_none_or(|tok| def(f, tok).is_some_and(|pad| pad.op == Opcode::CleanupPad));
+    match cd.target {
+        CallTarget::Direct(id) if ok_funclet => Some(id),
+        _ => None,
+    }
+}
+
 fn def(f: &Function, v: ValueId) -> Option<&Inst> {
     let m = f.value_meta(v)?;
     if m.flags.contains(ValueFlags::IS_PARAM) {
@@ -729,7 +743,7 @@ impl Proof<'_> {
     }
 
     fn drop_call(&self, i: &Inst, p: ValueId) -> bool {
-        direct(self.f, i).is_some_and(|cid| {
+        direct_allow_cleanup_funclet(self.f, i).is_some_and(|cid| {
             self.s.format.drops.contains(&cid) && !i.result.is_valid()
                 && matches!(i.op, Opcode::Call | Opcode::Invoke)
                 && call_arg_slice(self.f, i) == [p.raw()]
@@ -886,7 +900,7 @@ impl Proof<'_> {
                 }
                 Opcode::Jump if ops == [join.raw()] => {}
                 Opcode::Call if call.is_none() && i.result.is_invalid()
-                    && self.s.dealloc_callees.contains(&direct(f, i)?)
+                    && self.s.dealloc_callees.contains(&direct_allow_cleanup_funclet(f, i)?)
                     && ops.len() == 3 && roots.contains(&ValueId::new(ops[0]))
                     && reload.is_none_or(|v| v.raw() == ops[0] && users(&self.uses, v) == [id])
                     && ops[1] == cap.raw() && int(f, ops[2]) == Some(1) =>
@@ -956,7 +970,9 @@ impl Proof<'_> {
                     cleanups.insert(dst_slot);
                 } else if caps.contains(&v) && i.op == Opcode::ICmp {
                     plan.frees.insert(self.guard(i, v, slot, roots)?);
-                } else if direct(f, i).is_some_and(|cid| self.s.dealloc_callees.contains(&cid)) {
+                } else if direct_allow_cleanup_funclet(f, i)
+                    .is_some_and(|cid| self.s.dealloc_callees.contains(&cid))
+                {
                     required.insert(id);
                 } else if caps.contains(&v) {
                     return None;
@@ -1098,8 +1114,11 @@ fn decimal(b: &mut FunctionBuilder<'_>, x: ValueId, signed: bool) -> (ValueId, V
         b.select(sign, minus, x)
     } else { x };
     let pre = b.current_block();
+    let region = b.func().blocks[pre.index()].region;
     let digits = b.create_block();
     let done = b.create_block();
+    b.func_mut().blocks[digits.index()].region = region;
+    b.func_mut().blocks[done.index()].region = region;
     b.jump(digits);
     b.switch_to_block(digits);
     let (count_phi, count) = b.phi(WORD, &[(pre, end)]);
@@ -1165,6 +1184,7 @@ fn emit(f: &mut Function, plan: Plan) {
         unlink_inst_clean(f, cap);
     }
     let entry = f.inst_links[id.index()].block;
+    let entry_region = f.blocks[entry.index()].region;
     let slow = split_block_before(f, entry, id);
     let join = if !plan.dynamic {
         neutralize_void_call_or_invoke(f, id);
@@ -1175,6 +1195,7 @@ fn emit(f: &mut Function, plan: Plan) {
     } else if f.insts[id.index()].op == Opcode::Invoke {
         let normal = BlockId::new(f.inst_raw_operands(&f.insts[id.index()])[0]);
         let merge = f.create_block();
+        f.blocks[merge.index()].region = entry_region;
         rename_phi_pred(f, normal, slow, merge);
         replace_terminator_target(f, slow, normal, merge);
         append_jump(f, merge, normal);
@@ -1225,6 +1246,7 @@ fn emit(f: &mut Function, plan: Plan) {
         let small = b.icmp(ICmpPred::Ule, total, limit);
         let fast = bin(&mut b, Opcode::And, ok, small);
         let write = b.create_block();
+        b.func_mut().blocks[write.index()].region = entry_region;
         b.branch(fast, write, slow);
         b.switch_to_block(write);
     }
@@ -1796,6 +1818,115 @@ mod tests {
         assert!(
             !has_format_inner(&m, caller),
             "FormatOptPass must eliminate format_inner after HeapOptPass cold-slot promotion + SROA"
+        );
+    }
+
+    #[test]
+    fn eliminates_format_inner_with_win64_seh_cleanup_pad_drop_glue() {
+        use crate::pipeline::{OptPipeline, OptPipelineConfig};
+        use wz_target::OptLevel;
+
+        let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let template = mb.add_data("tpl_seh", 1, DataSection::Rodata, b"\x07/users/\xc0\x05/role\x00".to_vec());
+        let inner = mb.declare_extern(INNER, Signature::new(vec![PTR; 3], vec![], CallingConv::Rust));
+        let dec = mb.declare_extern(DEC, Signature::new(vec![PTR; 2], vec![TypeId::I1], CallingConv::Rust));
+        let free = mb.declare_extern("___rust_dealloc", Signature::new(vec![PTR, WORD, WORD], vec![], CallingConv::C));
+        let pers = mb.declare_extern("__CxxFrameHandler3", Signature::new(vec![], vec![], CallingConv::C));
+        let glue = mb.declare_extern(
+            "_RINvNtCs3Mbqmm7sLvX_4core3ptr9drop_glueINtNtCsbcuKvCLKbtn_5alloc3vec3VechEECsfslrzzTsmuI_10systems100.__wzs_ti_c_dc38a7757291bbe7",
+            Signature::new(vec![PTR], vec![], CallingConv::Rust),
+        );
+        let reader = mb.declare_function(
+            "_RNvMs0_NtCsiiGVEXL01Uk_10serde_json5valueNtB5_5Value7pointer",
+            vec![PTR, PTR, WORD],
+            vec![PTR],
+            CallingConv::Rust,
+        );
+        {
+            let mut b = mb.build_function(reader);
+            let bb = b.create_block();
+            b.switch_to_block(bb);
+            let p = b.param(0);
+            b.ret(&[p]);
+            b.finish();
+        }
+        let caller = mb.declare_function("caller_seh", vec![PTR, WORD], vec![PTR], CallingConv::Rust);
+        {
+            let mut b = mb.build_function(caller);
+            b.func_mut().meta.personality = Some(pers);
+            let [entry, bb_ok, bb_after_ptr, bb_free, bb_empty, bb_done, bb_unwind, bb_unwind_ptr] =
+                std::array::from_fn(|_| b.create_block());
+            b.switch_to_block(entry);
+            let (doc, idx) = (b.param(0), b.param(1));
+            let idx_slot = b.create_slot(8, 8);
+            let args_slot = b.create_slot(16, 8);
+            let sret = b.create_slot(24, 8);
+            let idx_p = b.addr_of_slot(idx_slot);
+            b.store(idx_p, idx, 8);
+            let args_p = b.addr_of_slot(args_slot);
+            let fn_p = b.addr_of_func(dec);
+            let args1 = offset(&mut b, args_p, 8);
+            b.store(args_p, idx_p, 8);
+            b.store(args1, fn_p, 8);
+            let sret_p = b.addr_of_slot(sret);
+            let tpl = b.addr_of_data(template);
+            b.invoke(inner, &[sret_p, tpl, args_p], TypeId::VOID, bb_ok, bb_unwind, None, None);
+
+            b.switch_to_block(bb_ok);
+            let ptr_f = offset(&mut b, sret_p, 8);
+            let len_f = offset(&mut b, sret_p, 16);
+            let data = b.load(ptr_f, PTR, 8);
+            let len = b.load(len_f, WORD, 8);
+            let (_, val) = b.invoke(
+                reader,
+                &[doc, data, len],
+                PTR,
+                bb_after_ptr,
+                bb_unwind_ptr,
+                None,
+                None,
+            );
+            let val = val.unwrap();
+
+            b.switch_to_block(bb_after_ptr);
+            let cap = b.load(sret_p, WORD, 8);
+            let zero = word(&mut b, 0);
+            let is_empty = b.icmp(ICmpPred::Eq, cap, zero);
+            b.branch(is_empty, bb_empty, bb_free);
+
+            b.switch_to_block(bb_empty);
+            b.jump(bb_done);
+
+            b.switch_to_block(bb_free);
+            let data2 = b.load(ptr_f, PTR, 8);
+            let one = word(&mut b, 1);
+            b.call(free, &[data2, cap, one], TypeId::VOID, None, None);
+            b.jump(bb_done);
+
+            b.switch_to_block(bb_done);
+            b.ret(&[val]);
+
+            b.switch_to_block(bb_unwind);
+            let (_, cp0) = b.cleanup_pad(None, &[]);
+            b.cleanup_ret(cp0, None);
+
+            b.switch_to_block(bb_unwind_ptr);
+            let (_, cp1) = b.cleanup_pad(None, &[]);
+            b.call(glue, &[sret_p], TypeId::VOID, None, Some(cp1));
+            b.cleanup_ret(cp1, Some(bb_unwind));
+            b.finish();
+        }
+        let mut m = mb.finish();
+        verify_module(&m).unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut pipe = OptPipeline::empty(cfg);
+        pipe.add_function_pass(FormatOptPass);
+        pipe.run_module(&mut m, None).unwrap();
+        verify_module(&m).unwrap();
+        assert!(
+            !has_format_inner(&m, caller),
+            "FormatOptPass must eliminate format_inner when unwind drop_glue is inside Win64 SEH CleanupPad"
         );
     }
 }

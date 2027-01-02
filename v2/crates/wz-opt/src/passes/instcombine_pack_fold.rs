@@ -21,10 +21,28 @@ use crate::passes::util::{const_int_of, for_each_inst_value_use, insert_const_in
 /// `Not(SExt(Sub(Neg(x), 1))) -> SExt(x)` (`~(-x - 1) == x` identically in two's complement).
 pub(super) fn try_fold_not_neg_sub_one(
     func: &Function,
-    _res_ty: TypeId,
+    res_ty: TypeId,
     bits: u8,
     src: ValueId,
 ) -> Option<Action> {
+    if res_ty == TypeId::I1
+        && let Some(cdef) = defining_inst(func, src)
+        && cdef.op == Opcode::ICmp
+        && let Some(pred) = ICmpPred::from_u16(cdef.aux)
+    {
+        let cops = func.inst_raw_operands(&cdef);
+        if cops.len() >= 2
+            && func
+                .value_type(ValueId::new(cops[0]))
+                .is_some_and(|t| !t.is_vec())
+        {
+            return Some(Action::RewriteICmp {
+                pred: super::invert_icmp_pred(pred),
+                lhs: ValueId::new(cops[0]),
+                rhs: ValueId::new(cops[1]),
+            });
+        }
+    }
     let match_neg_sub_one = |v: ValueId, w: u8| -> Option<ValueId> {
         let mask = mask_bits(u128::MAX, w);
         let def = defining_inst(func, v)?;

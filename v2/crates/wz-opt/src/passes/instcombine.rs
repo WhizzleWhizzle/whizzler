@@ -9805,14 +9805,14 @@ mod tests {
         pipe.run_module(&mut after, None).unwrap();
         wz_ir::verify_module(&after).unwrap();
 
-        for (fid, want_not) in [(fid_pos, false), (fid_neg, true)] {
+        for (fid, want_pred) in [(fid_pos, ICmpPred::Eq), (fid_neg, ICmpPred::Ne)] {
             let f = after.defined_func(fid).unwrap();
             let ops: Vec<Opcode> = f
                 .block_insts(BlockId::new(0))
                 .map(|iid| f.insts[iid.index()].op)
                 .collect();
-            assert!(!ops.contains(&Opcode::And) && !ops.contains(&Opcode::Or));
-            assert_eq!(ops.contains(&Opcode::Not), want_not);
+            assert!(!ops.contains(&Opcode::And) && !ops.contains(&Opcode::Or) && !ops.contains(&Opcode::Not));
+            assert!(f.block_insts(BlockId::new(0)).any(|iid| f.insts[iid.index()].op == Opcode::ICmp && f.insts[iid.index()].aux == want_pred as u16));
             for (exp, mant) in [(0i64, 0i64), (0x7ff, 0), (0x7ff, 123), (0x3ff, 5)] {
                 let mut ib = wz_ir::Interpreter::new(&before, wz_ir::InterpConfig::default());
                 let mut ia = wz_ir::Interpreter::new(&after, wz_ir::InterpConfig::default());

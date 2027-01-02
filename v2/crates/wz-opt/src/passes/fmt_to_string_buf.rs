@@ -115,6 +115,7 @@ struct Ctx<'a> {
     s: Option<&'a HeapOptSummary>,
     effects: Option<&'a FxHashMap<FuncId, FnEffectSummary>>,
     live: Vec<InstId>,
+    cleanup_pads: Vec<BlockId>,
     uses: Uses,
     cfg: CfgInfo,
     dom: DomTree,
@@ -176,6 +177,49 @@ fn direct_call(f: &Function, i: Inst) -> Option<FuncId> {
         CallTarget::Direct(id) if cd.funclet.is_none() && cd.fixed_arg_count.is_none() => Some(id),
         _ => None,
     }
+}
+
+fn direct_call_allow_cleanup(f: &Function, i: Inst) -> Option<(FuncId, bool)> {
+    if !matches!(i.op, Opcode::Call | Opcode::Invoke) { return None; }
+    if i.op == Opcode::Invoke {
+        let ops = f.inst_raw_operands(&i);
+        if ops.len() < 2 || ops[0] == ops[1] { return None; }
+    }
+    let cd = f.aux_calls.get(i.aux as usize)?;
+    let in_cleanup = match cd.funclet {
+        None => false,
+        Some(tok) => {
+            let meta = f.value_meta(tok)?;
+            if meta.flags.contains(ValueFlags::IS_PARAM)
+                || f.insts.get(meta.def as usize).is_none_or(|p| p.op != Opcode::CleanupPad)
+            {
+                return None;
+            }
+            true
+        }
+    };
+    match cd.target {
+        CallTarget::Direct(id) if cd.fixed_arg_count.is_none() => Some((id, in_cleanup)),
+        _ => None,
+    }
+}
+
+fn pure_jump_trampoline_target(f: &Function, bb: BlockId) -> Option<BlockId> {
+    let mut tgt = None;
+    for id in f.block_insts(bb) {
+        let i = &f.insts[id.index()];
+        match i.op {
+            Opcode::ConstZero | Opcode::ConstInt | Opcode::LifetimeStart | Opcode::LifetimeEnd => {}
+            Opcode::Jump => {
+                let ops = f.inst_raw_operands(i);
+                if ops.len() != 1 || tgt.replace(BlockId::new(ops[0])).is_some() {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    tgt
 }
 
 fn string_owner(name: &str) -> Option<&str> {
@@ -593,9 +637,19 @@ impl Ctx<'_> {
         let term = f.insts[br.index()];
         if term.op != Opcode::Branch || !self.fresh(st, cap, *br) { return false; }
         let arms = f.inst_raw_operands(&term);
-        let (cold, join) = (BlockId::new(arms[side]), BlockId::new(arms[3 - side]));
+        let (cold, raw_join) = (BlockId::new(arms[side]), BlockId::new(arms[3 - side]));
         let br_bb = f.inst_links[br.index()].block;
-        if cold == join || self.cfg.preds(cold) != [br_bb] { return false; }
+        if cold == raw_join || self.cfg.preds(cold) != [br_bb] { return false; }
+        let (join, bypass_pred) = if is_drop
+            && self.cfg.preds(raw_join) == [br_bb]
+            && let Some(tgt) = pure_jump_trampoline_target(f, raw_join)
+            && tgt != cold
+            && tgt != br_bb
+        {
+            (tgt, raw_join)
+        } else {
+            (raw_join, br_bb)
+        };
         let mut found = None;
         for iid in f.block_insts(cold) {
             let i = f.insts[iid.index()];
@@ -642,12 +696,12 @@ impl Ctx<'_> {
                 let phi = &f.insts[iid.index()];
                 if phi.op != Opcode::Phi { break; }
                 let incs = f.phi_incomings(phi);
-                let vb = incs.iter().find(|x| x.0 == br_bb).map(|x| x.1);
+                let vb = incs.iter().find(|x| x.0 == bypass_pred).map(|x| x.1);
                 let vc = incs.iter().find(|x| x.0 == cold).map(|x| x.1);
                 if is_drop && (vb.is_none() || vb != vc) { return false; }
             }
         }
-        if is_drop { st.zero_edges.insert((br_bb, join)); }
+        if is_drop { st.zero_edges.insert((bypass_pred, join)); }
         true
     }
 
@@ -672,6 +726,21 @@ impl Ctx<'_> {
             let term = f.insts[last.index()];
             match term.op {
                 Opcode::Return | Opcode::Resume | Opcode::TailCall => { if req_rel && !rel { return false; } }
+                Opcode::CleanupRet => {
+                    let succs = f.terminator_succs(&term);
+                    if succs.is_empty() {
+                        if req_rel && !rel { return false; }
+                    } else {
+                        for succ in succs {
+                            if succ == init_bb {
+                                if req_rel && !rel { return false; }
+                            } else {
+                                let nrel = rel || st.zero_edges.contains(&(bb, succ));
+                                if !vis.contains(&(succ, nrel)) { q.push_back((succ, None, nrel)); }
+                            }
+                        }
+                    }
+                }
                 Opcode::Trap | Opcode::Unreachable => {}
                 _ => for succ in f.terminator_succs(&term) {
                     if succ == init_bb {
@@ -692,6 +761,9 @@ impl Ctx<'_> {
         if sl.scalable || sl.size != 24 || sl.align < 8 { return None; }
         let accs = slot_accs(f, &self.live, &self.uses, slot)?;
         let init = self.find_init(&accs)?;
+        if self.cleanup_pads.iter().any(|&cp_bb| self.dom.dominates(cp_bb, init.bb)) {
+            return None;
+        }
         let mut st = SlotInfo::default();
         for &id in &init.insts { st.barriers.insert(id); st.barrier_bbs.insert(f.inst_links[id.index()].block); }
         let (mut fmt_calls, mut fmt_stores, mut moves) = (Vec::new(), FxHashSet::default(), Vec::new());
@@ -725,17 +797,17 @@ impl Ctx<'_> {
                     st.barriers.insert(id); st.barrier_bbs.insert(f.inst_links[id.index()].block);
                 }
                 Opcode::Call | Opcode::Invoke if off == 0 => {
-                    let cid = direct_call(f, i)?;
+                    let (cid, in_cleanup) = direct_call_allow_cleanup(f, i)?;
                     let args = call_arg_slice(f, &i);
                     if !i.result.is_valid() && args == [p.raw()] && is_bytes_drop(self.m, self.s, cid, 1) {
                         st.sites.insert(id, Act::Drop); st.release_insts.insert(id); byte_layout = true;
                         st.barriers.insert(id); st.barrier_bbs.insert(f.inst_links[id.index()].block);
-                    } else if !i.result.is_valid() && args.first() == Some(&p.raw())
+                    } else if !in_cleanup && !i.result.is_valid() && args.first() == Some(&p.raw())
                         && let Some((act, proven)) = growth_act(self.m, self.s, f, i, cid)
                     {
                         st.sites.insert(id, act); has_grow = true; byte_layout |= proven;
                         st.barriers.insert(id); st.barrier_bbs.insert(f.inst_links[id.index()].block);
-                    } else if args.contains(&p.raw()) && (args.iter().any(|&a| {
+                    } else if !in_cleanup && args.contains(&p.raw()) && (args.iter().any(|&a| {
                         resolve_rodata_ptr(f, ValueId::new(a)).is_some_and(|(d, o)| o == 0 && is_str_write_vtable(self.m, d))
                     }) || (args.first() == Some(&p.raw()) && self.m.func_name(cid).is_some_and(is_str_direct_write))) {
                         fmt_calls.push(id);
@@ -768,7 +840,7 @@ impl Ctx<'_> {
                     Opcode::Memcpy | Opcode::Memmove if i.flags == InstFlags::NONE && (first || args[1] == v.raw()) => {}
                     Opcode::Memset if first && i.flags == InstFlags::NONE => {}
                     Opcode::Call | Opcode::Invoke => {
-                        let cid = direct_call(f, i)?;
+                        let (cid, in_cleanup) = direct_call_allow_cleanup(f, i)?;
                         if root == v && first && !i.result.is_valid() && args.len() == 3
                             && classify_callee_allocator(self.m, cid) == Some(AllocatorKind::Dealloc)
                             && cap_vals.contains(&ValueId::new(args[1])) && int(f, args[2]) == Some(1)
@@ -776,7 +848,7 @@ impl Ctx<'_> {
                             free_caps.insert((ValueId::new(args[1]), uid));
                             st.sites.insert(uid, Act::Free(v)); st.release_insts.insert(uid); byte_layout = true;
                             st.barriers.insert(uid); st.barrier_bbs.insert(f.inst_links[uid.index()].block);
-                        } else if !self.safe_buf_call(cid, args, v, i) { return None; }
+                        } else if in_cleanup || !self.safe_buf_call(cid, args, v, i) { return None; }
                     }
                     _ => return None,
                 }
@@ -1104,9 +1176,20 @@ pub(super) fn run(f: &mut Function, m: &Module, summary: Option<&HeapOptSummary>
     let mut done = FxHashSet::default();
     let mut changed = false;
     for _ in 0..MAX_SLOTS_PER_FUNC {
+        let live = collect_live_insts(f);
+        let mut cleanup_pads = Vec::new();
+        for &id in &live {
+            let op = f.insts[id.index()].op;
+            if matches!(op, Opcode::CatchSwitch | Opcode::CatchPad | Opcode::CatchRet) {
+                return changed;
+            }
+            if op == Opcode::CleanupPad {
+                cleanup_pads.push(f.inst_links[id.index()].block);
+            }
+        }
         let cfg = CfgInfo::compute(f);
         let dom = DomTree::compute(f, &cfg);
-        let ctx = Ctx { f, m, s: summary, effects, live: collect_live_insts(f), uses: uses(f), cfg, dom, oom };
+        let ctx = Ctx { f, m, s: summary, effects, live, cleanup_pads, uses: uses(f), cfg, dom, oom };
         let next = cand_slots.iter().copied()
             .filter(|s| !done.contains(s))
             .find_map(|s| ctx.analyze_slot(s));
@@ -1372,6 +1455,68 @@ mod tests {
             let _ = b.call(disp, &[val, fmt], TypeId::I1, None, None);
             b.memcpy(out, s, c24, 8, false);
             b.ret(&[]);
+            b.finish();
+        }
+        let mut m = mb.finish();
+        verify_module(&m).unwrap();
+        let mut pipe = OptPipeline::empty(OptPipelineConfig::for_level(OptLevel::Aggressive, m.target));
+        pipe.add_function_pass(FormatOptPass);
+        pipe.run_module(&mut m, None).unwrap();
+        verify_module(&m).unwrap();
+        let f = m.defined_func(id).unwrap();
+        assert!(f.aux_calls.iter().any(|cd| matches!(cd.target, CallTarget::Direct(c) if m.func_name(c) == Some("__rust_alloc"))));
+        assert!(f.aux_calls.iter().any(|cd| matches!(cd.target, CallTarget::Direct(c) if m.func_name(c) == Some("__rust_dealloc"))));
+    }
+
+    #[test]
+    fn prealloc_to_string_with_win64_seh_cleanup_pad_drop() {
+        let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let _alloc = mb.declare_extern("__rust_alloc", Signature::new(vec![WORD, WORD], vec![PTR], CallingConv::C));
+        let _dealloc = mb.declare_extern("__rust_dealloc", Signature::new(vec![PTR, WORD, WORD], vec![], CallingConv::C));
+        let pers = mb.declare_extern("__CxxFrameHandler3", Signature::new(vec![], vec![], CallingConv::C));
+        let drop_str = mb.declare_extern(DROP_STR, Signature::new(vec![PTR], vec![], CallingConv::Rust));
+        let ws = mb.declare_extern(WRITE_STR, Signature::new(vec![PTR, PTR, WORD], vec![TypeId::I1], CallingConv::Rust));
+        let wc = mb.declare_extern(WRITE_CHAR, Signature::new(vec![PTR, TypeId::I32], vec![TypeId::I1], CallingConv::Rust));
+        let wf = mb.declare_extern(WRITE_FMT, Signature::new(vec![PTR, PTR], vec![TypeId::I1], CallingConv::Rust));
+        let disp = mb.declare_extern("display_fmt", Signature::new(vec![PTR, PTR], vec![TypeId::I1], CallingConv::Rust));
+        let mut vt_bytes = vec![0u8; 48];
+        vt_bytes[8..16].copy_from_slice(&24u64.to_le_bytes());
+        vt_bytes[16..24].copy_from_slice(&8u64.to_le_bytes());
+        let vt = mb.add_data("str_write_vtable_seh", 8, DataSection::Rodata, vt_bytes);
+        mb.module_mut().data_objects[vt.index()].relocs.extend([
+            DataReloc::abs_ptr(24, GlobalRef::Func(ws), 0),
+            DataReloc::abs_ptr(32, GlobalRef::Func(wc), 0),
+            DataReloc::abs_ptr(40, GlobalRef::Func(wf), 0),
+        ]);
+        let id = mb.declare_function("to_string_vtable_seh", vec![PTR, PTR], vec![], CallingConv::Rust);
+        {
+            let mut b = mb.build_function(id);
+            b.func_mut().meta.personality = Some(pers);
+            let [entry, ok, pad] = std::array::from_fn(|_| b.create_block());
+            b.switch_to_block(entry);
+            let (out, val) = (b.param(0), b.param(1));
+            let (z, one, c24) = (word(&mut b, 0), word(&mut b, 1), word(&mut b, 24));
+            let s_slot = b.create_slot(24, 8);
+            let s = b.addr_of_slot(s_slot);
+            let (sp, sl) = (offset(&mut b, s, 8), offset(&mut b, s, 16));
+            let dang = b.cast(Opcode::IntToPtr, one, PTR);
+            b.store(s, z, 8); b.store(sp, dang, 8); b.store(sl, z, 8);
+            let fmt_slot = b.create_slot(16, 8);
+            let fmt = b.addr_of_slot(fmt_slot);
+            let fmt_vt = offset(&mut b, fmt, 8);
+            let vt_p = b.addr_of_data(vt);
+            b.store(fmt, s, 8); b.store(fmt_vt, vt_p, 8);
+            b.invoke(disp, &[val, fmt], TypeId::I1, ok, pad, None, None);
+
+            b.switch_to_block(ok);
+            b.memcpy(out, s, c24, 8, false);
+            b.ret(&[]);
+
+            b.switch_to_block(pad);
+            let (_, cp) = b.cleanup_pad(None, &[]);
+            b.call(drop_str, &[s], TypeId::VOID, None, Some(cp));
+            b.cleanup_ret(cp, None);
             b.finish();
         }
         let mut m = mb.finish();

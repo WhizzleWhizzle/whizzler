@@ -1,4 +1,5 @@
 use super::*;
+use rustc_hash::FxHashSet;
 
 /// Intra-block sinking of `p_next = PtrOffset(p, imm9)` immediately after the last
 /// `Load(p)` / non-self `Store(p, v)` where `p` dies, enabling post-indexed addressing
@@ -835,6 +836,355 @@ pub(super) fn sink_shared_input_pure_defs(
     moved_any
 }
 
+#[derive(Copy, Clone)]
+enum CloneUseSite {
+    Direct(InstId),
+    PhiIncoming(InstId),
+}
+
+/// Clones pure definitions hoisted into a branching block down into `2..=4` strictly
+/// conditional single-predecessor branch arms when:
+/// 1. `ICmp` (`I1`) used exclusively by `2..=4` `Branch` terminators in dominated arms
+///    (re-enables `cmp + jcc` macro-fusion, eliminates `setcc + movzx + test`, and skips
+///    the compare on non-matching arms, e.g. `httparse::parse_chunk_size`), OR
+/// 2. 1-non-const-input + 1-const-input pure integer ALU (`Add`/`Sub`/`Shl`/`LShr`/`AShr`/
+///    `And`/`Or`/`Xor`) used in `2..=3` strictly conditional single-predecessor arms whose
+///    non-const input is already live beyond `def_bb` (reduces live registers and skips
+///    speculative work on non-matching paths).
+pub(super) fn clone_conditional_multi_arm_defs(
+    func: &mut Function,
+    cfg: &CfgInfo,
+    dom: &DomTree,
+    loops: &LoopForest,
+) -> bool {
+    let mut block_has_call = vec![false; func.blocks.len()];
+    let mut cmp_cands: Vec<InstId> = Vec::new();
+    let mut alu_cands: Vec<(InstId, ValueId)> = Vec::new();
+    let mut cand_set: FxHashSet<ValueId> = FxHashSet::default();
+    let mut tracked_inputs: FxHashMap<ValueId, Vec<(InstId, BlockId)>> = FxHashMap::default();
+
+    for &bb in cfg.rpo().iter().rev() {
+        let can_branch = cfg.succs(bb).len() >= 2;
+        let mut saw_call = false;
+        let mut iid = func.blocks[bb.index()].last_inst;
+        while iid.is_valid() {
+            let prev = func.inst_links[iid.index()].prev;
+            let inst = &func.insts[iid.index()];
+            if is_call_like_barrier(inst.op) {
+                saw_call = true;
+                block_has_call[bb.index()] = true;
+            } else if can_branch && !saw_call && inst.result.is_valid() {
+                if inst.op == Opcode::ICmp
+                    && func.value_type(inst.result) == Some(wz_ir::TypeId::I1)
+                {
+                    let ops = func.inst_raw_operands(inst);
+                    if ops.len() >= 2
+                        && func
+                            .value_type(ValueId::new(ops[0]))
+                            .is_some_and(|t| !t.is_vec())
+                    {
+                        cmp_cands.push(iid);
+                        cand_set.insert(inst.result);
+                    }
+                } else if matches!(
+                    inst.op,
+                    Opcode::Add
+                        | Opcode::Sub
+                        | Opcode::Shl
+                        | Opcode::LShr
+                        | Opcode::AShr
+                        | Opcode::And
+                        | Opcode::Or
+                        | Opcode::Xor
+                ) && func
+                    .value_type(inst.result)
+                    .and_then(|t| t.int_bits())
+                    .is_some_and(|b| b <= 64)
+                {
+                    let ops = func.inst_raw_operands(inst);
+                    if ops.len() >= 2 {
+                        let a = ValueId::new(ops[0]);
+                        let b = ValueId::new(ops[1]);
+                        let a_const = const_int_of(func, a).is_some();
+                        let b_const = const_int_of(func, b).is_some();
+                        let non_const = if !a_const && b_const {
+                            Some(a)
+                        } else if a_const && !b_const {
+                            Some(b)
+                        } else {
+                            None
+                        };
+                        if let Some(x) = non_const {
+                            alu_cands.push((iid, x));
+                            cand_set.insert(inst.result);
+                            tracked_inputs.entry(x).or_default();
+                        }
+                    }
+                }
+            }
+            iid = prev;
+        }
+    }
+    if cmp_cands.is_empty() && alu_cands.is_empty() {
+        return false;
+    }
+
+    // Single scan recording exact uses of candidate values and tracked ALU inputs.
+    let mut cand_uses: FxHashMap<ValueId, Vec<(BlockId, CloneUseSite)>> = FxHashMap::default();
+    let mut cand_bad: FxHashSet<ValueId> = FxHashSet::default();
+    for &bb in cfg.rpo() {
+        for iid in func.block_insts(bb) {
+            let inst = &func.insts[iid.index()];
+            if inst.op == Opcode::Phi {
+                let ops = func.inst_raw_operands(inst);
+                let mut i = 0;
+                while i + 1 < ops.len() {
+                    let pred = BlockId::new(ops[i]);
+                    let val = ValueId::new(ops[i + 1]);
+                    if cfg.is_reachable(pred) {
+                        if cand_set.contains(&val) {
+                            cand_uses
+                                .entry(val)
+                                .or_default()
+                                .push((pred, CloneUseSite::PhiIncoming(iid)));
+                        }
+                        if let Some(ibs) = tracked_inputs.get_mut(&val) {
+                            ibs.push((iid, pred));
+                        }
+                    }
+                    i += 2;
+                }
+            } else if matches!(
+                inst.op,
+                Opcode::LandingPad | Opcode::CatchPad | Opcode::CleanupPad
+            ) {
+                for_each_safe_inst_use(func, inst, |v| {
+                    if cand_set.contains(&v) {
+                        cand_bad.insert(v);
+                    }
+                });
+            } else {
+                for_each_safe_inst_use(func, inst, |v| {
+                    if cand_set.contains(&v) {
+                        cand_uses
+                            .entry(v)
+                            .or_default()
+                            .push((bb, CloneUseSite::Direct(iid)));
+                    }
+                    if let Some(ibs) = tracked_inputs.get_mut(&v) {
+                        ibs.push((iid, bb));
+                    }
+                });
+            }
+        }
+    }
+
+    let mut changed = false;
+
+    // Rule A: clone multi-branch `ICmp` directly before each dominated `Branch` terminator.
+    for iid in cmp_cands {
+        let def_bb = func.inst_links[iid.index()].block;
+        if def_bb.is_invalid() || !cfg.is_reachable(def_bb) {
+            continue;
+        }
+        let inst = func.insts[iid.index()];
+        let res = inst.result;
+        if cand_bad.contains(&res) {
+            continue;
+        }
+        let Some(uses) = cand_uses.get(&res) else {
+            continue;
+        };
+        if !(2..=4).contains(&uses.len()) {
+            continue;
+        }
+        let def_depth = loops.loop_depth(def_bb);
+        let mut branch_sites: Vec<(BlockId, InstId)> = Vec::with_capacity(uses.len());
+        let mut ok = true;
+        for &(ubb, site) in uses {
+            let CloneUseSite::Direct(br_iid) = site else {
+                ok = false;
+                break;
+            };
+            let br_inst = func.insts[br_iid.index()];
+            if br_inst.op != Opcode::Branch
+                || func.inst_raw_operands(&br_inst).first() != Some(&res.raw())
+                || ubb == def_bb
+                || !dom.strictly_dominates(def_bb, ubb)
+                || loops.loop_depth(ubb) > def_depth
+                || !is_non_eh_block(func, ubb)
+                || conditional_sink_hops(func, def_bb, ubb, cfg, dom, &block_has_call).is_none()
+            {
+                ok = false;
+                break;
+            }
+            branch_sites.push((ubb, br_iid));
+        }
+        if !ok {
+            continue;
+        }
+        let ops: Vec<u32> = func.inst_raw_operands(&inst).to_vec();
+        for &(_, br_iid) in &branch_sites {
+            let clone_id = InstId::from_usize(func.insts.len());
+            let fresh = func.alloc_value(clone_id.raw(), wz_ir::TypeId::I1, ValueFlags::NONE);
+            let (os, ol) = func.push_operands(&ops);
+            let cloned = Inst {
+                op: Opcode::ICmp,
+                flags: inst.flags,
+                result: fresh,
+                ops_start: os,
+                ops_len: ol,
+                aux: inst.aux,
+            };
+            func.insert_inst_before(br_iid, cloned);
+            let br_start = func.insts[br_iid.index()].ops_start as usize;
+            func.operand_pool[br_start] = fresh.raw();
+        }
+        func.unlink_inst(iid);
+        changed = true;
+    }
+
+    // Rule B: clone 1-input const-RHS pure integer ALU into `2..=3` strictly conditional
+    // single-predecessor arms when its non-const input is already live beyond `def_bb`.
+    for (iid, input_x) in alu_cands {
+        let def_bb = func.inst_links[iid.index()].block;
+        if def_bb.is_invalid() || !cfg.is_reachable(def_bb) {
+            continue;
+        }
+        let inst = func.insts[iid.index()];
+        let res = inst.result;
+        if cand_bad.contains(&res) {
+            continue;
+        }
+        let Some(res_ty) = func.value_type(res) else {
+            continue;
+        };
+        let Some(uses) = cand_uses.get(&res) else {
+            continue;
+        };
+        if uses.is_empty() {
+            continue;
+        }
+        let mut by_block: FxHashMap<BlockId, Vec<CloneUseSite>> = FxHashMap::default();
+        for &(sbb, site) in uses {
+            by_block.entry(sbb).or_default().push(site);
+        }
+        if !(2..=3).contains(&by_block.len()) {
+            continue;
+        }
+        let def_depth = loops.loop_depth(def_bb);
+        let mut site_blocks: Vec<BlockId> = by_block.keys().copied().collect();
+        site_blocks.sort_unstable_by_key(|b| b.raw());
+        let all_arms_ok = site_blocks.iter().all(|&sbb| {
+            if sbb == def_bb
+                || !dom.strictly_dominates(def_bb, sbb)
+                || loops.loop_depth(sbb) > def_depth
+                || !is_non_eh_block(func, sbb)
+                || cfg.preds(sbb).len() != 1
+                || cfg.succs(cfg.preds(sbb)[0]).len() < 2
+                || conditional_sink_hops(func, def_bb, sbb, cfg, dom, &block_has_call).is_none()
+            {
+                return false;
+            }
+            let has_phi = by_block[&sbb]
+                .iter()
+                .any(|s| matches!(s, CloneUseSite::PhiIncoming(_)));
+            if has_phi {
+                let last = func.blocks[sbb.index()].last_inst;
+                if !last.is_valid()
+                    || !matches!(func.insts[last.index()].op, Opcode::Jump | Opcode::Branch)
+                {
+                    return false;
+                }
+            }
+            true
+        });
+        if !all_arms_ok {
+            continue;
+        }
+        // Require `input_x` to have at least one other use not dominated by any single arm
+        // (so cloning does not extend `input_x`'s liveness out of `def_bb`).
+        let x_already_live = tracked_inputs.get(&input_x).is_some_and(|ibs| {
+            ibs.iter().any(|&(u_iid, u_bb)| {
+                u_iid != iid
+                    && u_bb != def_bb
+                    && dom.dominates(def_bb, u_bb)
+                    && !site_blocks.iter().any(|&sbb| dom.dominates(sbb, u_bb))
+            })
+        });
+        if !x_already_live {
+            continue;
+        }
+
+        let ops: Vec<u32> = func.inst_raw_operands(&inst).to_vec();
+        for sbb in site_blocks {
+            let sites = &by_block[&sbb];
+            let mut direct_set: FxHashSet<InstId> = FxHashSet::default();
+            for &s in sites {
+                if let CloneUseSite::Direct(u) = s {
+                    direct_set.insert(u);
+                }
+            }
+            let insert_before = if !direct_set.is_empty() {
+                let Some(first_u) = func.block_insts(sbb).find(|u| direct_set.contains(u)) else {
+                    continue;
+                };
+                first_u
+            } else {
+                let last = func.blocks[sbb.index()].last_inst;
+                let prev = func.inst_links[last.index()].prev;
+                if func.insts[last.index()].op == Opcode::Branch
+                    && prev.is_valid()
+                    && func.insts[prev.index()].op == Opcode::ICmp
+                    && func.inst_raw_operands(&func.insts[last.index()]).first()
+                        == Some(&func.insts[prev.index()].result.raw())
+                {
+                    prev
+                } else {
+                    last
+                }
+            };
+            let clone_id = InstId::from_usize(func.insts.len());
+            let fresh = func.alloc_value(clone_id.raw(), res_ty, ValueFlags::NONE);
+            let (os, ol) = func.push_operands(&ops);
+            let cloned = Inst {
+                op: inst.op,
+                flags: inst.flags,
+                result: fresh,
+                ops_start: os,
+                ops_len: ol,
+                aux: inst.aux,
+            };
+            func.insert_inst_before(insert_before, cloned);
+            for &s in sites {
+                match s {
+                    CloneUseSite::Direct(u_iid) => {
+                        crate::passes::util::replace_use_in_inst(func, u_iid, res, fresh);
+                    }
+                    CloneUseSite::PhiIncoming(phi_iid) => {
+                        let pinst = func.insts[phi_iid.index()];
+                        let pstart = pinst.ops_start as usize;
+                        let plen = pinst.ops_len as usize;
+                        let mut k = 0;
+                        while k + 1 < plen {
+                            if func.operand_pool[pstart + k] == sbb.raw()
+                                && func.operand_pool[pstart + k + 1] == res.raw()
+                            {
+                                func.operand_pool[pstart + k + 1] = fresh.raw();
+                            }
+                            k += 2;
+                        }
+                    }
+                }
+            }
+        }
+        func.unlink_inst(iid);
+        changed = true;
+    }
+
+    changed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -915,6 +1265,100 @@ mod tests {
         assert!(
             f.block_insts(arm).any(|i| f.insts[i.index()].result == elem_ptr),
             "elem_ptr should sink into arm where base and idx are already live"
+        );
+    }
+
+    #[test]
+    fn clones_multi_arm_icmp_and_const_alu_into_conditional_arms() {
+        let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "chunk_size_shape",
+            vec![TypeId::I8, TypeId::I32, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        let mut fb = mb.build_function(fid);
+        let ch = fb.param(0);
+        let cnt = fb.param(1);
+        let acc = fb.param(2);
+        let [entry, check_low, arm_dig, arm_low, other, err_bb, ok_dig, ok_low, done] =
+            std::array::from_fn(|_| fb.create_block());
+
+        fb.switch_to_block(entry);
+        let c30 = fb.const_int(TypeId::I8, 0x30);
+        let c9 = fb.const_int(TypeId::I8, 9);
+        let c15 = fb.const_int(TypeId::I32, 15);
+        let c1 = fb.const_int(TypeId::I32, 1);
+        let c4 = fb.const_int(TypeId::I64, 4);
+        let d0 = fb.sub(ch, c30);
+        let over = fb.icmp(ICmpPred::Sgt, cnt, c15);
+        let cnt1 = fb.add(cnt, c1);
+        let acc_sh = fb.binop(Opcode::Shl, InstFlags::NONE, acc, c4);
+        let is_dig = fb.icmp(ICmpPred::Ule, d0, c9);
+        fb.branch(is_dig, arm_dig, check_low);
+
+        fb.switch_to_block(arm_dig);
+        fb.branch(over, err_bb, ok_dig);
+
+        fb.switch_to_block(ok_dig);
+        let d0_64 = fb.cast(Opcode::ZExt, d0, TypeId::I64);
+        let acc_d = fb.add(acc_sh, d0_64);
+        fb.jump(done);
+
+        fb.switch_to_block(check_low);
+        let c61 = fb.const_int(TypeId::I8, 0x61);
+        let c5 = fb.const_int(TypeId::I8, 5);
+        let dl = fb.sub(ch, c61);
+        let is_low = fb.icmp(ICmpPred::Ule, dl, c5);
+        fb.branch(is_low, arm_low, other);
+
+        fb.switch_to_block(arm_low);
+        fb.branch(over, err_bb, ok_low);
+
+        fb.switch_to_block(ok_low);
+        let dl_64 = fb.cast(Opcode::ZExt, dl, TypeId::I64);
+        let acc_l = fb.add(acc_sh, dl_64);
+        fb.jump(done);
+
+        fb.switch_to_block(other);
+        fb.jump(done);
+
+        fb.switch_to_block(err_bb);
+        let neg1 = fb.const_int(TypeId::I64, u128::from(u64::MAX));
+        fb.ret(&[neg1]);
+
+        fb.switch_to_block(done);
+        let (_, res_acc) = fb.phi(TypeId::I64, &[(ok_dig, acc_d), (ok_low, acc_l), (other, acc)]);
+        let (_, res_cnt) = fb.phi(TypeId::I32, &[(ok_dig, cnt1), (ok_low, cnt1), (other, cnt)]);
+        let cnt64 = fb.cast(Opcode::ZExt, res_cnt, TypeId::I64);
+        let out = fb.add(res_acc, cnt64);
+        fb.ret(&[out]);
+        fb.finish();
+
+        let mut module = mb.finish();
+        verify_module(&module).unwrap();
+        let func = module.defined_func_mut(fid).unwrap();
+        let mut analyses = FunctionAnalysisCache::default();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let _ = crate::passes::SinkColdDefsPass.run(func, None, &cfg, &mut analyses).unwrap();
+        verify_module(&module).unwrap();
+
+        let f = module.defined_func(fid).unwrap();
+        assert!(
+            !f.block_insts(entry).any(|i| f.insts[i.index()].op == Opcode::Shl),
+            "acc << 4 must clone out of entry into ok_dig/ok_low"
+        );
+        assert!(
+            !f.block_insts(entry).any(|i| f.insts[i.index()].op == Opcode::Add),
+            "cnt + 1 must clone out of entry into ok_dig/ok_low"
+        );
+        assert_eq!(
+            f.block_insts(entry)
+                .filter(|&i| f.insts[i.index()].op == Opcode::ICmp)
+                .count(),
+            1,
+            "cnt > 15 ICmp must clone out of entry into arm_dig/arm_low, leaving only is_dig"
         );
     }
 }

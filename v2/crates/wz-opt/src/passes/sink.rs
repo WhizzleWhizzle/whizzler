@@ -199,7 +199,7 @@ impl FunctionPass for SinkColdDefsPass {
                     any_changed = true;
                 }
                 if opt_cfg.level == OptLevel::Aggressive {
-                    any_changed |= sink_remat::remat_across_calls(func, cfg, dom, loops, opt_cfg) | sink_loads_and_fold_disjoint_or(func, cfg, dom) | sink_pressure::sink_shared_input_pure_defs(func, cfg, dom, loops);
+                    any_changed |= sink_remat::remat_across_calls(func, cfg, dom, loops, opt_cfg) | sink_loads_and_fold_disjoint_or(func, cfg, dom) | sink_pressure::sink_shared_input_pure_defs(func, cfg, dom, loops) | sink_pressure::clone_conditional_multi_arm_defs(func, cfg, dom, loops);
                 }
             }
         }

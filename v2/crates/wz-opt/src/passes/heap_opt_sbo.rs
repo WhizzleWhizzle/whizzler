@@ -1,7 +1,7 @@
 //! Promote a single-owner RawVec header only after checking its entire use graph.
 use super::*;
 use std::cell::RefCell;
-use wz_ir::{FunctionBuilder, RegionKind};
+use wz_ir::FunctionBuilder;
 
 #[path = "heap_opt_sbo_rewrite.rs"]
 mod rewrite;
@@ -178,6 +178,33 @@ fn callee(f: &Function, i: Inst) -> Option<FuncId> {
     let cd = f.aux_calls.get(i.aux as usize)?;
     match cd.target {
         CallTarget::Direct(id) if cd.funclet.is_none() && cd.fixed_arg_count.is_none() => Some(id),
+        _ => None,
+    }
+}
+
+fn callee_allow_cleanup(f: &Function, i: Inst) -> Option<(FuncId, bool)> {
+    if !matches!(i.op, Opcode::Call | Opcode::Invoke) {
+        return None;
+    }
+    if i.op == Opcode::Invoke {
+        let ops = f.inst_raw_operands(&i);
+        if ops.len() < 2 || ops[0] == ops[1] {
+            return None;
+        }
+    }
+    let cd = f.aux_calls.get(i.aux as usize)?;
+    let in_cleanup = match cd.funclet {
+        None => false,
+        Some(tok) => {
+            let pid = def(f, tok)?;
+            if f.insts[pid.index()].op != Opcode::CleanupPad {
+                return None;
+            }
+            true
+        }
+    };
+    match cd.target {
+        CallTarget::Direct(id) if cd.fixed_arg_count.is_none() => Some((id, in_cleanup)),
         _ => None,
     }
 }
@@ -681,8 +708,8 @@ impl Facts {
                     self.mark_barrier(f, id);
                 }
                 Opcode::Call | Opcode::Invoke if off == 0 && !i.result.is_valid() => {
-                    let cid = callee(f, i)?;
-                    let action = if let Some(a) = growth(m, summary, cid, args.len()) {
+                    let (cid, in_cleanup) = callee_allow_cleanup(f, i)?;
+                    let action = if !in_cleanup && let Some(a) = growth(m, summary, cid, args.len()) {
                         a
                     } else if args.len() == 1 && check_buffer_only_drop_glue(m, summary, cid) {
                         self.witness(glue_layout(m, summary, cid, 1)?)?;
@@ -722,8 +749,9 @@ impl Facts {
                         && (first || args[1] == v.raw()) => {}
                     Opcode::Memset if first && i.flags == InstFlags::NONE => {}
                     Opcode::Call | Opcode::Invoke => {
-                        let cid = callee(f, i)?;
-                        if !dealloc(m, cid)
+                        let (cid, in_cleanup) = callee_allow_cleanup(f, i)?;
+                        if !in_cleanup
+                            && !dealloc(m, cid)
                             && classify_callee_allocator(m, cid).is_none()
                             && growth(m, scan.summary, cid, args.len()).is_none()
                             && !heap_opt_ext::is_known_cold_raw_vec_grow_extern(m, cid)
@@ -869,11 +897,23 @@ impl Facts {
         }
         let arms = f.inst_raw_operands(&term);
         let cold = BlockId::new(arms[side]);
-        let join = BlockId::new(arms[3 - side]);
+        let raw_join = BlockId::new(arms[3 - side]);
         let branch_bb = block(f, branch);
-        if cold == join || scan.cfg.preds(cold) != [branch_bb] {
+        if cold == raw_join || scan.cfg.preds(cold) != [branch_bb] {
             return None;
         }
+        // Windows MSVC SEH lowering often routes the empty `cap == 0` drop branch through a
+        // 1-instruction trampoline (`bb_empty: jmp bb_join`) alongside `bb_free: dealloc; jmp bb_join`.
+        let (join, bypass_pred) = if matches!(kind, GuardKind::Drop)
+            && scan.cfg.preds(raw_join) == [branch_bb]
+            && let Some(tgt) = rewrite::pure_jump_trampoline_target(f, raw_join)
+            && tgt != cold
+            && tgt != branch_bb
+        {
+            (tgt, raw_join)
+        } else {
+            (raw_join, branch_bb)
+        };
         let mut found = None;
         for iid in f.block_insts(cold) {
             let i = f.insts[iid.index()];
@@ -902,7 +942,8 @@ impl Facts {
                     }
                 }
                 Opcode::Jump | Opcode::ConstInt | Opcode::ConstZero | Opcode::AddrOfSlot
-                    | Opcode::PtrOffset | Opcode::Bitcast | Opcode::Mul | Opcode::Shl => {}
+                    | Opcode::PtrOffset | Opcode::Bitcast | Opcode::Mul | Opcode::Shl
+                    | Opcode::LifetimeStart | Opcode::LifetimeEnd => {}
                 Opcode::Load if self.accesses.contains(&iid) => {}
                 _ => return None,
             }
@@ -949,7 +990,7 @@ impl Facts {
             let mut from_cold = None;
             let mut conflict = false;
             f.for_each_phi_incoming(&i, |pred, val| {
-                if pred == branch_bb {
+                if pred == bypass_pred {
                     if from_branch.is_some_and(|prev| prev != val) {
                         conflict = true;
                     }
@@ -1045,6 +1086,7 @@ struct Scan<'a> {
     cfg: &'a CfgInfo,
     dom: &'a DomTree,
     live: Vec<InstId>,
+    cleanup_pads: Vec<BlockId>,
     slot_insts: Vec<Vec<InstId>>,
     uses: Uses,
     nocap_cache: RefCell<FxHashMap<(FuncId, usize), bool>>,
@@ -1121,7 +1163,8 @@ impl Scan<'_> {
             }
             _ => return None,
         };
-        if self.cfg.succs(bb).iter().any(|&s| can_reach_block(self.cfg, s, bb))
+        if self.cleanup_pads.iter().any(|&cp_bb| self.dom.dominates(cp_bb, bb))
+            || self.cfg.succs(bb).iter().any(|&s| can_reach_block(self.cfg, s, bb))
             || facts.accesses.iter().any(|&id| !self.dom.dominates(bb, block(f, id)))
         {
             return None;
@@ -1161,10 +1204,7 @@ impl Scan<'_> {
 pub(super) fn promote_local_vec_sbo(
     f: &mut Function, m: &Module, summary: Option<&HeapOptSummary>, cfg: &CfgInfo, dom: &DomTree,
 ) -> bool {
-    if f.aux_calls.is_empty()
-        || f.aux_calls.iter().any(|cd| cd.funclet.is_some())
-        || f.regions.iter().any(|r| matches!(r.kind, RegionKind::EhScope { is_funclet: true, .. }))
-    {
+    if f.aux_calls.is_empty() {
         return false;
     }
     let mut count = 0;
@@ -1185,13 +1225,15 @@ pub(super) fn promote_local_vec_sbo(
     }
     let live = collect_live_insts(f);
     let mut uses = Uses::default();
+    let mut cleanup_pads = Vec::new();
     let mut slot_insts: Vec<Vec<InstId>> = vec![Vec::new(); f.slots.len()];
     for &id in &live {
         let i = f.insts[id.index()];
-        if matches!(i.op, Opcode::CatchSwitch | Opcode::CatchPad | Opcode::CleanupPad
-            | Opcode::CatchRet | Opcode::CleanupRet)
-        {
+        if matches!(i.op, Opcode::CatchSwitch | Opcode::CatchPad | Opcode::CatchRet) {
             return false;
+        }
+        if i.op == Opcode::CleanupPad {
+            cleanup_pads.push(block(f, id));
         }
         for_each_inst_value_use(f, &i, |v| {
             uses.entry(v).or_default().push(id);
@@ -1208,7 +1250,18 @@ pub(super) fn promote_local_vec_sbo(
     }
     // Plan against one immutable CFG. All references used during commit are
     // instruction IDs, so splitting a block for another slot is harmless.
-    let scan = Scan { f, m, summary, cfg, dom, live, slot_insts, uses, nocap_cache: RefCell::new(FxHashMap::default()) };
+    let scan = Scan {
+        f,
+        m,
+        summary,
+        cfg,
+        dom,
+        live,
+        cleanup_pads,
+        slot_insts,
+        uses,
+        nocap_cache: RefCell::new(FxHashMap::default()),
+    };
     let mut plans = Vec::new();
     let mut calls = f.aux_calls.len();
     for slot in slots.into_iter().take(32) {

@@ -1,6 +1,30 @@
 //! Commit a checked promotion. No allocation path receives the live inline header.
 use super::*;
 
+pub(super) fn pure_jump_trampoline_target(f: &Function, bb: BlockId) -> Option<BlockId> {
+    let mut tgt = None;
+    for id in f.block_insts(bb) {
+        let i = &f.insts[id.index()];
+        match i.op {
+            Opcode::ConstZero | Opcode::ConstInt | Opcode::LifetimeStart | Opcode::LifetimeEnd => {}
+            Opcode::Jump => {
+                let ops = f.inst_raw_operands(i);
+                if ops.len() != 1 || tgt.replace(BlockId::new(ops[0])).is_some() {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    tgt
+}
+
+fn new_block_in(b: &mut FunctionBuilder<'_>, like: BlockId) -> BlockId {
+    let bb = b.create_block();
+    b.func_mut().blocks[bb.index()].region = b.func().blocks[like.index()].region;
+    bb
+}
+
 struct Split {
     head: BlockId,
     heap: BlockId,
@@ -85,12 +109,12 @@ fn allocate(
     let ptr = b.call(direct.alloc, &[bytes, align], P, None, None).unwrap();
     let null = b.const_zero(P);
     let failed = b.icmp(ICmpPred::Eq, ptr, null);
-    let oom = b.create_block();
-    let ok = b.create_block();
+    let oom = new_block_in(b, split.head);
+    let ok = new_block_in(b, split.head);
     b.branch(failed, oom, ok);
     b.switch_to_block(oom);
     let args = if direct.size_first { [bytes, align] } else { [align, bytes] };
-    let unreachable = b.create_block();
+    let unreachable = new_block_in(b, split.head);
     invoke_or_call(b, split, direct.oom, &args, unreachable);
     b.unreachable();
     b.switch_to_block(ok);
@@ -108,7 +132,7 @@ fn reserve(
     let cap = b.const_int(I, layout.capacity());
     let spare = b.sub(cap, len);
     let fits = b.icmp(ICmpPred::Ule, additional, spare);
-    let spill = b.create_block();
+    let spill = new_block_in(b, split.head);
     b.branch(fits, split.after, spill);
     b.switch_to_block(spill);
 
@@ -129,7 +153,7 @@ fn reserve(
     b.store(raw, zero, 8);
     b.store(ptr, dangling, 8);
     args[..3].copy_from_slice(&[raw, zero, target]);
-    let ok = b.create_block();
+    let ok = new_block_in(b, split.head);
     invoke_or_call(b, split, cid, &args, ok);
     (b.load(ptr, P, 8), b.load(raw, I, 8))
 }
@@ -225,7 +249,7 @@ pub(super) fn apply(f: &mut Function, plan: Plan) {
             b.branch(inline, split.after, split.heap);
             continue;
         }
-        let small = b.create_block();
+        let small = new_block_in(&mut b, split.head);
         b.branch(inline, small, split.heap);
         b.switch_to_block(small);
         let len_ptr = field(&mut b, base, 16);
@@ -430,6 +454,173 @@ mod tests {
                         .count(),
                     1
                 );
+                assert_eq!(run_z(&module, 0, false), (Some(16), (0, 0, 0)));
+                assert_eq!(run_z(&module, 0, true), (None, (0, 0, 0)));
+            } else {
+                assert_eq!(run_z(&module, 16, false), (Some(47), (0, 0, 0)));
+                assert_eq!(run_z(&module, 16, true), (None, (0, 0, 0)));
+                assert_eq!(run_z(&module, 17, false), (Some(48), (1, 1, 0)));
+                assert_eq!(run_z(&module, 17, true), (None, (1, 1, 0)));
+            }
+        }
+    }
+
+    #[test]
+    fn promotes_vec_sbo_with_win64_seh_cleanup_pad_drop() {
+        for growing in [false, true] {
+            let mut m = ModuleBuilder::new(TargetSpec::parse("x86_64-pc-windows-msvc").unwrap());
+            let alloc_z = ext(&mut m, "___rust_alloc_zeroed", &[I, I], &[P]);
+            let _alloc = ext(&mut m, "___rust_alloc", &[I, I], &[P]);
+            let free = ext(&mut m, "___rust_dealloc", &[P, I, I], &[]);
+            let oom = ext(&mut m, "handle_alloc_error", &[I, I], &[]);
+            let grow = ext(&mut m, "alloc::raw_vec::RawVec::grow_one", &[P], &[]);
+            let hook = ext(&mut m, "hook", &[I], &[]);
+            let pers = ext(&mut m, "__CxxFrameHandler3", &[], &[]);
+            let drop_fn = m.declare_function("drop_zvec_seh", vec![P], vec![], CallingConv::Rust);
+            {
+                let mut b = m.build_function(drop_fn);
+                let [e, r, d] = std::array::from_fn(|_| b.create_block());
+                b.switch_to_block(e);
+                let (h, c0, c8) = (b.param(0), b.const_int(I, 0), b.const_int(I, 8));
+                let cap = b.load(h, I, 8);
+                let eq0 = b.icmp(ICmpPred::Eq, cap, c0);
+                b.branch(eq0, d, r);
+                b.switch_to_block(r);
+                let p_off = field(&mut b, h, 8);
+                let p = b.load(p_off, P, 8);
+                let bytes = b.mul(cap, c8);
+                b.call(free, &[p, bytes, c8], V, None, None);
+                b.jump(d);
+                b.switch_to_block(d);
+                b.ret(&[]);
+                b.finish();
+            }
+            let id = m.declare_function("zeroed_vec_seh", vec![I, I], vec![I], CallingConv::Rust);
+            {
+                let mut b = m.build_function(id);
+                b.func_mut().meta.personality = Some(pers);
+                let [entry, oom_bb, unreach, oom_pad, ok, after, fin, pad] =
+                    std::array::from_fn(|_| b.create_block());
+                b.switch_to_block(entry);
+                let (extra, unw) = (b.param(0), b.param(1));
+                let (c1, c8, c16, c128) = (
+                    b.const_int(I, 1),
+                    b.const_int(I, 8),
+                    b.const_int(I, 16),
+                    b.const_int(I, 128),
+                );
+                let slot = b.create_slot(24, 8);
+                let base = b.addr_of_slot(slot);
+                let (pf, lf) = (field(&mut b, base, 8), field(&mut b, base, 16));
+                let p = b.call(alloc_z, &[c128, c8], P, None, None).unwrap();
+                let nullp = b.const_zero(P);
+                let is_null = b.icmp(ICmpPred::Eq, p, nullp);
+                b.branch(is_null, oom_bb, ok);
+                b.switch_to_block(oom_bb);
+                b.invoke(oom, &[c8, c128], V, unreach, oom_pad, None, None);
+                b.switch_to_block(unreach);
+                b.unreachable();
+                b.switch_to_block(oom_pad);
+                let (_, cp0) = b.cleanup_pad(None, &[]);
+                b.cleanup_ret(cp0, None);
+                b.switch_to_block(ok);
+                b.store(base, c16, 8);
+                b.store(pf, p, 8);
+                b.store(lf, c16, 8);
+                let bp0 = b.load(pf, P, 8);
+                b.store(bp0, c16, 8);
+                if growing {
+                    let [lp, slow, gbb, push] = std::array::from_fn(|_| b.create_block());
+                    b.jump(lp);
+                    b.switch_to_block(lp);
+                    let cur = b.load(lf, I, 8);
+                    let lim = b.add(c16, extra);
+                    let more = b.icmp(ICmpPred::Ult, cur, lim);
+                    b.branch(more, slow, after);
+                    b.switch_to_block(slow);
+                    let cap_cur = b.load(base, I, 8);
+                    let full = b.icmp(ICmpPred::Eq, cur, cap_cur);
+                    b.branch(full, gbb, push);
+                    b.switch_to_block(gbb);
+                    b.invoke(grow, &[base], V, push, pad, None, None);
+                    b.switch_to_block(push);
+                    let bp_w = b.load(pf, P, 8);
+                    let off_w = b.mul(cur, c8);
+                    let dst_w = b.ptr_offset(bp_w, off_w);
+                    b.store(dst_w, cur, 8);
+                    let ncur = b.add(cur, c1);
+                    b.store(lf, ncur, 8);
+                    b.jump(lp);
+                } else {
+                    b.jump(after);
+                }
+                b.switch_to_block(after);
+                b.invoke(hook, &[unw], V, fin, pad, None, None);
+                b.switch_to_block(fin);
+                let (clen, bp) = (b.load(lf, I, 8), b.load(pf, P, 8));
+                let v0 = b.load(bp, I, 8);
+                let c120 = b.const_int(I, 120);
+                let p15 = b.ptr_offset(bp, c120);
+                let v15 = b.load(p15, I, 8);
+                let last_i = b.sub(clen, c1);
+                let last_off = b.mul(last_i, c8);
+                let plast = b.ptr_offset(bp, last_off);
+                let vlast = b.load(plast, I, 8);
+                let sum0 = b.add(v0, v15);
+                let out = b.add(sum0, vlast);
+                if growing {
+                    let cap = b.load(base, I, 8);
+                    let [rel, emp, done] = std::array::from_fn(|_| b.create_block());
+                    let c0 = b.const_int(I, 0);
+                    let eq0 = b.icmp(ICmpPred::Eq, cap, c0);
+                    b.branch(eq0, emp, rel);
+                    b.switch_to_block(emp);
+                    b.jump(done);
+                    b.switch_to_block(rel);
+                    let fp = b.load(pf, P, 8);
+                    let fbytes = b.mul(cap, c8);
+                    b.call(free, &[fp, fbytes, c8], V, None, None);
+                    b.jump(done);
+                    b.switch_to_block(done);
+                } else {
+                    b.call(free, &[bp, c128, c8], V, None, None);
+                }
+                b.ret(&[out]);
+                b.switch_to_block(pad);
+                let (_, cp1) = b.cleanup_pad(None, &[]);
+                b.call(drop_fn, &[base], V, None, Some(cp1));
+                b.cleanup_ret(cp1, None);
+                b.finish();
+            }
+            let mut module = m.finish();
+            module.defined_func_mut(drop_fn).unwrap().meta.linkage = Linkage::Internal;
+            verify_module(&module).unwrap();
+            let run_z = |md: &Module, extra: i64, unw: bool| {
+                HEAP.set(Heap::default());
+                let mut vm = Interpreter::new(md, InterpConfig::default());
+                for s in ["___rust_alloc_zeroed", "___rust_alloc"] {
+                    vm.register_extern(s, allocate);
+                }
+                vm.register_extern("___rust_dealloc", release);
+                vm.register_extern("handle_alloc_error", raise);
+                vm.register_extern("hook", maybe_raise);
+                let out = vm.run(id, &[Val::i64(extra), Val::i64(i64::from(unw))]).unwrap();
+                let v = match out.status {
+                    InterpStatus::Returned(vs) => {
+                        assert!(!unw);
+                        Some(vs[0].as_i64().unwrap())
+                    }
+                    InterpStatus::Unwound { .. } => {
+                        assert!(unw);
+                        None
+                    }
+                    other => panic!("unexpected {other:?}"),
+                };
+                (v, HEAP.with_borrow(|h| { assert!(h.live.is_empty()); (h.allocs, h.frees, h.reallocs) }))
+            };
+            assert!(promote(&mut module, id), "SBO must promote Win64 SEH Vec (growing={growing})");
+            verify_module(&module).unwrap();
+            if !growing {
                 assert_eq!(run_z(&module, 0, false), (Some(16), (0, 0, 0)));
                 assert_eq!(run_z(&module, 0, true), (None, (0, 0, 0)));
             } else {
