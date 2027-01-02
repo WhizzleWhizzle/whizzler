@@ -497,7 +497,7 @@ impl<'a> Allocator<'a> {
                     let crosses = a.calls.partition_point(|&ci| 2 * ci < r.from);
                     let r_crosses_call =
                         crosses < a.calls.len() && 2 * a.calls[crosses] + 2 <= r.to;
-                    remat_scale = remat_scale.max(if !r_crosses_call { 512 } else { 256 });
+                    remat_scale = remat_scale.max(if !r_crosses_call { 64 } else { 16 });
                 }
                 Some(
                     RematKind::ConstInt(_)
@@ -1175,11 +1175,6 @@ impl<'a> Allocator<'a> {
             let mut any_remat = !b.ranges.is_empty();
             for r in &b.ranges {
                 match self.a.vregs[r.vreg as usize].remat {
-                    Some(RematKind::ConstInt(c))
-                        if c > u64::from(u32::MAX) && i32::try_from(c as i64).is_err() =>
-                    {
-                        c_remat = false;
-                    }
                     Some(
                         RematKind::ConstInt(_)
                         | RematKind::ConstF32(_)
