@@ -65,8 +65,7 @@ pub const EARLY_RMETA_ENV: &str = "WHIZZLER_EARLY_RMETA";
 const EARLY_RMETA_TRACE_ENV: &str = "WHIZZLER_EARLY_RMETA_TRACE";
 
 /// Default minimum deferrable function count (non-generic, non-`const`, closure-free,
-/// including plain `#[inline]` hints suppressed at `-O0`) required to activate early
-/// `.rmeta`.
+/// non-`#[inline]`) required to activate early `.rmeta`.
 ///
 /// Pairing this floor with [`MIN_DEFERRABLE_SHARE_DENOM`] (at least 25% of all HIR body
 /// owners must be deferrable) automatically skips tiny/leaf crates and const/FFI or
@@ -220,7 +219,6 @@ mod imp {
     use rustc_interface::passes::emit_delayed_lints;
     use rustc_lint_defs::Level;
     use rustc_metadata::creader::CStore;
-    use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
     use rustc_middle::middle::exported_symbols::{ExportedSymbol, SymbolExportInfo};
     use rustc_middle::mir::interpret::GlobalId;
     use rustc_middle::query::LocalCrate;
@@ -228,8 +226,8 @@ mod imp {
     use rustc_middle::util::Providers;
     use super::{rustc_hir_analysis, rustc_lint, rustc_passes};
     use rustc_passes::{abi_test, layout_test};
-    use rustc_session::config::{InliningThreshold, JsonUnusedExterns, Lto, OptLevel, OutputType};
-    use rustc_span::{ErrorGuaranteed, sym};
+    use rustc_session::config::{JsonUnusedExterns, Lto, OptLevel, OutputType};
+    use rustc_span::ErrorGuaranteed;
     use rustc_structures::CrateType;
     use rustc_target::spec::PanicStrategy;
 
@@ -241,7 +239,6 @@ mod imp {
         for<'tcx> fn(TyCtxt<'tcx>, LocalCrate) -> Option<PanicStrategy>;
     type ExportedGenericSymbolsProvider =
         for<'tcx> fn(TyCtxt<'tcx>, LocalCrate) -> &'tcx [(ExportedSymbol<'tcx>, SymbolExportInfo)];
-    type CrossCrateInlinableProvider = for<'tcx> fn(TyCtxt<'tcx>, LocalDefId) -> bool;
     type TypeckRootProvider = for<'tcx> fn(TyCtxt<'tcx>, LocalDefId) -> &'tcx ty::TypeckResults<'tcx>;
     type MirBorrowckProvider = for<'tcx> fn(
         TyCtxt<'tcx>,
@@ -255,8 +252,6 @@ mod imp {
     static STOCK_ANALYSIS: RwLock<Option<AnalysisProvider>> = RwLock::new(None);
     static STOCK_REQUIRED_PANIC: RwLock<Option<RequiredPanicStrategyProvider>> = RwLock::new(None);
     static STOCK_EXPORTED_GENERICS: RwLock<Option<ExportedGenericSymbolsProvider>> = RwLock::new(None);
-    static STOCK_CROSS_CRATE_INLINABLE: RwLock<Option<CrossCrateInlinableProvider>> =
-        RwLock::new(None);
     static STOCK_TYPECK_ROOT: RwLock<Option<TypeckRootProvider>> = RwLock::new(None);
     static STOCK_MIR_BORROWCK: RwLock<Option<MirBorrowckProvider>> = RwLock::new(None);
     static STOCK_LINT_MOD: RwLock<Option<LintModProvider>> = RwLock::new(None);
@@ -383,15 +378,6 @@ mod imp {
             *slot = Some(cur_generics);
         }
 
-        let cur_cci = providers.queries.cross_crate_inlinable;
-        if !std::ptr::fn_addr_eq(
-            cur_cci,
-            early_cross_crate_inlinable as CrossCrateInlinableProvider,
-        ) && let Ok(mut slot) = STOCK_CROSS_CRATE_INLINABLE.write()
-        {
-            *slot = Some(cur_cci);
-        }
-
         let cur_lint = providers.queries.lint_mod;
         if !std::ptr::fn_addr_eq(cur_lint, capped_allow_lint_mod as LintModProvider)
             && let Ok(mut slot) = STOCK_LINT_MOD.write()
@@ -399,7 +385,6 @@ mod imp {
             *slot = Some(cur_lint);
         }
         providers.queries.lint_mod = capped_allow_lint_mod;
-        providers.queries.cross_crate_inlinable = early_cross_crate_inlinable;
 
         if matches!(current_policy(), EarlyRmetaPolicy::Disabled) {
             return;
@@ -455,78 +440,6 @@ mod imp {
             .and_then(|g| *g)
             .expect("wz-mir early_rmeta: stock exported_generic_symbols provider missing");
         stock(tcx, local)
-    }
-
-    fn call_stock_cross_crate_inlinable(tcx: TyCtxt<'_>, def_id: LocalDefId) -> bool {
-        let stock = STOCK_CROSS_CRATE_INLINABLE
-            .read()
-            .ok()
-            .and_then(|g| *g)
-            .expect("wz-mir early_rmeta: stock cross_crate_inlinable provider missing");
-        stock(tcx, def_id)
-    }
-
-    /// Returns `true` when `def_id` is a plain non-generic `#[inline]` hint at `-O0`
-    /// that does not need cross-crate MIR serialization.
-    ///
-    /// At `-O0`, MIR inlining does not run, so returning `false` from
-    /// `cross_crate_inlinable` for plain `InlineAttr::Hint` items is explicitly valid
-    /// in `rustc`: the defining crate exports the symbol in `exported_non_generic_symbols`
-    /// and emits it into its `.rlib`, while downstream crates read `false` from `.rmeta`
-    /// and link against that single upstream symbol instead of encoding/decoding MIR and
-    /// duplicating codegen.
-    fn is_suppressible_inline_hint(tcx: TyCtxt<'_>, def_id: LocalDefId) -> bool {
-        if !matches!(tcx.def_kind(def_id), DefKind::Fn | DefKind::AssocFn) {
-            return false;
-        }
-        let opts = &tcx.sess.opts;
-        if opts.optimize != OptLevel::No
-            || opts.unstable_opts.inline_mir == Some(true)
-            || opts.unstable_opts.cross_crate_inline_threshold == InliningThreshold::Always
-            || opts.unstable_opts.hint_mostly_unused
-        {
-            return false;
-        }
-        if !tcx.sess.config.contains(&(sym::target_has_reliable_f16, None))
-            || !tcx.sess.config.contains(&(sym::target_has_reliable_f128, None))
-        {
-            return false;
-        }
-        if tcx.generics_of(def_id).requires_monomorphization(tcx)
-            || tcx.is_const_fn(def_id.to_def_id())
-            || tcx.asyncness(def_id).is_async()
-            || tcx.intrinsic(def_id.to_def_id()).is_some()
-        {
-            return false;
-        }
-        let attrs = tcx.codegen_fn_attrs(def_id);
-        attrs.inline == InlineAttr::Hint
-            && attrs.target_features.is_empty()
-            && !attrs.contains_extern_indicator()
-            && !attrs.flags.contains(CodegenFnAttrFlags::NAKED)
-            && !attrs.flags.contains(CodegenFnAttrFlags::TRACK_CALLER)
-    }
-
-    fn session_allows_inline_hint_suppression(tcx: TyCtxt<'_>) -> bool {
-        let opts = &tcx.sess.opts;
-        opts.optimize == OptLevel::No
-            && !opts.test
-            && opts.incremental.is_none()
-            && opts.output_types.should_codegen()
-            && !opts.unstable_opts.no_codegen
-            && tcx.sess.lto() == Lto::No
-            && !opts.cg.linker_plugin_lto.enabled()
-            && !opts.actually_rustdoc
-            && tcx.crate_types() == [CrateType::Rlib]
-    }
-
-    fn early_cross_crate_inlinable(tcx: TyCtxt<'_>, def_id: LocalDefId) -> bool {
-        if (is_active(tcx) || session_allows_inline_hint_suppression(tcx))
-            && is_suppressible_inline_hint(tcx, def_id)
-        {
-            return false;
-        }
-        call_stock_cross_crate_inlinable(tcx, def_id)
     }
 
     fn traced_typeck_root<'tcx>(
@@ -777,11 +690,10 @@ mod imp {
                 DefKind::Fn | DefKind::AssocFn
                     if !tcx.generics_of(id).requires_monomorphization(tcx)
                         && !tcx.is_const_fn(id.to_def_id())
-                        && (is_suppressible_inline_hint(tcx, id)
-                            || matches!(
-                                tcx.codegen_fn_attrs(id).inline,
-                                InlineAttr::None | InlineAttr::Never
-                            )) =>
+                        && matches!(
+                            tcx.codegen_fn_attrs(id).inline,
+                            InlineAttr::None | InlineAttr::Never
+                        ) =>
                 {
                     candidate_fns.push(id);
                 }
