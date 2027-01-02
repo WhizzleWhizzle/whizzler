@@ -302,12 +302,13 @@ pub(crate) fn emit_loop_byte_switch_two_step(
     default_bb: BlockId,
     dirty_bw: &mut FxHashSet<BlockId>,
 ) {
+    let scrut_ty = func.value_type(scrut).unwrap_or(TypeId::I8);
     let (cmp_lhs, cmp_max) = if shift_base == 0 {
         (scrut, max_v)
     } else {
-        let k_base = insert_const_int_before(func, last, TypeId::I8, u128::from(shift_base));
+        let k_base = insert_const_int_before(func, last, scrut_ty, u128::from(shift_base));
         let sub_est = func.insts.len() as u32;
-        let sub_v = func.alloc_value(sub_est, TypeId::I8, ValueFlags::NONE);
+        let sub_v = func.alloc_value(sub_est, scrut_ty, ValueFlags::NONE);
         let (os, ol) = func.push_operands(&[scrut.raw(), k_base.raw()]);
         let sub_iid = func.insert_inst_before(
             last,
@@ -316,7 +317,7 @@ pub(crate) fn emit_loop_byte_switch_two_step(
         func.values[sub_v.index()].def = sub_iid.raw();
         (sub_v, max_v - shift_base)
     };
-    let k_max = insert_const_int_before(func, last, TypeId::I8, u128::from(cmp_max));
+    let k_max = insert_const_int_before(func, last, scrut_ty, u128::from(cmp_max));
     let in_rng_est = func.insts.len() as u32;
     let in_rng = func.alloc_value(in_rng_est, TypeId::I1, ValueFlags::NONE);
     let (c_os, c_ol) = func.push_operands(&[cmp_lhs.raw(), k_max.raw()]);

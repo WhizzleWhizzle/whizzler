@@ -89,7 +89,7 @@ impl FunctionPass for SroaMem2RegPass {
             .any(|&iid| func.insts[iid.index()].op == Opcode::Memcpy);
         let can_try_sret = !func.aux_calls.is_empty()
             && has_memcpy
-            && (has_noescape || func.sig.sret_index().is_some());
+            && (has_noescape || func.sig.sret_index().is_some() || func.slots.len() >= 2);
         if !has_noescape && !can_try_sret {
             return Ok(preserved(changed));
         }

@@ -15,6 +15,8 @@
 mod roundtrip;
 #[path = "sroa_sparse_copy.rs"]
 mod sparse_copy;
+#[path = "sroa_sret_local.rs"]
+mod sret_local;
 #[path = "sroa_tail_copy.rs"]
 mod tail_copy;
 #[path = "sroa_xblock_copy.rs"]
@@ -160,6 +162,14 @@ pub(super) fn forward_byval_moved_arg_slots(
     let num_vals = func.values.len();
     if num_slots == 0 {
         return false;
+    }
+    if num_slots >= 2
+        && !func.aux_calls.is_empty()
+        && sret_local::forward_cross_block_sret_to_local_slot(
+            func, module, analyses, live_insts, escapes,
+        )
+    {
+        return true;
     }
     if num_slots < 2 || func.aux_calls.is_empty() {
         return xblock_copy::forward_cross_block_memcpy_chain(

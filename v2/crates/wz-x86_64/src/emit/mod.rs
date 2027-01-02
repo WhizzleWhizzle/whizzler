@@ -613,6 +613,7 @@ pub(crate) fn emit_function_detailed(
     for (pos, &bi) in emit_order.iter().enumerate() { emit_pos_of[bi] = pos; }
     let need_tracker = vcode.lea_remat.iter().any(Option::is_some) || !alloc.spill_slots.slots.is_empty();
     let mut lea_tracker = need_tracker.then(|| LeaRematTracker::new(&alloc.spill_slots));
+    let mut active_flags: Option<remat::ActiveFlags> = None;
 
     for (emit_pos, &bi) in emit_order.iter().enumerate() {
         let blk = &vcode.blocks[bi];
@@ -647,8 +648,10 @@ pub(crate) fn emit_function_detailed(
             asm.bind_label(block_labels[bi]);
         }
         if skip_empty_jmp[bi] {
+            active_flags = None;
             continue;
         }
+        remat::filter_active_flags_at_block_entry(&mut active_flags, vcode, &emit_order, emit_pos, bi, &skip_empty_jmp, &jcc_trampoline_override, &jcc_promoted_override, shrink_wrap.is_some());
         if let Some(tr) = lea_tracker.as_mut() {
             // Reset conservatively at block start: only assume entry_locs (guaranteed across all
             // predecessors) once EdgeIn has finished, and never assume live GPRs during EdgeIn.
@@ -693,6 +696,7 @@ pub(crate) fn emit_function_detailed(
         for inst_idx in blk.start..blk.end {
             let inst_id = Inst(inst_idx);
             let use_edits = alloc.edits_from(&mut edit_cursor, InstPoint::use_pt(inst_id));
+            if !use_edits.is_empty() { active_flags = None; }
             let fused_use_lea = if inst_idx + 1 < blk.end && !frame.is_naked {
                 remat::match_fused_use_move_lea(vcode, alloc, inst_idx, blk.end, use_edits, inst_idx == blk.start)
             } else {
@@ -1008,13 +1012,13 @@ pub(crate) fn emit_function_detailed(
                         &mut pending_sw_cfi,
                     )?;
                 }
+                active_flags = None;
             } else if suppress_naked_term {
-                // Naked functions emit ONLY their `naked_asm!` body: zero compiler epilogue/`ret`
-                // and zero trailing `ud2`.
-            } else if matches!(
-                kind_ref,
-                MKind::MovImm { .. } | MKind::ScalarFpConst { .. } | MKind::VecConst { .. }
-            ) && remat::is_dead_pure_const_in_block(vcode, alloc, inst_idx, blk.end)
+                active_flags = None;
+            } else if (matches!(kind_ref, MKind::MovImm { .. } | MKind::ScalarFpConst { .. } | MKind::VecConst { .. } | MKind::LeaSlot { .. } | MKind::LeaMem { .. } | MKind::LeaSym { .. } | MKind::LeaRip { .. })
+                && remat::is_dead_pure_const_in_block(vcode, alloc, inst_idx, blk.end))
+                || (matches!(kind_ref, MKind::Cmp { .. })
+                    && remat::check_and_update_active_flags(&mut active_flags, vcode, alloc, inst_id, kind_ref, false))
             {
                 skipped_dead_mov = true;
             } else if matches!(kind_ref, MKind::MovImm { imm: 0, .. })
@@ -1022,10 +1026,12 @@ pub(crate) fn emit_function_detailed(
             {
                 let dst = gpr_from_preg(reg_of(alloc, inst_id, 0)?)?;
                 asm.alu_rr(EncAluOp::Xor, GprSize::B32, dst, dst)?;
+                active_flags = None;
             } else if let Some((_, lea_sz, lea_dst, lea_mem)) = fused_use_lea {
                 asm.lea(lea_sz, lea_dst, lea_mem)?;
+                active_flags = None;
             } else if remat::try_emit_alu_ri_as_lea(&mut asm, vcode, alloc, inst_idx, blk.end, kind_ref)? {
-                // Emitted non-destructive 3-operand `lea` instead of `mov + sub/add/shl`.
+                active_flags = None;
             } else if !simd::emit_simd_inst(&mut asm, inst_id, kind_ref, alloc, frame, cfg)? {
                 let forwarded_jmp;
                 let naked_asm;
@@ -1068,10 +1074,14 @@ pub(crate) fn emit_function_detailed(
                 )?;
             }
 
-            if !skipped_dead_mov && let Some(tr) = lea_tracker.as_mut() {
-                tr.apply_inst(vcode, alloc, inst_id);
+            if !skipped_dead_mov {
+                if !matches!(kind_ref, MKind::Cmp { .. }) {
+                    remat::check_and_update_active_flags(&mut active_flags, vcode, alloc, inst_id, kind_ref, false);
+                }
+                if let Some(tr) = lea_tracker.as_mut() { tr.apply_inst(vcode, alloc, inst_id); }
             }
             let def_edits = alloc.edits_from(&mut edit_cursor, InstPoint::def_pt(inst_id));
+            if !def_edits.is_empty() { active_flags = None; }
             let def_eflags_dead = !def_edits.is_empty() && remat::eflags_dead_from(vcode, inst_idx + 1, blk.end);
             emit_edits(&mut asm, vcode, def_edits, frame, cfg, lea_tracker.as_mut(), def_eflags_dead)?;
         }

@@ -106,10 +106,19 @@ pub(super) fn is_dead_pure_const_in_block(
     };
     let inst_id = Inst(inst_idx);
     let ops = vcode.inst_ops(inst_id);
-    if ops.len() != 1 || !ops[0].is_def() {
-        return false;
+    let mut def_k = None;
+    for (k, op) in ops.iter().enumerate() {
+        if op.is_def() {
+            if op.is_use() || def_k.is_some() {
+                return false;
+            }
+            def_k = Some(k);
+        }
     }
-    let Some(&dst_p) = alloc.inst_allocs(inst_id).first() else {
+    let Some(def_k) = def_k else {
+        return false;
+    };
+    let Some(&dst_p) = alloc.inst_allocs(inst_id).get(def_k) else {
         return false;
     };
     let Some(dst_reg) = reg_of(dst_p) else {
@@ -1039,4 +1048,222 @@ pub(super) fn try_emit_alu_ri_as_lea(
     };
     asm.lea(size, dst, mem)?;
     Ok(true)
+}
+
+/// Active `EFLAGS` state from a recently emitted `MKind::Cmp` instruction, used to
+/// eliminate duplicate `cmp` instructions across single-predecessor fallthrough blocks
+/// (e.g. `cmp rbx, 0xfd; ja ...; cmp rbx, 0xfd; je ...` in `Uts46::process_innermost`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum ActiveFlags {
+    CmpRegImm { size: GprSize, reg: Gpr, imm: i32 },
+    CmpRegReg { size: GprSize, lhs: Gpr, rhs: Gpr },
+}
+
+impl ActiveFlags {
+    fn from_cmp(vcode: &VCode, alloc: &AllocOutput, inst: Inst, kind: &MKind) -> Option<Self> {
+        let MKind::Cmp { size, imm } = *kind else {
+            return None;
+        };
+        let ops = vcode.inst_ops(inst);
+        let allocs = alloc.inst_allocs(inst);
+        let mut uses = [None; 2];
+        let mut u = 0usize;
+        for (k, op) in ops.iter().enumerate() {
+            if op.is_use() && u < 2 {
+                uses[u] = allocs.get(k).and_then(|&p| gpr_of(p));
+                u += 1;
+            }
+        }
+        match imm {
+            Some(v) => Some(Self::CmpRegImm { size, reg: uses[0]?, imm: v }),
+            None => Some(Self::CmpRegReg { size, lhs: uses[0]?, rhs: uses[1]? }),
+        }
+    }
+
+    fn clobbered_by_gpr(self, g: Gpr) -> bool {
+        match self {
+            Self::CmpRegImm { reg, .. } => reg == g,
+            Self::CmpRegReg { lhs, rhs, .. } => lhs == g || rhs == g,
+        }
+    }
+}
+
+/// Keeps `active_flags` across a block boundary ONLY when `bi` is a single-predecessor
+/// fallthrough successor of the immediately preceding emitted block `prev_bi` with no
+/// intervening trampolines or shrink-wrap prologues.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn filter_active_flags_at_block_entry(
+    active_flags: &mut Option<ActiveFlags>,
+    vcode: &VCode,
+    emit_order: &[usize],
+    emit_pos: usize,
+    bi: usize,
+    skip_empty_jmp: &[bool],
+    jcc_trampoline_override: &[Option<(crate::vcode::MBlock, crate::vcode::MBlock)>],
+    jcc_promoted_override: &[Option<(crate::vcode::MBlock, crate::vcode::MBlock)>],
+    has_shrink_wrap: bool,
+) {
+    if active_flags.is_none() {
+        return;
+    }
+    if emit_pos == 0 || has_shrink_wrap {
+        *active_flags = None;
+        return;
+    }
+    let prev_bi = emit_order[emit_pos - 1];
+    let mb = bi as crate::vcode::MBlock;
+    let prev_mb = prev_bi as crate::vcode::MBlock;
+    let ok = !skip_empty_jmp[prev_bi]
+        && !skip_empty_jmp[bi]
+        && jcc_trampoline_override[prev_bi].is_none()
+        && jcc_promoted_override[prev_bi].is_none()
+        && vcode.blocks[bi].preds.as_slice() == [wz_regalloc::Block(prev_mb)]
+        && vcode.blocks[prev_bi].end > vcode.blocks[prev_bi].start
+        && match vcode.insts[(vcode.blocks[prev_bi].end - 1) as usize].kind {
+            MKind::Jcc { taken, not_taken, .. } => taken == mb || not_taken == mb,
+            MKind::Jmp { target } => target == mb,
+            _ => false,
+        };
+    if !ok {
+        *active_flags = None;
+    }
+}
+
+/// Returns `true` if `kind` is an `MKind::Cmp` whose flags are already live in `active_flags`
+/// (so emission can be skipped). Otherwise updates `active_flags` to reflect emitting `kind`.
+pub(super) fn check_and_update_active_flags(
+    active_flags: &mut Option<ActiveFlags>,
+    vcode: &VCode,
+    alloc: &AllocOutput,
+    inst: Inst,
+    kind: &MKind,
+    emitted_as_xor: bool,
+) -> bool {
+    if let Some(cmp_state) = ActiveFlags::from_cmp(vcode, alloc, inst, kind) {
+        if *active_flags == Some(cmp_state) {
+            return true;
+        }
+        *active_flags = Some(cmp_state);
+        return false;
+    }
+    let Some(cur) = *active_flags else {
+        return false;
+    };
+    if emitted_as_xor {
+        *active_flags = None;
+        return false;
+    }
+    let preserves_flags = matches!(
+        kind,
+        MKind::Jcc { .. }
+            | MKind::Jmp { .. }
+            | MKind::Nop
+            | MKind::FixedUses
+            | MKind::Store { .. }
+            | MKind::StoreImm { .. }
+            | MKind::Load { .. }
+            | MKind::MovImm { .. }
+            | MKind::MovExtend { .. }
+            | MKind::LeaSlot { .. }
+            | MKind::LeaMem { .. }
+            | MKind::LeaSym { .. }
+            | MKind::LeaRip { .. }
+    );
+    if !preserves_flags {
+        *active_flags = None;
+        return false;
+    }
+    let ops = vcode.inst_ops(inst);
+    let allocs = alloc.inst_allocs(inst);
+    for (k, op) in ops.iter().enumerate() {
+        if op.is_def()
+            && let Some(g) = allocs.get(k).and_then(|&p| gpr_of(p))
+            && cur.clobbered_by_gpr(g)
+        {
+            *active_flags = None;
+            break;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vcode::{MInst, VAddr, VBlock};
+    use wz_regalloc::{AllocOutput, Block, Constraint, Operand, PRegSet, VReg};
+
+    #[test]
+    fn skips_dead_leamem_and_fallthrough_redundant_cmp() {
+        let mut vc = VCode::default();
+        vc.blocks.push(VBlock {
+            start: 0,
+            end: 3,
+            preds: vec![],
+            succs: vec![Block(1)],
+            ..Default::default()
+        });
+        vc.blocks.push(VBlock {
+            start: 3,
+            end: 5,
+            preds: vec![Block(0)],
+            succs: vec![],
+            ..Default::default()
+        });
+
+        let r_base = VReg(0);
+        let r_dst = VReg(1);
+        let r_val = VReg(2);
+
+        let mut push_inst = |kind: MKind, ops: &[Operand]| {
+            let start = vc.ops.len() as u32;
+            vc.ops.extend_from_slice(ops);
+            vc.insts.push(MInst {
+                kind,
+                ops_start: start,
+                ops_len: ops.len() as u16,
+                is_call: false,
+                is_move: None,
+                ir_inst: None,
+            });
+        };
+
+        push_inst(
+            MKind::LeaMem { addr: VAddr::BaseDisp { base_op: 0, disp: 16, seg: None } },
+            &[Operand::Use(r_base, Constraint::AnyReg), Operand::Def(r_dst, Constraint::AnyReg)],
+        );
+        push_inst(
+            MKind::MovImm { size: GprSize::B64, imm: 7 },
+            &[Operand::Def(r_dst, Constraint::AnyReg)],
+        );
+        push_inst(
+            MKind::Cmp { size: GprSize::B64, imm: Some(0xFD) },
+            &[Operand::Use(r_val, Constraint::AnyReg)],
+        );
+        push_inst(
+            MKind::Cmp { size: GprSize::B64, imm: Some(0xFD) },
+            &[Operand::Use(r_val, Constraint::AnyReg)],
+        );
+        push_inst(MKind::Ret, &[]);
+
+        let p_rbx = crate::regs::preg_gpr(Gpr::Rbx);
+        let p_r10 = crate::regs::preg_gpr(Gpr::R10);
+        let alloc = AllocOutput {
+            inst_op_start: vec![0, 2, 3, 4, 5, 5],
+            allocs: vec![p_rbx, p_r10, p_r10, p_rbx, p_rbx],
+            edits: vec![],
+            spill_slots: Default::default(),
+            clobbered_callee_saved: PRegSet::empty(),
+            block_entry_start: vec![0, 0, 0],
+            block_entry_locs: vec![],
+            stats: Default::default(),
+        };
+        assert!(is_dead_pure_const_in_block(&vc, &alloc, 0, 3));
+
+        // Verify ActiveFlags skips duplicate cmp across fallthrough b0 -> b1.
+        let mut af = None;
+        assert!(!check_and_update_active_flags(&mut af, &vc, &alloc, Inst(2), &vc.insts[2].kind, false));
+        assert!(af.is_some());
+        assert!(check_and_update_active_flags(&mut af, &vc, &alloc, Inst(3), &vc.insts[3].kind, false));
+    }
 }

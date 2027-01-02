@@ -11,7 +11,8 @@ use std::collections::VecDeque;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use wz_ir::{
-    BlockId, Function, InstFlags, InstId, Module, Opcode, SlotId, TypeId, ValueId,
+    BlockId, ConstData, Function, Inst, InstFlags, InstId, Module, Opcode, SlotId, TypeId,
+    ValueFlags, ValueId,
 };
 
 use crate::analysis::alias::{
@@ -46,7 +47,7 @@ impl FunctionPass for SinkColdStagingPass {
         if !cfg.level.is_optimized() {
             return Ok(PreservedAnalyses::ALL);
         }
-        if sink(func, module, analyses) {
+        if sink(func, module, cfg.target.target.pointer_bytes() as u32, analyses) {
             Ok(PreservedAnalyses::CFG_ONLY
                 .union(PreservedAnalyses::CALL_GRAPH)
                 .union(PreservedAnalyses::EFFECTS))
@@ -61,6 +62,7 @@ impl FunctionPass for SinkColdStagingPass {
 pub(super) fn sink(
     func: &mut Function,
     module: Option<&Module>,
+    ptr_bytes: u32,
     analyses: &mut FunctionAnalysisCache,
 ) -> bool {
     if func.meta.cold || func.blocks.len() < 3 || func.slots.is_empty() {
@@ -133,6 +135,7 @@ pub(super) fn sink(
         if try_sink_hot_block_staging(
             func,
             module,
+            ptr_bytes,
             &cfg,
             &dom,
             &escapes,
@@ -325,10 +328,39 @@ fn collect_reaching(cfg: &CfgInfo, n: usize, target: BlockId) -> Vec<bool> {
     vis
 }
 
+#[derive(Clone, Copy)]
+enum FastRead {
+    Memcpy {
+        bb: BlockId,
+        iid: InstId,
+    },
+    Load {
+        bb: BlockId,
+        iid: InstId,
+        off: i64,
+        size: u64,
+    },
+}
+
+impl FastRead {
+    fn bb(self) -> BlockId {
+        match self {
+            Self::Memcpy { bb, .. } | Self::Load { bb, .. } => bb,
+        }
+    }
+
+    fn iid(self) -> InstId {
+        match self {
+            Self::Memcpy { iid, .. } | Self::Load { iid, .. } => iid,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn try_sink_hot_block_staging(
     func: &mut Function,
     module: Option<&Module>,
+    ptr_bytes: u32,
     cfg: &CfgInfo,
     dom: &DomTree,
     escapes: &[crate::analysis::EscapeKind],
@@ -445,7 +477,7 @@ fn try_sink_hot_block_staging(
         // Classify every non-address use of `sl` in `reaching_hot` (outside `write_set`) and
         // `vis_fast`, and check whether `sl` is actually observed outside `reaching_hot ∪ vis_fast`.
         let mut reaching_bad = false;
-        let mut fast_reads: Vec<(BlockId, InstId)> = Vec::new();
+        let mut fast_reads: Vec<FastRead> = Vec::new();
         let mut fast_bad = false;
         let mut used_outside_fast = false;
 
@@ -493,7 +525,24 @@ fn try_sink_hot_block_staging(
                             .first()
                             .is_none_or(|&r| slot_of.get(&ValueId::new(r)).is_none_or(|&(s, _)| s != sl))
                     {
-                        fast_reads.push((bb, iid));
+                        fast_reads.push(FastRead::Memcpy { bb, iid });
+                    } else if inst.op == Opcode::Load
+                        && !inst.flags.contains(InstFlags::VOLATILE)
+                        && inst.result.is_valid()
+                        && let Some(&ptr_raw) = func.inst_raw_operands(inst).first()
+                        && let Some(&(s, off)) = slot_of.get(&ValueId::new(ptr_raw))
+                        && s == sl
+                        && off >= 0
+                        && let Some(sz) = func
+                            .value_type(inst.result)
+                            .and_then(|ty| ty.byte_size(ptr_bytes))
+                    {
+                        fast_reads.push(FastRead::Load {
+                            bb,
+                            iid,
+                            off,
+                            size: u64::from(sz),
+                        });
                     } else {
                         fast_bad = true;
                     }
@@ -514,40 +563,29 @@ fn try_sink_hot_block_staging(
             continue;
         }
 
-        // Case B (`Builder::add`): Single `Memcpy(sl+0, src_noalias, N)` in `bb_hot` + single
-        // `Memcpy(dst, sl+0, N)` in `vis_fast` (non-loop `bb_hot`). Forward the fast-path read
-        // directly to `src_noalias` and sink `Memcpy(sl+0, src_noalias, N)` into `bb_cold` for
+        // Case B (`Builder::add`): Single `Memcpy(sl+0, src_noalias, N)` in `bb_hot` + fast-path
+        // `Memcpy(dst, sl+0, N)` and/or `Load(sl+off)` reads (e.g. SLP `v128<i64>` or scalar
+        // `i64` loads) in `vis_fast` (non-loop `bb_hot`). Forward fast-path reads directly to
+        // `src_noalias` (+ `off`) and sink `Memcpy(sl+0, src_noalias, N)` into `bb_cold` for
         // unwind safety!
-        if vis_fast[bb_hot.index()] || ws.len() != 1 || fast_reads.len() != 1 {
+        if vis_fast[bb_hot.index()] || ws.len() != 1 || fast_reads.len() > 16 {
             continue;
         }
         let w_iid = ws[0].1;
-        let (r_bb, r_iid) = fast_reads[0];
-        if !dom.dominates(bb_hot, r_bb) {
-            continue;
-        }
         let w_inst = func.insts[w_iid.index()];
-        let r_inst = func.insts[r_iid.index()];
-        if w_inst.op != Opcode::Memcpy || r_inst.op != Opcode::Memcpy {
+        if w_inst.op != Opcode::Memcpy {
             continue;
         }
         let w_ops = func.inst_raw_operands(&w_inst);
-        let r_ops = func.inst_raw_operands(&r_inst);
-        if w_ops.len() < 4 || r_ops.len() < 4 {
-            continue;
-        }
-        if slot_of.get(&ValueId::new(w_ops[0])) != Some(&(sl, 0)) {
+        if w_ops.len() < 4 || slot_of.get(&ValueId::new(w_ops[0])) != Some(&(sl, 0)) {
             continue;
         }
         let src = ValueId::new(w_ops[1]);
-        let dst = ValueId::new(r_ops[0]);
+        let w_align = w_ops[3].max(1);
         let Some((w_len, _)) = const_int_of(func, ValueId::new(w_ops[2])) else {
             continue;
         };
-        let Some((r_len, _)) = const_int_of(func, ValueId::new(r_ops[2])) else {
-            continue;
-        };
-        if w_len == 0 || w_len != r_len {
+        if w_len == 0 {
             continue;
         }
         let Ok(len_u64) = u64::try_from(w_len) else {
@@ -559,52 +597,288 @@ fn try_sink_hot_block_staging(
         if !param_is_noalias(func, p_idx) {
             continue;
         }
-        // Compute the predecessor-closed block set reaching `r_bb` (automatically includes
-        // `bb0..bb_hot`, `bb_cold`, and `r_bb` while excluding sibling error paths like
-        // `state_id_limit` and `bb_cold`'s unwind cleanup pads) and verify `src` (`p_idx`) is
-        // strictly uncaptured and never written or passed to any call anywhere reaching `r_bb`.
-        let reaching_r = collect_reaching(cfg, n_blocks, r_bb);
+
+        let mut reads_valid = true;
+        let mut reaching_any = vec![false; n_blocks];
+        for &fr in &fast_reads {
+            if !dom.dominates(bb_hot, fr.bb()) {
+                reads_valid = false;
+                break;
+            }
+            match fr {
+                FastRead::Memcpy { iid, .. } => {
+                    let r_inst = func.insts[iid.index()];
+                    let r_ops = func.inst_raw_operands(&r_inst);
+                    let r_len_ok = r_ops.len() >= 4
+                        && const_int_of(func, ValueId::new(r_ops[2])).is_some_and(|(l, _)| l == w_len);
+                    if !r_len_ok {
+                        reads_valid = false;
+                        break;
+                    }
+                }
+                FastRead::Load { off, size, .. } => {
+                    let end_ok = u64::try_from(off)
+                        .ok()
+                        .and_then(|o| o.checked_add(size))
+                        .is_some_and(|end| end <= len_u64);
+                    if !end_ok {
+                        reads_valid = false;
+                        break;
+                    }
+                }
+            }
+            let r_mask = collect_reaching(cfg, n_blocks, fr.bb());
+            for (dst_b, src_b) in reaching_any.iter_mut().zip(r_mask.iter()) {
+                *dst_b |= *src_b;
+            }
+        }
+        if !reads_valid {
+            continue;
+        }
+
+        // Compute the predecessor-closed block set reaching any fast-path read (automatically
+        // includes `bb0..bb_hot`, `bb_cold`, and all `fr.bb()` while excluding sibling error paths
+        // like `state_id_limit` and `bb_cold`'s unwind cleanup pads) and verify `src` (`p_idx`) is
+        // strictly uncaptured and never written or passed to any call anywhere reaching a read.
         let region_blocks: Vec<BlockId> = (0..n_blocks)
-            .filter(|&bi| reaching_r[bi])
+            .filter(|&bi| reaching_any[bi])
             .map(BlockId::from_usize)
             .collect();
-        let region_psafe =
-            compute_noalias_param_safe_in_blocks(func, &region_blocks, effects);
+        let region_psafe = compute_noalias_param_safe_in_blocks(func, &region_blocks, effects);
         if region_psafe.get(p_idx as usize).copied() != Some(true) {
             continue;
         }
         if region_may_mutate_param(func, &region_blocks, p_idx) {
             continue;
         }
-        if alias_with_module_and_param_safe(
-            func,
-            module,
-            escapes,
-            &region_psafe,
-            dst,
-            len_u64,
-            src,
-            len_u64,
-        ) != AliasResult::NoAlias
+        // Check `Memcpy` destination non-overlap + verify no intervening store/call in `vis_fast`
+        // before a fast-path read can alias `src`.
+        let mut alias_ok = true;
+        for &fr in &fast_reads {
+            if let FastRead::Memcpy { iid, .. } = fr {
+                let dst = ValueId::new(func.inst_raw_operands(&func.insts[iid.index()])[0]);
+                if alias_with_module_and_param_safe(
+                    func,
+                    module,
+                    escapes,
+                    &region_psafe,
+                    dst,
+                    len_u64,
+                    src,
+                    len_u64,
+                ) != AliasResult::NoAlias
+                {
+                    alias_ok = false;
+                    break;
+                }
+            }
+        }
+        if !alias_ok
+            || fast_region_may_clobber_param(
+                func,
+                module,
+                ptr_bytes,
+                cfg,
+                escapes,
+                &region_psafe,
+                &vis_fast,
+                &reaching_any,
+                &fast_reads,
+                src,
+                len_u64,
+            )
         {
             continue;
         }
 
-        // Rewrite `Memcpy(dst, sl+0, N)` -> `Memcpy(dst, src, N)` and sink `w_iid` into `bb_cold`.
-        let w_align = w_ops[3].max(1);
-        let r_align = r_ops[3].max(1);
-        let eff_align = w_align.min(r_align).max(1);
-        let r_len_raw = r_ops[2];
-        let (os, ol) = func.push_operands(&[dst.raw(), src.raw(), r_len_raw, eff_align]);
-        let r_mut = &mut func.insts[r_iid.index()];
-        r_mut.ops_start = os;
-        r_mut.ops_len = ol;
+        // Rewrite every fast-path `Memcpy`/`Load` to read directly from `src` (+ `off`) and sink
+        // `w_iid` (`Memcpy(sl+0, src, N)`) into `bb_cold`.
+        for fr in fast_reads {
+            match fr {
+                FastRead::Memcpy { iid, .. } => {
+                    let r_inst = func.insts[iid.index()];
+                    let r_ops = func.inst_raw_operands(&r_inst);
+                    let dst = ValueId::new(r_ops[0]);
+                    let r_len_raw = r_ops[2];
+                    let r_align = r_ops[3].max(1);
+                    let eff_align = w_align.min(r_align).max(1);
+                    let (os, ol) = func.push_operands(&[dst.raw(), src.raw(), r_len_raw, eff_align]);
+                    let r_mut = &mut func.insts[iid.index()];
+                    r_mut.ops_start = os;
+                    r_mut.ops_len = ol;
+                }
+                FastRead::Load { iid, off, .. } => {
+                    let load_align = func
+                        .inst_raw_operands(&func.insts[iid.index()])
+                        .get(1)
+                        .copied()
+                        .unwrap_or(1)
+                        .max(1);
+                    let (new_ptr, eff_align) = if off == 0 {
+                        (src, load_align.min(w_align).max(1))
+                    } else {
+                        let off_u64 = off as u64;
+                        let off_align = 1u32 << off_u64.trailing_zeros().min(30);
+                        let c_idx = func.aux_consts.len() as u32;
+                        func.aux_consts.push(ConstData::Int(u128::from(off_u64)));
+                        let c_est = func.insts.len() as u32;
+                        let c_val = func.alloc_value(c_est, TypeId::I64, ValueFlags::CONST);
+                        let c_iid = func.insert_inst_before(
+                            iid,
+                            Inst {
+                                op: Opcode::ConstInt,
+                                flags: InstFlags::NONE,
+                                result: c_val,
+                                ops_start: c_idx,
+                                ops_len: 0,
+                                aux: 0,
+                            },
+                        );
+                        func.values[c_val.index()].def = c_iid.raw();
+
+                        let p_est = func.insts.len() as u32;
+                        let p_val = func.alloc_value(p_est, TypeId::PTR, ValueFlags::NONE);
+                        let (p_os, p_ol) = func.push_operands(&[src.raw(), c_val.raw()]);
+                        let p_iid = func.insert_inst_before(
+                            iid,
+                            Inst {
+                                op: Opcode::PtrOffset,
+                                flags: InstFlags::NONE,
+                                result: p_val,
+                                ops_start: p_os,
+                                ops_len: p_ol,
+                                aux: 0,
+                            },
+                        );
+                        func.values[p_val.index()].def = p_iid.raw();
+                        (p_val, load_align.min(w_align).min(off_align).max(1))
+                    };
+                    let (os, ol) = func.push_operands(&[new_ptr.raw(), eff_align]);
+                    let r_mut = &mut func.insts[iid.index()];
+                    r_mut.ops_start = os;
+                    r_mut.ops_len = ol;
+                }
+            }
+        }
 
         sink_writes_to_cold_top(func, bb_cold, ws);
         changed = true;
     }
 
     changed
+}
+
+/// Returns `true` if any store/memcpy/call in `vis_fast ∩ reaching_any` that can execute before
+/// a fast-path read may alias or clobber `[src, src + len)`.
+#[allow(clippy::too_many_arguments)]
+fn fast_region_may_clobber_param(
+    func: &Function,
+    module: Option<&Module>,
+    ptr_bytes: u32,
+    cfg: &CfgInfo,
+    escapes: &[crate::analysis::EscapeKind],
+    region_psafe: &[bool],
+    vis_fast: &[bool],
+    reaching_any: &[bool],
+    fast_reads: &[FastRead],
+    src: ValueId,
+    len_u64: u64,
+) -> bool {
+    let mut read_bbs: FxHashSet<BlockId> = FxHashSet::default();
+    let mut read_iids: FxHashSet<InstId> = FxHashSet::default();
+    for &fr in fast_reads {
+        read_bbs.insert(fr.bb());
+        read_iids.insert(fr.iid());
+    }
+    let n_blocks = func.blocks.len();
+    for bi in 0..n_blocks {
+        if !vis_fast[bi] || !reaching_any[bi] {
+            continue;
+        }
+        let bb = BlockId::from_usize(bi);
+        // Check whether `bb` can reach another block in `read_bbs` along `>= 1` edges.
+        let reaches_other_read = {
+            let mut vis = vec![false; n_blocks];
+            let mut q = VecDeque::new();
+            let mut hit = false;
+            for &s in cfg.succs(bb) {
+                if s.index() < n_blocks && vis_fast[s.index()] && !vis[s.index()] {
+                    if read_bbs.contains(&s) {
+                        hit = true;
+                        break;
+                    }
+                    vis[s.index()] = true;
+                    q.push_back(s);
+                }
+            }
+            while !hit && let Some(cur) = q.pop_front() {
+                for &s in cfg.succs(cur) {
+                    if s.index() < n_blocks && vis_fast[s.index()] && !vis[s.index()] {
+                        if read_bbs.contains(&s) {
+                            hit = true;
+                            break;
+                        }
+                        vis[s.index()] = true;
+                        q.push_back(s);
+                    }
+                }
+            }
+            hit
+        };
+        let insts: Vec<InstId> = func.block_insts(bb).collect();
+        let scan_end = if reaches_other_read {
+            insts.len()
+        } else {
+            insts
+                .iter()
+                .rposition(|id| read_iids.contains(id))
+                .unwrap_or(0)
+        };
+        for &iid in &insts[..scan_end] {
+            let inst = &func.insts[iid.index()];
+            let ops = func.inst_raw_operands(inst);
+            match inst.op {
+                Opcode::Store if ops.len() >= 2 => {
+                    let dst = ValueId::new(ops[0]);
+                    let sz = func
+                        .value_type(ValueId::new(ops[1]))
+                        .and_then(|t| t.byte_size(ptr_bytes))
+                        .map_or(u64::MAX, u64::from);
+                    if alias_with_module_and_param_safe(
+                        func, module, escapes, region_psafe, dst, sz, src, len_u64,
+                    ) != AliasResult::NoAlias
+                    {
+                        return true;
+                    }
+                }
+                Opcode::Memcpy | Opcode::Memmove | Opcode::Memset if ops.len() >= 3 => {
+                    let dst = ValueId::new(ops[0]);
+                    let sz = const_int_of(func, ValueId::new(ops[2]))
+                        .and_then(|(l, _)| u64::try_from(l).ok())
+                        .unwrap_or(u64::MAX);
+                    if alias_with_module_and_param_safe(
+                        func, module, escapes, region_psafe, dst, sz, src, len_u64,
+                    ) != AliasResult::NoAlias
+                    {
+                        return true;
+                    }
+                }
+                Opcode::VecMaskedStore
+                | Opcode::Call
+                | Opcode::Invoke
+                | Opcode::IndirectCall
+                | Opcode::TailCall
+                | Opcode::AtomicStore
+                | Opcode::AtomicRmw
+                | Opcode::AtomicCmpXchg
+                | Opcode::Fence
+                | Opcode::InlineAsm
+                | Opcode::InlineAsmBr => return true,
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 /// Returns `true` if any instruction in `blocks` directly writes through a pointer derived from
@@ -873,6 +1147,114 @@ mod tests {
             fast_mc_src,
             Some(f.params[1].raw()),
             "fast-path memcpy must read directly from NO_ALIAS state_p"
+        );
+    }
+
+    #[test]
+    fn forwards_and_sinks_slp_vector_loads_from_staging_slot_like_thinlto_builder_add() {
+        let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let grow = mb.declare_extern(
+            "grow_one",
+            Signature::new(vec![TypeId::PTR], vec![], CallingConv::Rust),
+        );
+        let drop_fn = mb.declare_extern(
+            "drop_raw_vec",
+            Signature::new(vec![TypeId::PTR], vec![], CallingConv::Rust),
+        );
+        let fid = mb.declare_function(
+            "builder_add_slp_like",
+            vec![TypeId::PTR, TypeId::PTR, TypeId::I64, TypeId::I64],
+            vec![],
+            CallingConv::Rust,
+        );
+        let (bb_hot, bb_cold, bb_fast);
+        {
+            let mut b = mb.build_function(fid);
+            let vec_p = b.param(0);
+            let state_p = b.param(1);
+            b.add_value_flags(vec_p, ValueFlags::NO_ALIAS);
+            b.add_value_flags(state_p, ValueFlags::NO_ALIAS);
+            let len = b.param(2);
+            let cap = b.param(3);
+            let s_tmp = b.create_slot(32, 8);
+
+            let b_hot = b.create_block();
+            let b_cold = b.create_block();
+            let b_fast = b.create_block();
+            let b_eh = b.create_block();
+            bb_hot = b_hot;
+            bb_cold = b_cold;
+            bb_fast = b_fast;
+
+            b.switch_to_block(b_hot);
+            let sp = b.addr_of_slot(s_tmp);
+            let c32 = b.const_int(TypeId::I64, 32);
+            let c16 = b.const_int(TypeId::I64, 16);
+            let c8 = b.const_int(TypeId::I64, 8);
+            b.memcpy(sp, state_p, c32, 8, false);
+            let need_grow = b.icmp(ICmpPred::Eq, len, cap);
+            b.branch(need_grow, b_cold, b_fast);
+
+            b.switch_to_block(b_cold);
+            let _ = b.invoke(grow, &[vec_p], TypeId::VOID, b_fast, b_eh, None, None);
+
+            // Inlined drop_glue in CleanupPad: loads tag at +0 and calls drop at +8.
+            b.switch_to_block(b_eh);
+            let (_, pad) = b.cleanup_pad(None, &[]);
+            let _tag = b.load(sp, TypeId::I32, 8);
+            let sp8 = b.ptr_offset(sp, c8);
+            let _ = b.call(drop_fn, &[sp8], TypeId::VOID, None, Some(pad));
+            b.cleanup_ret(pad, None);
+
+            // Fast path uses SLP-vectorized `v128<i64>` loads from `sp+0` and `sp+16`.
+            b.switch_to_block(b_fast);
+            let buf = b.load(vec_p, TypeId::PTR, 8);
+            let v0 = b.load(sp, TypeId::V128_I64, 8);
+            let sp16 = b.ptr_offset(sp, c16);
+            let v1 = b.load(sp16, TypeId::V128_I64, 8);
+            b.store(buf, v0, 8);
+            let buf16 = b.ptr_offset(buf, c16);
+            b.store(buf16, v1, 8);
+            b.ret(&[]);
+            b.finish();
+        }
+        let mut m = mb.finish();
+        m.functions[0].blocks[bb_cold.index()].cold = true;
+        verify_module(&m).unwrap();
+
+        let mut pipe = OptPipeline::empty(OptPipelineConfig::for_level(OptLevel::Aggressive, target));
+        pipe.add_function_pass(SinkColdStagingPass);
+        pipe.run_module(&mut m, None).unwrap();
+        verify_module(&m).unwrap();
+
+        let f = &m.functions[0];
+        let hot_mc = f
+            .block_insts(bb_hot)
+            .filter(|&id| f.insts[id.index()].op == Opcode::Memcpy)
+            .count();
+        let cold_mc = f
+            .block_insts(bb_cold)
+            .filter(|&id| f.insts[id.index()].op == Opcode::Memcpy)
+            .count();
+        assert_eq!(hot_mc, 0, "staging memcpy must be sunk out of hot block");
+        assert_eq!(cold_mc, 1, "staging memcpy must execute before cold invoke");
+        let fast_vloads: Vec<wz_ir::ValueId> = f
+            .block_insts(bb_fast)
+            .filter(|&id| {
+                let inst = &f.insts[id.index()];
+                inst.op == Opcode::Load && f.value_type(inst.result) == Some(TypeId::V128_I64)
+            })
+            .map(|id| wz_ir::ValueId::new(f.inst_raw_operands(&f.insts[id.index()])[0]))
+            .collect();
+        assert_eq!(fast_vloads.len(), 2);
+        assert_eq!(fast_vloads[0], f.params[1], "first v128 load must read state_p directly");
+        let p1_def = &f.insts[f.values[fast_vloads[1].index()].def as usize];
+        assert_eq!(p1_def.op, Opcode::PtrOffset);
+        assert_eq!(
+            f.inst_raw_operands(p1_def)[0],
+            f.params[1].raw(),
+            "second v128 load must read state_p + 16 directly"
         );
     }
 }

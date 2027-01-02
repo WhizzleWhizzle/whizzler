@@ -376,7 +376,7 @@ pub(super) fn lower_switches_to_bit_tests(
         if !(8..=64).contains(&bits) {
             continue;
         }
-        let bb_in_loop = if bits == 8 {
+        let bb_in_loop = if bits == 8 || bits == 32 {
             let in_loop = loop_blocks.get_or_insert_with(|| {
                 let cfg = shared_cfg.get_or_insert_with(|| CfgInfo::compute(func));
                 let dom = shared_dom.get_or_insert_with(|| DomTree::compute(func, cfg));
@@ -416,6 +416,15 @@ pub(super) fn lower_switches_to_bit_tests(
             vals.push((k & mask_w) as u64);
         }
         if !uniform {
+            if !skip_loop_byte_switches
+                && bb_in_loop
+                && (bits == 8 || bits == 32)
+                && try_peel_dominant_loop_switch_arm(
+                    func, bb, last, scrut, scrut_ty, mask_w, default_bb, dirty_bw,
+                )
+            {
+                changed = true;
+            }
             continue;
         }
         let Some(target_bb) = target_bb else {
@@ -439,7 +448,7 @@ pub(super) fn lower_switches_to_bit_tests(
         let mut bitmask = 0u64;
         for &v in &vals { bitmask |= 1u64 << (v - shift_base); }
         let full_mask = u64::MAX >> (64 - span.min(64));
-        if !skip_loop_byte_switches && bb_in_loop && bits == 8 && span <= 64 && vals.len() <= 16 && bitmask != full_mask {
+        if !skip_loop_byte_switches && bb_in_loop && (bits == 8 || bits == 32) && span <= 64 && vals.len() <= 16 && bitmask != full_mask {
             crate::passes::cfg_empty_thread::emit_loop_byte_switch_two_step(func, bb, last, scrut, shift_base, max_v, bitmask, target_bb, default_bb, dirty_bw);
             changed = true;
             continue;
@@ -616,6 +625,188 @@ pub(super) fn lower_switches_to_bit_tests(
     }
 
     changed
+}
+
+/// Peels `1..=2` distinct-target outlier cases off a non-uniform in-loop `i8`/`i32` `Switch`
+/// when the remaining `>= 3` cases share one dominant target `dom_bb` within a `<= 64`-wide
+/// span (e.g. `url::parser::Parser::parse_path_start` switching on `'#'|'/'|'?'|'@'` -> delim
+/// and `'\\'` -> backslash), lowering `dom_bb` directly to a 2-step range + bit-test.
+#[allow(clippy::too_many_arguments)]
+fn try_peel_dominant_loop_switch_arm(
+    func: &mut Function,
+    bb: BlockId,
+    last: InstId,
+    scrut: ValueId,
+    scrut_ty: wz_ir::TypeId,
+    mask_w: u128,
+    default_bb: BlockId,
+    dirty_bw: &mut FxHashSet<BlockId>,
+) -> bool {
+    let aux = func.insts[last.index()].aux as usize;
+    let Some(sw) = func.aux_switches.get(aux) else {
+        return false;
+    };
+    let mut by_target: FxHashMap<BlockId, Vec<u64>> = FxHashMap::default();
+    for &(k, dest) in &sw.cases {
+        if dest == default_bb {
+            continue;
+        }
+        by_target.entry(dest).or_default().push((k & mask_w) as u64);
+    }
+    let Some((&dom_bb, dom_vals_raw)) = by_target.iter().max_by_key(|(_, vs)| vs.len()) else {
+        return false;
+    };
+    let mut dom_vals = dom_vals_raw.clone();
+    dom_vals.sort_unstable();
+    dom_vals.dedup();
+    if !(3..=16).contains(&dom_vals.len()) {
+        return false;
+    }
+    let min_v = dom_vals[0];
+    let max_v = dom_vals[dom_vals.len() - 1];
+    if max_v - min_v >= 64 {
+        return false;
+    }
+    let shift_base = if max_v < 64 { 0 } else { min_v };
+    let span = max_v - shift_base + 1;
+    let mut bitmask = 0u64;
+    for &v in &dom_vals {
+        bitmask |= 1u64 << (v - shift_base);
+    }
+    let full_mask = u64::MAX >> (64 - span.min(64));
+    if bitmask == full_mask {
+        return false;
+    }
+
+    // Collect `1..=2` outlier cases with distinct targets (keeps Phi updates 1-to-1).
+    let mut outliers: Vec<(u64, BlockId)> = Vec::new();
+    for (&dest, vs) in &by_target {
+        if dest == dom_bb {
+            continue;
+        }
+        if vs.len() != 1 {
+            return false;
+        }
+        outliers.push((vs[0], dest));
+    }
+    if outliers.is_empty() || outliers.len() > 2 {
+        return false;
+    }
+    outliers.sort_unstable_by_key(|&(k, _)| k);
+
+    let region = func.blocks[bb.index()].region;
+    let cold = func.blocks[bb.index()].cold;
+
+    // Emit outlier equality check(s) in `bb` (and optional `chk2_bb`) falling through to `rest_bb`.
+    let rest_bb = func.create_block();
+    func.blocks[rest_bb.index()].region = region;
+    func.blocks[rest_bb.index()].cold = cold;
+
+    let (k0, b0) = outliers[0];
+    let (next_after_0, chk2_opt) = if outliers.len() == 2 {
+        let chk2 = func.create_block();
+        func.blocks[chk2.index()].region = region;
+        func.blocks[chk2.index()].cold = cold;
+        (chk2, Some((chk2, outliers[1])))
+    } else {
+        (rest_bb, None)
+    };
+
+    let c0 = insert_const_int_before(func, last, scrut_ty, u128::from(k0));
+    let eq0_est = func.insts.len() as u32;
+    let eq0 = func.alloc_value(eq0_est, wz_ir::TypeId::I1, ValueFlags::NONE);
+    let (eq0_os, eq0_ol) = func.push_operands(&[scrut.raw(), c0.raw()]);
+    let eq0_iid = func.insert_inst_before(
+        last,
+        Inst {
+            op: Opcode::ICmp,
+            flags: InstFlags::NONE,
+            result: eq0,
+            ops_start: eq0_os,
+            ops_len: eq0_ol,
+            aux: ICmpPred::Eq as u16,
+        },
+    );
+    func.values[eq0.index()].def = eq0_iid.raw();
+
+    let (br0_os, br0_ol) = func.push_operands(&[eq0.raw(), b0.raw(), next_after_0.raw()]);
+    let term0 = &mut func.insts[last.index()];
+    term0.op = Opcode::Branch;
+    term0.flags = InstFlags::NONE;
+    term0.result = ValueId::INVALID;
+    term0.ops_start = br0_os;
+    term0.ops_len = br0_ol;
+    term0.aux = 0;
+
+    if let Some((chk2, (k1, b1))) = chk2_opt {
+        let c1_idx = func.aux_consts.len() as u32;
+        func.aux_consts.push(wz_ir::ConstData::Int(u128::from(k1)));
+        let c1_est = func.insts.len() as u32;
+        let c1 = func.alloc_value(c1_est, scrut_ty, ValueFlags::CONST);
+        let c1_iid = func.append_inst(
+            chk2,
+            Inst {
+                op: Opcode::ConstInt,
+                flags: InstFlags::NONE,
+                result: c1,
+                ops_start: c1_idx,
+                ops_len: 0,
+                aux: 0,
+            },
+        );
+        func.values[c1.index()].def = c1_iid.raw();
+
+        let eq1_est = func.insts.len() as u32;
+        let eq1 = func.alloc_value(eq1_est, wz_ir::TypeId::I1, ValueFlags::NONE);
+        let (eq1_os, eq1_ol) = func.push_operands(&[scrut.raw(), c1.raw()]);
+        let eq1_iid = func.append_inst(
+            chk2,
+            Inst {
+                op: Opcode::ICmp,
+                flags: InstFlags::NONE,
+                result: eq1,
+                ops_start: eq1_os,
+                ops_len: eq1_ol,
+                aux: ICmpPred::Eq as u16,
+            },
+        );
+        func.values[eq1.index()].def = eq1_iid.raw();
+
+        let (br1_os, br1_ol) = func.push_operands(&[eq1.raw(), b1.raw(), rest_bb.raw()]);
+        func.append_inst(
+            chk2,
+            Inst {
+                op: Opcode::Branch,
+                flags: InstFlags::NONE,
+                result: ValueId::INVALID,
+                ops_start: br1_os,
+                ops_len: br1_ol,
+                aux: 0,
+            },
+        );
+        rename_phi_pred(func, b1, bb, chk2);
+    }
+
+    // Populate `rest_bb` with a placeholder terminator and lower `dom_bb` directly to 2-step bit-test.
+    let (ph_os, ph_ol) = func.push_operands(&[default_bb.raw()]);
+    let rest_last = func.append_inst(
+        rest_bb,
+        Inst {
+            op: Opcode::Jump,
+            flags: InstFlags::NONE,
+            result: ValueId::INVALID,
+            ops_start: ph_os,
+            ops_len: ph_ol,
+            aux: 0,
+        },
+    );
+    rename_phi_pred(func, dom_bb, bb, rest_bb);
+    rename_phi_pred(func, default_bb, bb, rest_bb);
+    crate::passes::cfg_empty_thread::emit_loop_byte_switch_two_step(
+        func, rest_bb, rest_last, scrut, shift_base, max_v, bitmask, dom_bb, default_bb, dirty_bw,
+    );
+    dirty_bw.insert(bb);
+    true
 }
 
 /// Find exits where bypassing the header would skip a live definition.
@@ -1072,4 +1263,126 @@ pub(super) fn fold_select_switch_terminator(
         remove_phi_incoming(func, d, bb);
     }
     true
+}
+
+#[cfg(test)]
+mod switch_s18_tests {
+    use wz_ir::{
+        CallingConv, ICmpPred, InstFlags, InterpConfig, InterpStatus, InterpValue, Interpreter,
+        ModuleBuilder, Opcode, TypeId, verify_module,
+    };
+    use wz_target::{OptLevel, TargetSpec};
+
+    use super::SwitchBitTestPass;
+    use crate::pipeline::{OptPipeline, OptPipelineConfig};
+
+    #[test]
+    fn lowers_i32_char_loop_switch_and_dominant_arm_peel_with_parity() {
+        let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "url_char_scan",
+            vec![TypeId::I32, TypeId::I32],
+            vec![TypeId::I32],
+            CallingConv::Rust,
+        );
+        {
+            let mut b = mb.build_function(fid);
+            let start = b.param(0);
+            let end = b.param(1);
+            let bb_entry = b.create_block();
+            let bb_loop = b.create_block();
+            let bb_sw2 = b.create_block();
+            let bb_ws = b.create_block();
+            let bb_delim = b.create_block();
+            let bb_bs = b.create_block();
+            let bb_next = b.create_block();
+            let bb_exit = b.create_block();
+
+            b.switch_to_block(bb_entry);
+            let c0 = b.const_int(TypeId::I32, 0);
+            let c1 = b.const_int(TypeId::I32, 1);
+            let c10 = b.const_int(TypeId::I32, 10);
+            let c100 = b.const_int(TypeId::I32, 100);
+            b.jump(bb_loop);
+
+            b.switch_to_block(bb_loop);
+            let (ch_phi, ch) = b.phi(TypeId::I32, &[(bb_entry, start)]);
+            let (acc_phi, acc) = b.phi(TypeId::I32, &[(bb_entry, c0)]);
+            b.switch(ch, bb_sw2, vec![(9, bb_ws), (10, bb_ws), (13, bb_ws)]);
+
+            b.switch_to_block(bb_ws);
+            let a_ws = b.binop(Opcode::Add, InstFlags::NONE, acc, c1);
+            b.jump(bb_next);
+
+            b.switch_to_block(bb_sw2);
+            b.switch(
+                ch,
+                bb_next,
+                vec![
+                    (0x23, bb_delim),
+                    (0x2F, bb_delim),
+                    (0x3F, bb_delim),
+                    (0x40, bb_delim),
+                    (0x5C, bb_bs),
+                ],
+            );
+
+            b.switch_to_block(bb_delim);
+            let a_del = b.binop(Opcode::Add, InstFlags::NONE, acc, c10);
+            b.jump(bb_next);
+
+            b.switch_to_block(bb_bs);
+            let a_bs = b.binop(Opcode::Add, InstFlags::NONE, acc, c100);
+            b.jump(bb_next);
+
+            b.switch_to_block(bb_next);
+            let (_, acc2) = b.phi(
+                TypeId::I32,
+                &[(bb_ws, a_ws), (bb_sw2, acc), (bb_delim, a_del), (bb_bs, a_bs)],
+            );
+            let ch2 = b.binop(Opcode::Add, InstFlags::NONE, ch, c1);
+            b.add_phi_incoming(ch_phi, bb_next, ch2);
+            b.add_phi_incoming(acc_phi, bb_next, acc2);
+            let done = b.icmp(ICmpPred::Eq, ch2, end);
+            b.branch(done, bb_exit, bb_loop);
+
+            b.switch_to_block(bb_exit);
+            b.ret(&[acc2]);
+            b.finish();
+        }
+        let orig = mb.finish();
+        verify_module(&orig).unwrap();
+        let run = |m: &wz_ir::Module| -> Vec<InterpValue> {
+            let mut interp = Interpreter::new(m, InterpConfig::default());
+            let out = interp.run(fid, &[InterpValue::i32(0), InterpValue::i32(128)]).unwrap();
+            match out.status {
+                InterpStatus::Returned(vs) => vs,
+                other => panic!("unexpected interp status: {other:?}"),
+            }
+        };
+        let ref_res = run(&orig);
+
+        let mut opt = orig.clone();
+        let mut pipe = OptPipeline::empty(OptPipelineConfig::for_level(OptLevel::Aggressive, target));
+        pipe.add_function_pass(SwitchBitTestPass);
+        pipe.run_module(&mut opt, None).unwrap();
+        verify_module(&opt).unwrap();
+
+        let f = &opt.functions[0];
+        let mut switches = 0usize;
+        let mut lshrs = 0usize;
+        for bi in 0..f.blocks.len() {
+            for id in f.block_insts(wz_ir::BlockId::from_usize(bi)) {
+                match f.insts[id.index()].op {
+                    Opcode::Switch => switches += 1,
+                    Opcode::LShr => lshrs += 1,
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(switches, 0, "both char loop switches must lower");
+        assert_eq!(lshrs, 2, "both uniform and peeled-dominant arms must use bit-test");
+        assert_eq!(run(&opt), ref_res, "bit-exact parity across 0..128");
+    }
 }
