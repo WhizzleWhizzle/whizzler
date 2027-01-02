@@ -1336,8 +1336,11 @@ fn parse_intel_mem(raw: &str, syms: &mut dyn AsmSymLookup) -> Option<TableOperan
         s = s[3..].trim();
     }
 
-    let inner = s.strip_prefix('[')?.strip_suffix(']')?.trim();
-    let mem = parse_intel_mem_inner(inner, seg, syms)?;
+    let body = s.strip_suffix(']')?;
+    let lbracket = body.find('[')?;
+    let outer_disp = body[..lbracket].trim();
+    let inner = body[lbracket + 1..].trim();
+    let mem = parse_intel_mem_inner(outer_disp, inner, seg, syms)?;
     Some(TableOperand::Mem {
         mem,
         ptr_bytes,
@@ -1345,18 +1348,14 @@ fn parse_intel_mem(raw: &str, syms: &mut dyn AsmSymLookup) -> Option<TableOperan
     })
 }
 
-fn parse_intel_mem_inner(
-    inner: &str,
-    seg: Option<Segment>,
-    syms: &mut dyn AsmSymLookup,
-) -> Option<Mem> {
+fn split_intel_signed_terms(s: &str) -> Vec<(i8, &str)> {
     // Tokenize signed terms split by top-level `+` / `-` (folding unary signs like `[rax - -8]`).
     let mut terms: Vec<(i8, &str)> = Vec::new();
     let mut sign: i8 = 1;
     let mut start = 0usize;
-    for (idx, ch) in inner.char_indices() {
+    for (idx, ch) in s.char_indices() {
         if ch == '+' || ch == '-' {
-            let part = inner[start..idx].trim();
+            let part = s[start..idx].trim();
             if part.is_empty() {
                 if ch == '-' {
                     sign = -sign;
@@ -1368,16 +1367,52 @@ fn parse_intel_mem_inner(
             start = idx + 1;
         }
     }
-    let tail = inner[start..].trim();
+    let tail = s[start..].trim();
     if !tail.is_empty() {
         terms.push((sign, tail));
     }
+    terms
+}
 
+fn parse_intel_mem_inner(
+    outer_disp: &str,
+    inner: &str,
+    seg: Option<Segment>,
+    syms: &mut dyn AsmSymLookup,
+) -> Option<Mem> {
     let mut is_rip = false;
     let mut base: Option<Gpr> = None;
     let mut index: Option<(Gpr, Scale)> = None;
     let mut disp: i64 = 0;
     let mut sym_name: Option<(&str, bool)> = None;
+
+    if !outer_disp.is_empty() {
+        let outer_terms = split_intel_signed_terms(outer_disp);
+        if outer_terms.is_empty() {
+            return None;
+        }
+        for (sgn, term) in outer_terms {
+            if let Some(v) = syms.eval_imm(term) {
+                disp = disp.checked_add(i64::try_from(v).ok()? * i64::from(sgn))?;
+            } else if sgn == 1
+                && sym_name.is_none()
+                && parse_gpr_name(&term.to_ascii_lowercase()).is_none()
+            {
+                if let Some(base_sym) = term
+                    .strip_suffix("@GOTPCREL")
+                    .or_else(|| term.strip_suffix("@gotpcrel"))
+                {
+                    sym_name = Some((base_sym, true));
+                } else {
+                    sym_name = Some((term, false));
+                }
+            } else {
+                return None;
+            }
+        }
+    }
+
+    let terms = split_intel_signed_terms(inner);
 
     for (sgn, term) in terms {
         let low = term.to_ascii_lowercase();

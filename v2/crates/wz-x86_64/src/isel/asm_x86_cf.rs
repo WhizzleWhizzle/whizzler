@@ -273,6 +273,12 @@ pub(super) fn parse_template_with_labels<'a>(
         match item {
             Pass1Item::Label(id) => insts.push(AsmInst::Cf(AsmCfInst::Label(id))),
             Pass1Item::Stmt { raw, prefixes, rep } => {
+                if prefixes.is_empty()
+                    && rep.is_none()
+                    && super::asm_late::is_ignored_inline_asm_cfi_directive(raw)
+                {
+                    continue;
+                }
                 if let Some(cf) =
                     try_parse_cf_statement(raw, prefixes, rep, att_syntax, slots, &labels, pos)?
                 {
@@ -778,8 +784,11 @@ pub(super) fn parse_mem_ex(
     if !att_syntax {
         let (after_sz, size_hint, has_ptr) = strip_intel_size_prefix(s);
         let (after_seg, outer_seg) = strip_seg_prefix(after_sz, false);
-        if after_seg.starts_with('[') && after_seg.ends_with(']') {
-            let inner = after_seg[1..after_seg.len() - 1].trim();
+        if after_seg.ends_with(']')
+            && let Some(lbracket) = after_seg.find('[')
+        {
+            let outer_disp = after_seg[..lbracket].trim();
+            let inner = after_seg[lbracket + 1..after_seg.len() - 1].trim();
             let (inner, inner_seg) = strip_seg_prefix(inner, false);
             if outer_seg.is_some() && inner_seg.is_some() {
                 return Err(CodegenError::unsupported(&format!(
@@ -787,8 +796,10 @@ pub(super) fn parse_mem_ex(
                 )));
             }
             let seg = outer_seg.or(inner_seg);
-            return parse_intel_mem_expr(inner, seg, size_hint, slots, labels, cur_pos, raw)
-                .map(Some);
+            return parse_intel_mem_expr(
+                (outer_disp, inner), seg, size_hint, slots, labels, cur_pos, raw,
+            )
+            .map(Some);
         }
         if let Some(seg) = outer_seg {
             let v = parse_const_or_int(after_seg, slots)?;
@@ -834,7 +845,7 @@ pub(super) fn parse_mem_ex(
                         "inline asm segment override invalid with `(%rip)` in `{raw}`"
                     )));
                 }
-                return parse_rip_expr(disp_part, None, slots, labels, cur_pos, raw).map(Some);
+                return parse_rip_expr("", disp_part, None, slots, labels, cur_pos, raw).map(Some);
             }
         }
 
@@ -917,6 +928,7 @@ fn split_paren_parts(inner: &str) -> Vec<&str> {
 }
 
 fn parse_rip_expr(
+    outer_disp: &str,
     expr: &str,
     size: Option<GprSize>,
     slots: &[ArgSlot],
@@ -924,7 +936,13 @@ fn parse_rip_expr(
     cur_pos: usize,
     raw: &str,
 ) -> Result<AsmMem, CodegenError> {
-    let terms = split_signed_terms(expr);
+    let mut terms = split_signed_terms(outer_disp);
+    if !outer_disp.is_empty() && terms.is_empty() {
+        return Err(CodegenError::unsupported(&format!(
+            "invalid inline asm memory prefix in `{raw}`"
+        )));
+    }
+    terms.extend(split_signed_terms(expr));
     let mut sym_ref: Option<(SymRef, SymReloc)> = None;
     let mut lbl_ref: Option<u32> = None;
     let mut addend = 0i64;
@@ -990,7 +1008,7 @@ fn parse_rip_expr(
 }
 
 fn parse_intel_mem_expr(
-    inner: &str,
+    (outer_disp, inner): (&str, &str),
     seg: Option<Segment>,
     size: Option<GprSize>,
     slots: &[ArgSlot],
@@ -1013,12 +1031,29 @@ fn parse_intel_mem_expr(
                 "inline asm segment override invalid with RIP-relative operand `{raw}`"
             )));
         }
-        return parse_rip_expr(inner, size, slots, labels, cur_pos, raw);
+        return parse_rip_expr(outer_disp, inner, size, slots, labels, cur_pos, raw);
     }
 
     let mut base: Option<AsmRegRef> = None;
     let mut index: Option<(AsmRegRef, Scale)> = None;
     let mut disp = 0i64;
+    if !outer_disp.is_empty() {
+        let outer_terms = split_signed_terms(outer_disp);
+        if outer_terms.is_empty() {
+            return Err(CodegenError::unsupported(&format!(
+                "invalid inline asm memory displacement prefix in `{raw}`"
+            )));
+        }
+        for (sign, term) in outer_terms {
+            let v = parse_const_or_int(term, slots)?;
+            let delta = v.checked_mul(sign).ok_or_else(|| {
+                CodegenError::unsupported(&format!("inline asm displacement overflow `{raw}`"))
+            })?;
+            disp = disp.checked_add(delta).ok_or_else(|| {
+                CodegenError::unsupported(&format!("inline asm displacement overflow `{raw}`"))
+            })?;
+        }
+    }
     for (sign, term) in terms {
         if let Some((lhs, rhs)) = split_mul_outside_braces(term) {
             if sign != 1 || index.is_some() {
@@ -1073,6 +1108,76 @@ fn parse_intel_mem_expr(
         CodegenError::unsupported(&format!("inline asm displacement overflow `{raw}`"))
     })?;
     normalize_sib(base, index, disp32, seg, size, raw)
+}
+
+/// Parses a base+disp Intel memory operand (`[base]`, `[base + disp]`, `disp[base]`,
+/// or `disp[base + disp2]`) for the core `asm.rs` operand parser.
+pub(super) fn parse_intel_mem_base_disp(
+    raw: &str,
+    slots: &[ArgSlot],
+) -> Result<(AsmRegRef, i32), CodegenError> {
+    let Some(body) = raw.strip_suffix(']') else {
+        return Err(CodegenError::unsupported(&format!(
+            "inline asm operand `{raw}`"
+        )));
+    };
+    let Some(lbracket) = body.find('[') else {
+        return Err(CodegenError::unsupported(&format!(
+            "inline asm operand `{raw}`"
+        )));
+    };
+    let outer_disp = body[..lbracket].trim();
+    let inner = body[lbracket + 1..].trim();
+    let terms = split_signed_terms(inner);
+    if terms.is_empty() {
+        return Err(CodegenError::unsupported(&format!(
+            "empty inline asm memory operand `{raw}`"
+        )));
+    }
+    let mut disp = 0i64;
+    if !outer_disp.is_empty() {
+        let outer_terms = split_signed_terms(outer_disp);
+        if outer_terms.is_empty() {
+            return Err(CodegenError::unsupported(&format!(
+                "invalid inline asm memory displacement prefix in `{raw}`"
+            )));
+        }
+        for (sign, term) in outer_terms {
+            let v = parse_const_or_int(term, slots)?;
+            let delta = v.checked_mul(sign).ok_or_else(|| {
+                CodegenError::unsupported(&format!("inline asm displacement overflow `{raw}`"))
+            })?;
+            disp = disp.checked_add(delta).ok_or_else(|| {
+                CodegenError::unsupported(&format!("inline asm displacement overflow `{raw}`"))
+            })?;
+        }
+    }
+    let mut base: Option<AsmRegRef> = None;
+    for (sign, term) in terms {
+        if let Ok((r, sz)) = parse_reg_token(term, false, slots) {
+            if sign != 1 || sz != GprSize::B64 || base.is_some() {
+                return Err(CodegenError::unsupported(&format!(
+                    "inline asm non-64-bit or multi-register memory operand `{raw}`"
+                )));
+            }
+            base = Some(r);
+        } else {
+            let v = parse_const_or_int(term, slots)?;
+            let delta = v.checked_mul(sign).ok_or_else(|| {
+                CodegenError::unsupported(&format!("inline asm displacement overflow `{raw}`"))
+            })?;
+            disp = disp.checked_add(delta).ok_or_else(|| {
+                CodegenError::unsupported(&format!("inline asm displacement overflow `{raw}`"))
+            })?;
+        }
+    }
+    let base = base.ok_or_else(|| {
+        CodegenError::unsupported(&format!("inline asm memory operand `{raw}`"))
+    })?;
+    let disp32 = i32::try_from(disp).map_err(|_| {
+        CodegenError::unsupported(&format!("inline asm displacement overflow `{raw}`"))
+    })?;
+    Ok((base, disp32))
 }
 
 fn split_mul_outside_braces(s: &str) -> Option<(&str, &str)> {

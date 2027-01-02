@@ -187,6 +187,49 @@ pub(super) fn parse_kreg_name(s: &str) -> Option<KReg> {
     KReg::from_enc(n)
 }
 
+/// Returns `true` if `stmt` is a standard DWARF `.cfi_*` metadata directive that
+/// emits no machine bytes inside function-level `asm!` / `naked_asm!` templates
+/// (mirroring `wz-arm64`'s inline-asm `.cfi_*` handling).
+pub(super) fn is_ignored_inline_asm_cfi_directive(stmt: &str) -> bool {
+    let trimmed = stmt.trim_start();
+    if trimmed.len() <= 5 || !trimmed[..5].eq_ignore_ascii_case(".cfi_") {
+        return false;
+    }
+    let end = trimmed
+        .find(|c: char| c.is_ascii_whitespace())
+        .unwrap_or(trimmed.len());
+    matches!(
+        trimmed[..end].to_ascii_lowercase().as_str(),
+        ".cfi_startproc"
+            | ".cfi_endproc"
+            | ".cfi_def_cfa"
+            | ".cfi_def_cfa_offset"
+            | ".cfi_def_cfa_register"
+            | ".cfi_def_cfa_expression"
+            | ".cfi_adjust_cfa_offset"
+            | ".cfi_offset"
+            | ".cfi_rel_offset"
+            | ".cfi_restore"
+            | ".cfi_remember_state"
+            | ".cfi_restore_state"
+            | ".cfi_same_value"
+            | ".cfi_undefined"
+            | ".cfi_register"
+            | ".cfi_escape"
+            | ".cfi_expression"
+            | ".cfi_val_offset"
+            | ".cfi_val_expression"
+            | ".cfi_val_encoded_addr"
+            | ".cfi_signal_frame"
+            | ".cfi_personality"
+            | ".cfi_lsda"
+            | ".cfi_sections"
+            | ".cfi_return_column"
+            | ".cfi_b_key_frame"
+            | ".cfi_negate_ra_state"
+    )
+}
+
 /// Expands GAS preprocessor directives (`.macro`/`.endm`/`.purgem`, `.rept`/`.irp`/`.irpc`,
 /// `.if*`, `.equ`/`.set`) inside an x86-64 inline-assembly template using [`wz_asm::macros`].
 /// Fast-paths templates containing no preprocessor directives to avoid unnecessary allocations.
@@ -1255,6 +1298,99 @@ pulp_probe:
         }
         let bytes = compile_x86(feat, &m).expect("macro + AVX-512 + SHA-NI inline asm should compile");
         assert!(bytes.len() > 64);
+    }
+
+    #[test]
+    fn naked_asm_cfi_directives_compile_cleanly() {
+        let mut m = Module::new(TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap());
+        let fid = m.define_function(
+            "wasmtime_fiber_start_probe",
+            Signature::new(vec![], vec![], CallingConv::Naked),
+            None,
+        );
+        {
+            let f = m.defined_func_mut(fid).unwrap();
+            let bb = f.create_block();
+            let mut fb = FunctionBuilder::new(f);
+            fb.switch_to_block(bb);
+            let template = r#"
+.cfi_startproc simple
+.cfi_def_cfa rsp, 0
+.cfi_escape 0x0f, 0x05, 0x77, 0x08, 0x06, 0x11, 0x10
+.cfi_offset rip, -8
+.cfi_offset rbp, -16
+mov rdi, qword ptr [rsp]
+mov rsi, qword ptr [rsp + 8]
+call rax
+ud2
+.cfi_endproc
+"#;
+            let _ = fb.inline_asm(
+                AsmData {
+                    template: template.into(),
+                    operands: vec![],
+                    clobbers: vec![],
+                    options: AsmOptions {
+                        noreturn: true,
+                        ..AsmOptions::default()
+                    },
+                },
+                TypeId::VOID,
+            );
+            fb.unreachable();
+        }
+        let bytes = compile_x86(X86_64Features::baseline(), &m)
+            .expect("naked_asm with .cfi_* directives should compile");
+        assert!(!bytes.is_empty());
+    }
+
+    #[test]
+    fn naked_asm_leading_disp_intel_mem_compiles_cleanly() {
+        let mut m = Module::new(TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap());
+        let fid = m.define_function(
+            "wasmtime_fiber_switch_probe",
+            Signature::new(vec![TypeId::I64], vec![], CallingConv::Naked),
+            None,
+        );
+        {
+            let f = m.defined_func_mut(fid).unwrap();
+            let bb = f.create_block();
+            let mut fb = FunctionBuilder::new(f);
+            fb.switch_to_block(bb);
+            let template = r#"
+push rbp
+push rbx
+push r12
+push r13
+push r14
+push r15
+mov rax, -0x10[rdi]
+mov -0x10[rdi], rsp
+mov rcx, qword ptr 8[rsp]
+mov rdx, 0x20[rdi + rax*4 - 8]
+mov rsp, rax
+pop r15
+pop r14
+pop r13
+pop r12
+pop rbx
+pop rbp
+ret
+"#;
+            let _ = fb.inline_asm(
+                AsmData {
+                    template: template.into(),
+                    operands: vec![],
+                    clobbers: vec![],
+                    options: AsmOptions::default(),
+                },
+                TypeId::VOID,
+            );
+            fb.ret(&[]);
+        }
+        let bytes = compile_x86(X86_64Features::baseline(), &m)
+            .expect("naked_asm with Intel leading-displacement memory operands should compile");
+        assert!(bytes.len() >= 32);
     }
 }
 

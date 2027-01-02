@@ -1378,27 +1378,45 @@ fn parse_intel_mem(
         s = s[3..].trim_start();
     }
 
-    let inner = s
-        .strip_prefix('[')
-        .and_then(|r| r.strip_suffix(']'))
-        .ok_or_else(|| AsmError::new(format!("expected `[...]` memory operand, got `{raw}`")))?
-        .trim();
+    let (outer_disp, inner) = s
+        .strip_suffix(']')
+        .and_then(|body| {
+            body.find('[')
+                .map(|lb| (body[..lb].trim(), body[lb + 1..].trim()))
+        })
+        .ok_or_else(|| AsmError::new(format!("expected `[...]` memory operand, got `{raw}`")))?;
 
-    // Check RIP-relative: `[rip + sym + off]`, `[rip + 1f]`, `[rip + sym@GOTPCREL]`, `[rip]`.
+    // Check RIP-relative: `[rip + sym + off]`, `sym[rip]`, `[rip + 1f]`, `[rip + sym@GOTPCREL]`.
     let inner_lower = inner.to_ascii_lowercase();
     if inner_lower == "rip" || inner_lower.starts_with("rip ") || inner_lower.starts_with("rip+") || inner_lower.starts_with("rip-") {
         let tail = inner[3..].trim();
-        if tail.is_empty() {
-            return Err(AsmError::unsupported("bare `[rip]` without symbol or label"));
-        }
-        let expr_s = tail.strip_prefix('+').map(str::trim).unwrap_or(tail);
+        let combined;
+        let expr_s = if outer_disp.is_empty() {
+            if tail.is_empty() {
+                return Err(AsmError::unsupported("bare `[rip]` without symbol or label"));
+            }
+            tail.strip_prefix('+').map(str::trim).unwrap_or(tail)
+        } else if tail.is_empty() {
+            outer_disp
+        } else {
+            combined = format!("{outer_disp} + {tail}");
+            &combined
+        };
         return Ok(ParsedOp::Mem(resolve_rip_expr(expr_s, ctx, resolver)?, size_hint));
     }
 
-    // Parse additive terms `[base + index*scale + disp]`.
+    // Parse additive terms `disp[base + index*scale + disp2]`.
     let mut base: Option<Gpr> = None;
     let mut index: Option<(Gpr, Scale)> = None;
-    let mut disp: i64 = 0;
+    let mut disp: i64 = if outer_disp.is_empty() {
+        0
+    } else {
+        let v = eval_expr(outer_disp, ctx.equ_env)?
+            .as_abs()
+            .ok_or_else(|| AsmError::new(format!("non-constant displacement `{outer_disp}` in `{raw}`")))?;
+        i64::try_from(v)
+            .map_err(|_| AsmError::new(format!("displacement {v} out of i64 range in `{raw}`")))?
+    };
 
     for (sign, term) in split_signed_terms(inner) {
         if let Some((lhs, rhs)) = term.split_once('*') {

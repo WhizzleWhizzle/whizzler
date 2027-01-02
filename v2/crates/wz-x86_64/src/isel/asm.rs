@@ -1776,10 +1776,9 @@ pub(super) fn parse_operand(
         }
     }
 
-    // Intel memory operand: `[base]` or `[base + disp]` or `[base - disp]`.
-    if !att_syntax && s.starts_with('[') && s.ends_with(']') {
-        let inner = s[1..s.len() - 1].trim();
-        let (base, disp) = parse_intel_mem_inner(inner, slots)?;
+    // Intel memory operand: `[base]`, `[base + disp]`, `disp[base]`, or `disp[base + disp2]`.
+    if !att_syntax && s.ends_with(']') && s.contains('[') {
+        let (base, disp) = asm_x86_cf::parse_intel_mem_base_disp(s, slots)?;
         return Ok(AsmOperand::MemBaseDisp {
             base,
             disp,
@@ -1884,66 +1883,6 @@ pub(super) fn parse_operand(
     Err(CodegenError::unsupported(&format!(
         "inline asm operand `{raw}`"
     )))
-}
-
-fn parse_intel_mem_inner(inner: &str, slots: &[ArgSlot]) -> Result<(AsmRegRef, i32), CodegenError> {
-    // Find top-level `+` or `-` outside `{...}`.
-    let mut depth = 0usize;
-    let mut split: Option<(usize, i32)> = None;
-    for (idx, ch) in inner.char_indices() {
-        match ch {
-            '{' => depth += 1,
-            '}' => depth = depth.saturating_sub(1),
-            '+' if depth == 0 && idx > 0 => {
-                split = Some((idx, 1));
-                break;
-            }
-            '-' if depth == 0 && idx > 0 => {
-                split = Some((idx, -1));
-                break;
-            }
-            _ => {}
-        }
-    }
-    if let Some((pos, sign)) = split {
-        let base_s = inner[..pos].trim();
-        let disp_s = inner[pos + 1..].trim();
-        let (base, base_sz) = parse_reg_token(base_s, false, slots)?;
-        if base_sz != GprSize::B64 {
-            return Err(CodegenError::unsupported(&format!(
-                "inline asm non-64-bit memory base register `[{inner}]`"
-            )));
-        }
-        let mag = if let Some((idx, _)) = parse_placeholder(disp_s) {
-            match slots.get(idx) {
-                Some(ArgSlot::Const(v)) => i64::try_from(*v).map_err(|_| {
-                    CodegenError::unsupported("inline asm displacement constant overflow")
-                })?,
-                _ => {
-                    return Err(CodegenError::unsupported(&format!(
-                        "inline asm memory expression `[{inner}]`"
-                    )));
-                }
-            }
-        } else {
-            parse_int_literal(disp_s)?
-        };
-        let signed = mag.checked_mul(i64::from(sign)).ok_or_else(|| {
-            CodegenError::unsupported(&format!("inline asm displacement overflow `[{inner}]`"))
-        })?;
-        let disp = i32::try_from(signed).map_err(|_| {
-            CodegenError::unsupported(&format!("inline asm displacement overflow `[{inner}]`"))
-        })?;
-        Ok((base, disp))
-    } else {
-        let (base, base_sz) = parse_reg_token(inner, false, slots)?;
-        if base_sz != GprSize::B64 {
-            return Err(CodegenError::unsupported(&format!(
-                "inline asm non-64-bit memory base register `[{inner}]`"
-            )));
-        }
-        Ok((base, 0))
-    }
 }
 
 pub(super) fn parse_reg_token(
