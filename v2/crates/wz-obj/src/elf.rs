@@ -320,8 +320,8 @@ fn emit_elf_into<B: object::write::WritableBuffer>(
             &mut symbols,
             &alias.symbol,
             ElfSymSection::Section(sec_idx),
-            offset,
-            size,
+            offset + alias.offset,
+            size.saturating_sub(alias.offset),
             false,
         );
         sym_id_to_idx.insert(alias.symbol.id, sym_idx);
@@ -454,8 +454,8 @@ fn emit_elf_into<B: object::write::WritableBuffer>(
             &mut symbols,
             &alias.symbol,
             ElfSymSection::Section(sec_idx),
-            offset,
-            size,
+            offset + alias.offset,
+            size.saturating_sub(alias.offset),
             false,
         );
         sym_id_to_idx.insert(alias.symbol.id, sym_idx);

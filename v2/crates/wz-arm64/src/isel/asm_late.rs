@@ -295,7 +295,8 @@ pub(super) fn parse_named_label_ref(tok: &str) -> Option<String> {
 }
 
 /// Resolves a literal symbol name spliced by `rustc_codegen_ssa` (`sym STATIC` / `sym FUNC`)
-/// against the module's data objects, functions, and extern functions.
+/// or written directly in inline asm (e.g. `bl _stack_call_trampoline`) against the module's
+/// data objects, functions, extern functions, and pre-scanned inline-asm external symbols.
 pub(super) fn resolve_module_sym(
     mi: &crate::isel::ModuleInfo<'_>,
     raw: &str,
@@ -322,7 +323,145 @@ pub(super) fn resolve_module_sym(
             return mi.func_syms.get(ext.id.index()).copied();
         }
     }
+    for (name, sym) in &mi.inline_asm_externs {
+        if matches_name(name) {
+            return Some(*sym);
+        }
+    }
     None
+}
+
+fn is_arm64_ident_not_reg(tok: &str) -> bool {
+    let Some(first) = tok.as_bytes().first().copied() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return false;
+    }
+    if !tok
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'$'))
+    {
+        return false;
+    }
+    let lower = tok.to_ascii_lowercase();
+    if matches!(lower.as_str(), "sp" | "wsp" | "xzr" | "wzr" | "lr" | "fp") {
+        return false;
+    }
+    if let Some(rest) = lower.strip_prefix('x').or_else(|| lower.strip_prefix('w'))
+        && rest.parse::<u8>().is_ok_and(|n| n <= 30)
+    {
+        return false;
+    }
+    true
+}
+
+/// Deterministically pre-scans inline `asm!` templates for literal external symbol
+/// references (`bl`/`b`/`adrp`/`add :lo12:`/`.reference`) not already declared in `m`.
+pub(crate) fn pre_scan_inline_asm_externs(
+    m: &wz_ir::Module,
+    next_sym: &mut u32,
+) -> Vec<(String, crate::enc::SymRef)> {
+    if m.functions.iter().all(|f| f.aux_asm.is_empty()) {
+        return Vec::new();
+    }
+    let os = m.target.os;
+    let normalize = |raw: &str| -> String {
+        if os == Os::MacOs {
+            raw.strip_prefix('_').unwrap_or(raw).to_owned()
+        } else {
+            raw.to_owned()
+        }
+    };
+    let mut known: rustc_hash::FxHashSet<String> = rustc_hash::FxHashSet::default();
+    for d in &m.data_objects {
+        known.insert(d.name.clone());
+    }
+    for f in &m.functions {
+        known.insert(f.name.clone());
+    }
+    for ext in &m.extern_funcs {
+        known.insert(ext.name.clone());
+    }
+
+    let mut out = Vec::new();
+    for f in &m.functions {
+        for asm in &f.aux_asm {
+            let Ok(cleaned) = super::strip_asm_comments(&asm.template) else {
+                continue;
+            };
+            let mut local_labels: rustc_hash::FxHashSet<String> = rustc_hash::FxHashSet::default();
+            let mut stmts = Vec::new();
+            for raw_stmt in cleaned.split(['\n', ';']) {
+                let mut stmt = raw_stmt.trim();
+                while let Some((lbl, rest)) = strip_any_leading_label(stmt) {
+                    if !lbl.bytes().all(|b| b.is_ascii_digit()) {
+                        local_labels.insert(lbl);
+                    }
+                    stmt = rest.trim();
+                }
+                if !stmt.is_empty() {
+                    stmts.push(stmt);
+                }
+            }
+            for stmt in stmts {
+                let mut split = stmt.splitn(2, |c: char| c.is_ascii_whitespace());
+                let mn = split.next().unwrap_or("").to_ascii_lowercase();
+                let ops_str = split.next().unwrap_or("").trim();
+                let raw_tok = match mn.as_str() {
+                    "b" | "bl" | ".reference" | ".lazy_reference" => ops_str,
+                    "adrp" => {
+                        let Some((_, rhs)) = ops_str.split_once(',') else {
+                            continue;
+                        };
+                        let t = rhs.trim();
+                        t.strip_suffix("@PAGE")
+                            .or_else(|| t.strip_suffix("@page"))
+                            .unwrap_or(t)
+                            .trim()
+                    }
+                    "add" => {
+                        let mut parts = ops_str.splitn(3, ',');
+                        let _ = (parts.next(), parts.next());
+                        let Some(off) = parts.next().map(str::trim) else {
+                            continue;
+                        };
+                        let Some(core) = off
+                            .strip_prefix("#:lo12:")
+                            .or_else(|| off.strip_prefix(":lo12:"))
+                            .or_else(|| off.strip_prefix("#:LO12:"))
+                            .or_else(|| off.strip_prefix(":LO12:"))
+                            .or_else(|| off.strip_suffix("@PAGEOFF"))
+                            .or_else(|| off.strip_suffix("@pageoff"))
+                        else {
+                            continue;
+                        };
+                        core.trim()
+                    }
+                    _ => continue,
+                };
+                let core = raw_tok
+                    .strip_suffix("@PLT")
+                    .or_else(|| raw_tok.strip_suffix("@plt"))
+                    .unwrap_or(raw_tok)
+                    .trim();
+                if core.is_empty()
+                    || core.contains('$')
+                    || local_labels.contains(core)
+                    || !is_arm64_ident_not_reg(core)
+                {
+                    continue;
+                }
+                let norm = normalize(core);
+                if known.insert(norm.clone()) {
+                    let sym = crate::enc::SymRef(*next_sym);
+                    *next_sym += 1;
+                    out.push((norm, sym));
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Returns `true` if the inline assembly steps or clobber list may modify `x30` (LR),
@@ -1602,6 +1741,56 @@ mod tests {
             compiled.functions[0].bytes.len() >= 68,
             "expected >= 64B aligned pad + ret, got {} bytes",
             compiled.functions[0].bytes.len()
+        );
+    }
+
+    #[test]
+    fn inline_asm_bl_to_external_trampoline_symbol_emits_helper_extern() {
+        let mut m = Module::new(TargetSpec::parse("aarch64-apple-darwin").unwrap());
+        let void_sig = Signature::new(vec![], vec![], CallingConv::AppleAapcs64);
+        let fid = m.define_function("call_trampoline", void_sig, None);
+        {
+            let f = m.defined_func_mut(fid).unwrap();
+            let bb = f.create_block();
+            let mut fb = FunctionBuilder::new(f);
+            fb.switch_to_block(bb);
+            fb.inline_asm(
+                AsmData {
+                    template: "bl _stack_call_trampoline\nnop".into(),
+                    operands: vec![],
+                    clobbers: vec!["C".into()],
+                    options: AsmOptions::default(),
+                },
+                TypeId::VOID,
+            );
+            fb.ret(&[]);
+        }
+        verify_module(&m).unwrap();
+        let func_syms = [SymRef(10)];
+        let ctx = ModuleCtx {
+            func_syms: &func_syms,
+            data_syms: &[],
+            extern_data: &[],
+            first_free_sym: 11,
+            pic: true,
+            emit_debug: false,
+            verify_regalloc: true,
+            force_dwarf_unwind: false,
+            patchable_min_prefix: 0,
+            outline_size_opt: false,
+        };
+        let compiled = compile_module(&m, &ctx).expect("external bl symbol must compile");
+        let ext = compiled
+            .helper_externs
+            .iter()
+            .find(|h| h.name == "stack_call_trampoline")
+            .expect("stack_call_trampoline must be emitted as HelperExtern");
+        assert!(
+            compiled.functions[0]
+                .relocs
+                .iter()
+                .any(|r| r.symbol.0 == ext.sym.0),
+            "compiled function must carry a relocation targeting stack_call_trampoline"
         );
     }
 }

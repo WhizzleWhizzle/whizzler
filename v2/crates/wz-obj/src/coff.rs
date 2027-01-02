@@ -847,7 +847,7 @@ fn populate_coff_backend<B: CoffBackend>(
             ))
         })?;
         let sym_id = obj.add_symbol(&alias.symbol, false, false);
-        obj.set_symbol_data(sym_id, sec_id, offset, size);
+        obj.set_symbol_data(sym_id, sec_id, offset + alias.offset, size.saturating_sub(alias.offset));
         sym_map.insert(alias.symbol.id, sym_id);
     }
 
@@ -1038,7 +1038,7 @@ fn populate_coff_backend<B: CoffBackend>(
             ))
         })?;
         let sym_id = obj.add_symbol(&alias.symbol, false, false);
-        obj.set_symbol_data(sym_id, sec_id, offset, size);
+        obj.set_symbol_data(sym_id, sec_id, offset + alias.offset, size.saturating_sub(alias.offset));
         sym_map.insert(alias.symbol.id, sym_id);
     }
 

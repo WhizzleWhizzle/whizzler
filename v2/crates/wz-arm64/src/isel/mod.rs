@@ -153,10 +153,9 @@ pub struct ModuleInfo<'a> {
     pub helpers: Vec<Helper>,
     /// Module-local frameless `__wz_copy_dyn_32` helper symbol when not in JIT/patchable mode.
     pub copy_dyn_32_sym: Option<SymRef>,
-    /// Verified byte alignment of defined non-extern, non-weak/linkonce/common data symbols
-    /// keyed by `SymRef::0`, used to guard `adrp+add+ldr/str -> adrp+ldr/str [xN, #:lo12:sym]`
-    /// fusion on Mach-O/ELF ARM64 (`ARM64_RELOC_PAGEOFF12` requires `align >= access_size`).
+    /// Verified alignment of non-weak defined data symbols for `adrp+ldr/str` PAGEOFF12 fusion.
     pub data_sym_aligns: FxHashMap<u32, u32>,
+    pub inline_asm_externs: Vec<(String, SymRef)>,
     pub dllimport_func_syms: FxHashMap<FuncId, SymRef>,
     pub dllimport_data_syms: FxHashMap<DataId, SymRef>,
     pub next_free_sym: u32,
@@ -244,18 +243,12 @@ impl<'a> ModuleInfo<'a> {
                 data_sym_aligns.insert(sym.0, d.align.max(1));
             }
         }
+        let inline_asm_externs = asm::asm_late::pre_scan_inline_asm_externs(m, &mut next);
         Self {
-            m,
-            func_syms: ctx.func_syms,
-            data_syms: ctx.data_syms,
-            extern_data: ctx.extern_data,
-            pic: ctx.pic,
-            tls_model: ElfTlsModel::Auto,
-            helpers,
-            copy_dyn_32_sym,
-            data_sym_aligns,
-            dllimport_func_syms: FxHashMap::default(),
-            dllimport_data_syms: FxHashMap::default(),
+            m, func_syms: ctx.func_syms, data_syms: ctx.data_syms, extern_data: ctx.extern_data,
+            pic: ctx.pic, tls_model: ElfTlsModel::Auto, helpers, copy_dyn_32_sym,
+            data_sym_aligns, inline_asm_externs,
+            dllimport_func_syms: FxHashMap::default(), dllimport_data_syms: FxHashMap::default(),
             next_free_sym: next,
         }
     }

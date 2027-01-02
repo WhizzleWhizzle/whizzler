@@ -81,10 +81,24 @@ pub enum GlobalAsmDirective {
     SubsectionsViaSymbols,
 }
 
+/// An interior function entry point (e.g. Mach-O `.alt_entry` or global label inside
+/// an active `.cfi_startproc`/`.seh_proc`) bound at `offset` bytes inside `target`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GlobalAsmFunctionAlias {
+    pub sym: ObjSymbolId,
+    pub target: ObjSymbolId,
+    pub name: String,
+    pub linkage: ObjLinkage,
+    pub visibility: ObjVisibility,
+    pub offset: u64,
+    pub alt_entry: bool,
+}
+
 /// Complete assembled output of all `global_asm!` blocks in a module.
 #[derive(Clone, Debug, Default)]
 pub struct GlobalAsmOutput {
     pub functions: Vec<GlobalAsmFunction>,
+    pub function_aliases: Vec<GlobalAsmFunctionAlias>,
     pub data_objects: Vec<GlobalAsmData>,
     pub extern_syms: Vec<GlobalAsmExtern>,
     pub weak_extern_syms: Vec<ObjSymbolId>,
@@ -162,6 +176,8 @@ pub trait ArchAsmEmitter {
 pub struct ExistingSymbols {
     /// Existing `extern_funcs` linker names -> `ObjSymbolId` (reused in-place if defined by `global_asm!`).
     pub extern_funcs: FxHashMap<String, ObjSymbolId>,
+    /// Existing `extern` static/data linker names -> `ObjSymbolId` (reused in-place if defined by `global_asm!`).
+    pub extern_data: FxHashMap<String, ObjSymbolId>,
     /// All existing module symbols (defined funcs, extern funcs, data objects) -> `ObjSymbolId`.
     pub all_syms: FxHashMap<String, ObjSymbolId>,
 }
@@ -173,6 +189,7 @@ struct RawFunc {
     section_override: Option<String>,
     comdat: Option<String>,
     events: Vec<FnEvent>,
+    interior_syms: Vec<(String, usize)>,
 }
 
 #[derive(Clone, Debug)]
@@ -275,6 +292,7 @@ pub fn assemble_global_asm(
     let mut hiddens: FxHashSet<String> = FxHashSet::default();
     let mut protecteds: FxHashSet<String> = FxHashSet::default();
     let mut retained_syms: FxHashSet<String> = FxHashSet::default();
+    let mut alt_entries: FxHashSet<String> = FxHashSet::default();
     let mut raw_aliases: Vec<(String, String)> = Vec::new();
     let mut directives: Vec<GlobalAsmDirective> = Vec::new();
 
@@ -283,6 +301,8 @@ pub fn assemble_global_asm(
     let mut current_func: Option<RawFunc> = None;
     let mut current_data: Option<RawData> = None;
     let mut pending_fn_events: Vec<FnEvent> = Vec::new();
+    let mut cfi_active = false;
+    let mut seh_active = false;
 
     let mut current_section = SectionState::Text {
         override_spec: None,
@@ -419,9 +439,16 @@ pub fn assemble_global_asm(
                     if is_local_label_name(head, obj_fmt)
                         && !globals.contains(head)
                         && !weaks.contains(head)
+                        && !alt_entries.contains(head)
                         && let Some(cur) = current_func.as_mut()
                     {
                         cur.events.push(FnEvent::LocalLabel(head.to_owned()));
+                    } else if let Some(cur) = current_func.as_mut()
+                        && (alt_entries.contains(head) || cfi_active || seh_active)
+                    {
+                        let ev_idx = cur.events.len();
+                        cur.events.push(FnEvent::LocalLabel(head.to_owned()));
+                        cur.interior_syms.push((head.to_owned(), ev_idx));
                     } else {
                         finish_items(
                             &mut current_func,
@@ -429,6 +456,8 @@ pub fn assemble_global_asm(
                             &mut raw_funcs,
                             &mut raw_data,
                         );
+                        cfi_active = false;
+                        seh_active = false;
                         let mut events = std::mem::take(&mut pending_fn_events);
                         if !events.is_empty() {
                             // Keep any pre-label `.seh_proc` / `.cfi_startproc`.
@@ -440,6 +469,7 @@ pub fn assemble_global_asm(
                             section_override: override_spec.clone(),
                             comdat: comdat.clone(),
                             events: std::mem::take(&mut events),
+                            interior_syms: Vec::new(),
                         });
                         pending_align = min_align;
                     }
@@ -507,6 +537,11 @@ pub fn assemble_global_asm(
 
             if dir.starts_with(".cfi_") {
                 let cfi_dir = parse_cfi_directive(&dir, arg, arch, &equ_env)?;
+                match cfi_dir {
+                    CfiDirective::StartProc { .. } => cfi_active = true,
+                    CfiDirective::EndProc => cfi_active = false,
+                    _ => {}
+                }
                 if let Some(cur) = current_func.as_mut() {
                     cur.events.push(FnEvent::Cfi(cfi_dir));
                 } else {
@@ -522,6 +557,11 @@ pub fn assemble_global_asm(
                     )));
                 }
                 let seh_dir = parse_seh_directive(&dir, arg, arch, &equ_env)?;
+                match seh_dir {
+                    SehDirective::Proc(_) => seh_active = true,
+                    SehDirective::EndProc => seh_active = false,
+                    _ => {}
+                }
                 if let Some(cur) = current_func.as_mut() {
                     cur.events.push(FnEvent::Seh(seh_dir));
                 } else {
@@ -689,6 +729,11 @@ pub fn assemble_global_asm(
                 ".no_dead_strip" => {
                     for sym in parse_symbol_list(&dir, arg)? {
                         retained_syms.insert(sym);
+                    }
+                }
+                ".alt_entry" => {
+                    for sym in parse_symbol_list(&dir, arg)? {
+                        alt_entries.insert(sym);
                     }
                 }
                 ".comm" | ".lcomm" => {
@@ -1111,7 +1156,16 @@ pub fn assemble_global_asm(
     let mut all_syms = existing.all_syms.clone();
     let mut seen_defined: FxHashSet<String> = FxHashSet::default();
 
-    let mut assigned_fn_syms: Vec<ObjSymbolId> = Vec::with_capacity(raw_funcs.len());
+    let lookup_existing_ext = |name: &str| {
+        existing
+            .extern_funcs
+            .get(name)
+            .or_else(|| existing.extern_data.get(name))
+            .copied()
+    };
+
+    let mut assigned_fn_syms: Vec<(ObjSymbolId, Vec<ObjSymbolId>)> =
+        Vec::with_capacity(raw_funcs.len());
     for rf in &raw_funcs {
         if !seen_defined.insert(rf.name.clone()) {
             return Err(AsmError::unsupported(format!(
@@ -1119,7 +1173,7 @@ pub fn assemble_global_asm(
                 rf.name
             )));
         }
-        let sym = if let Some(&ext_sym) = existing.extern_funcs.get(&rf.name) {
+        let sym = if let Some(ext_sym) = lookup_existing_ext(&rf.name) {
             ext_sym
         } else {
             let id = ObjSymbolId(*next_sym);
@@ -1127,7 +1181,24 @@ pub fn assemble_global_asm(
             id
         };
         all_syms.insert(rf.name.clone(), sym);
-        assigned_fn_syms.push(sym);
+        let mut interior_ids = Vec::with_capacity(rf.interior_syms.len());
+        for (isym_name, _) in &rf.interior_syms {
+            if !seen_defined.insert(isym_name.clone()) {
+                return Err(AsmError::unsupported(format!(
+                    "duplicate global_asm symbol `{isym_name}`"
+                )));
+            }
+            let isym = if let Some(ext_sym) = lookup_existing_ext(isym_name) {
+                ext_sym
+            } else {
+                let id = ObjSymbolId(*next_sym);
+                *next_sym += 1;
+                id
+            };
+            all_syms.insert(isym_name.clone(), isym);
+            interior_ids.push(isym);
+        }
+        assigned_fn_syms.push((sym, interior_ids));
     }
 
     let mut synth_data_idx = 0u32;
@@ -1160,8 +1231,13 @@ pub fn assemble_global_asm(
                 }
             }
         };
-        let sym = ObjSymbolId(*next_sym);
-        *next_sym += 1;
+        let sym = if let Some(&ext_sym) = existing.extern_data.get(&name) {
+            ext_sym
+        } else {
+            let id = ObjSymbolId(*next_sym);
+            *next_sym += 1;
+            id
+        };
         all_syms.insert(name.clone(), sym);
         assigned_data_syms.push((sym, name));
     }
@@ -1170,7 +1246,8 @@ pub fn assemble_global_asm(
 
     // Assemble each function body via `ArchAsmEmitter`, then build DWARF/SEH unwind metadata.
     let mut out_funcs = Vec::with_capacity(raw_funcs.len());
-    for (rf, sym) in raw_funcs.into_iter().zip(assigned_fn_syms) {
+    let mut out_fn_aliases: Vec<GlobalAsmFunctionAlias> = Vec::new();
+    for (rf, (sym, interior_ids)) in raw_funcs.into_iter().zip(assigned_fn_syms) {
         if !rf.events.iter().any(|e| {
             matches!(e, FnEvent::Instruction { .. } | FnEvent::RawBytes(_))
         }) {
@@ -1214,6 +1291,22 @@ pub fn assemble_global_asm(
                 resolver.resolve(sym_name)
             },
         )?;
+
+        for ((isym_name, ev_idx), isym_id) in rf.interior_syms.into_iter().zip(interior_ids) {
+            let offset = u64::from(assembled.event_offsets.get(ev_idx).copied().unwrap_or(0));
+            let isym_linkage = compute_linkage(&isym_name, &weaks, &globals, &locals, None);
+            let isym_vis = compute_visibility(&isym_name, isym_linkage, &hiddens, &protecteds);
+            let is_alt = alt_entries.contains(&isym_name);
+            out_fn_aliases.push(GlobalAsmFunctionAlias {
+                sym: isym_id,
+                target: sym,
+                name: isym_name,
+                linkage: isym_linkage,
+                visibility: isym_vis,
+                offset,
+                alt_entry: is_alt,
+            });
+        }
 
         let linkage = compute_linkage(&rf.name, &weaks, &globals, &locals, None);
         let visibility = compute_visibility(&rf.name, linkage, &hiddens, &protecteds);
@@ -1526,6 +1619,7 @@ pub fn assemble_global_asm(
 
     Ok(GlobalAsmOutput {
         functions: out_funcs,
+        function_aliases: out_fn_aliases,
         data_objects: out_data,
         extern_syms: extra_externs,
         weak_extern_syms,

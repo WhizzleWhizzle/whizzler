@@ -10,7 +10,7 @@ use rustc_hash::FxHashMap;
 use wz_asm::directives::SyntaxMode;
 use wz_asm::driver::{
     ArchAsmEmitter, AssembledFunctionBody, ExistingSymbols, FnEvent, FunctionAsmInput,
-    SymbolResolver, assemble_global_asm, linker_name_for_ir,
+    GlobalAsmFunctionAlias, SymbolResolver, assemble_global_asm, linker_name_for_ir,
 };
 use wz_asm::expr::{ExprEnv, ExprValue, RelocModifier, eval_expr};
 use wz_asm::lexer::{parse_numeric_label_ref, split_csv_respecting_quotes};
@@ -72,6 +72,7 @@ pub struct GlobalAsmExtern {
 #[derive(Clone, Debug, Default)]
 pub struct GlobalAsmOutput {
     pub functions: Vec<GlobalAsmFunction>,
+    pub function_aliases: Vec<GlobalAsmFunctionAlias>,
     pub data: Vec<GlobalAsmData>,
     pub externs: Vec<GlobalAsmExtern>,
     pub weak_extern_syms: Vec<SymRef>,
@@ -83,6 +84,16 @@ pub fn compile_global_asm(
     module: &Module,
     func_syms: &[SymRef],
     data_syms: &[SymRef],
+    next_sym: &mut u32,
+) -> Result<GlobalAsmOutput, CodegenError> {
+    compile_global_asm_with_extern_data(module, func_syms, data_syms, &[], next_sym)
+}
+
+pub(crate) fn compile_global_asm_with_extern_data(
+    module: &Module,
+    func_syms: &[SymRef],
+    data_syms: &[SymRef],
+    extern_data: &[bool],
     next_sym: &mut u32,
 ) -> Result<GlobalAsmOutput, CodegenError> {
     if module.global_asm.iter().all(|s| s.trim().is_empty()) {
@@ -107,10 +118,11 @@ pub fn compile_global_asm(
     }
     for (idx, d) in module.data_objects.iter().enumerate() {
         let lname = linker_name_for_ir(&d.name, obj_fmt);
-        existing
-            .all_syms
-            .entry(lname)
-            .or_insert(ObjSymbolId(data_syms[idx].0));
+        let sym = ObjSymbolId(data_syms[idx].0);
+        if extern_data.get(idx).copied().unwrap_or(false) {
+            existing.extern_data.entry(lname.clone()).or_insert(sym);
+        }
+        existing.all_syms.entry(lname).or_insert(sym);
     }
 
     let mut emitter = X86_64AsmEmitter;
@@ -118,6 +130,7 @@ pub fn compile_global_asm(
         .map_err(|e| CodegenError::new(format!("wz-x86_64: global_asm failed: {e}")))?;
 
     Ok(GlobalAsmOutput {
+        function_aliases: out.function_aliases,
         functions: out
             .functions
             .into_iter()

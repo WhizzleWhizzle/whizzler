@@ -418,12 +418,15 @@ impl Default for ObjectOptions {
     }
 }
 
-/// A zero-copy symbol alias bound to the exact `(section, offset, size)` of a
-/// defined canonical function (e.g., from pre-late bisimulation ICF).
+/// A zero-copy symbol alias or interior entry point bound to `(section, target_offset + offset)`
+/// of a defined canonical function or data object (e.g., from pre-late bisimulation ICF or
+/// `global_asm!` `.alt_entry` / interior labels).
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct SymbolAlias {
     pub symbol: SymbolDecl,
     pub target: ObjSymbolId,
+    pub offset: u64,
+    pub alt_entry: bool,
 }
 
 /// Complete relocatable object module to validate and serialize.

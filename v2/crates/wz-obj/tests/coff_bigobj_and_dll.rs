@@ -105,6 +105,8 @@ fn dllexport_emits_export_directives_for_functions_data_tls_and_aliases() {
     module.function_aliases.push(SymbolAlias {
         symbol: make_sym(2, "export_fn_alias", Linkage::Global, SymbolKind::Function),
         target: ObjSymbolId(1),
+        offset: 0,
+        alt_entry: false,
     });
     module.data.extend([
         make_data(3, "export_data", Linkage::Global, SectionKind::Rodata, vec![1, 2, 3, 4]),
@@ -114,6 +116,8 @@ fn dllexport_emits_export_directives_for_functions_data_tls_and_aliases() {
     module.data_aliases.push(SymbolAlias {
         symbol: make_sym(4, "export_data_alias", Linkage::Global, SymbolKind::Data),
         target: ObjSymbolId(3),
+        offset: 0,
+        alt_entry: false,
     });
     module.dllexport_symbols.extend([
         ObjSymbolId(1),

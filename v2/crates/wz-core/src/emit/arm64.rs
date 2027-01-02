@@ -311,6 +311,24 @@ impl Arm64Emitter {
                     local_vars: Vec::new(),
                 })
                 .collect();
+            let global_asm_function_aliases = compiled
+                .global_asm_function_aliases
+                .into_iter()
+                .map(|ga| ObjSymbolAlias {
+                    symbol: SymbolDecl {
+                        id: ga.sym,
+                        name: ga.name,
+                        linkage: ga.linkage,
+                        visibility: ga.visibility,
+                        kind: SymbolKind::Function,
+                        weak_import: false,
+                        verbatim_name: true,
+                    },
+                    target: ga.target,
+                    offset: ga.offset,
+                    alt_entry: ga.alt_entry,
+                })
+                .collect();
             let mut global_asm_retained: Vec<ObjSymbolId> = compiled
                 .inline_asm_retained
                 .into_iter()
@@ -356,6 +374,7 @@ impl Arm64Emitter {
                 extra_externs,
                 extra_functions,
                 global_asm_functions,
+                global_asm_function_aliases,
                 global_asm_data,
                 global_asm_retained,
                 global_asm_weak_externs,

@@ -435,6 +435,11 @@ impl MachoWriter {
         Ok(())
     }
 
+    /// Marks `sym_id` with `N_ALT_ENTRY` so ld64 keeps it attached to its preceding atom.
+    pub(crate) fn set_symbol_alt_entry(&mut self, sym_id: MachoSymbolId) {
+        self.symbols[sym_id.0].n_desc |= macho::N_ALT_ENTRY;
+    }
+
     fn tlv_bootstrap_symbol(&mut self) -> Result<MachoSymbolId, ObjectError> {
         if let Some(id) = self.tlv_bootstrap {
             return Ok(id);

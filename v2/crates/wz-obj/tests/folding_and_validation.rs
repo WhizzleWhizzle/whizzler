@@ -221,6 +221,8 @@ fn arm64_macho_icf_keeps_called_leaves_separate_from_exports() {
             m.function_aliases.push(SymbolAlias {
                 symbol: make_sym(4, "public", Linkage::Global, SymbolKind::Function),
                 target: ObjSymbolId(1),
+                offset: 0,
+                alt_entry: false,
             });
         }
         let mut caller = empty_fn(5, "caller", Linkage::Global, [0, 0, 0, 0x94].repeat(3), false);
@@ -774,6 +776,8 @@ fn explicit_function_aliases_emit_zero_byte_symbols_and_follow_icf() {
         module.function_aliases.push(SymbolAlias {
             symbol: make_sym(3, "alias_of_dup", Linkage::Global, SymbolKind::Function),
             target: ObjSymbolId(2),
+            offset: 0,
+            alt_entry: false,
         });
 
         let opts = ObjectOptions {
@@ -804,6 +808,8 @@ fn explicit_function_aliases_emit_zero_byte_symbols_and_follow_icf() {
     bad.function_aliases.push(SymbolAlias {
         symbol: make_sym(2, "dangling", Linkage::Global, SymbolKind::Function),
         target: ObjSymbolId(99),
+        offset: 0,
+        alt_entry: false,
     });
     assert!(matches!(
         write_object(&target, &bad, &ObjectOptions::default()),

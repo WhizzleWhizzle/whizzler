@@ -172,7 +172,7 @@ pub(crate) fn validate_module(
                 });
             }
         }
-        if !defined_funcs.contains_key(&alias.target) {
+        if defined_funcs.get(&alias.target).is_none_or(|f| alias.offset > f.bytes.len() as u64) {
             return Err(ObjectError::UnresolvedSymbol {
                 symbol: alias.target,
                 context: format!("function alias {:?} target", alias.symbol.name),

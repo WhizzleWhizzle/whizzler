@@ -301,6 +301,8 @@ pub struct CompiledModule {
     pub outlined_functions: Vec<OutlinedFunction>,
     /// Functions assembled from module-level `global_asm!` blocks.
     pub global_asm_functions: Vec<GlobalAsmFunction>,
+    /// Interior function entry points (e.g. Mach-O `.alt_entry` / labels inside `.cfi_startproc`).
+    pub global_asm_function_aliases: Vec<wz_asm::driver::GlobalAsmFunctionAlias>,
     /// Static data objects and zero-byte section anchors assembled from `global_asm!` blocks.
     pub global_asm_data: Vec<GlobalAsmData>,
     /// Additional external symbols referenced solely by `global_asm!` (`verbatim_name: true`).
@@ -909,10 +911,11 @@ pub fn compile_module_with_opt_mono_cache_threads_nounwind_tls_and_dllimport(
         )?;
         GlobalAsmOutput::default()
     } else {
-        global_asm::assemble_global_asm_full(
+        global_asm::assemble_global_asm_with_extern_data(
             module,
             ctx.func_syms,
             ctx.data_syms,
+            ctx.extern_data,
             &mut next_sym,
         )?
     };
@@ -1017,12 +1020,74 @@ pub fn compile_module_with_opt_mono_cache_threads_nounwind_tls_and_dllimport(
             });
         }
     }
-    let inline_asm_retained = isel::asm::asm_late::collect_inline_asm_retained(&mi);
+    let mut inline_asm_retained = isel::asm::asm_late::collect_inline_asm_retained(&mi);
+    if !mi.inline_asm_externs.is_empty() {
+        let mut defined_gasm: FxHashMap<&str, SymRef> = FxHashMap::default();
+        for gf in &global_asm_out.functions {
+            defined_gasm.insert(gf.name.as_str(), gf.sym);
+            if module.target.os == Os::MacOs
+                && let Some(stripped) = gf.name.strip_prefix('_')
+            {
+                defined_gasm.insert(stripped, gf.sym);
+            }
+        }
+        for ga in &global_asm_out.function_aliases {
+            let gsym = SymRef(ga.sym.0);
+            defined_gasm.insert(ga.name.as_str(), gsym);
+            if module.target.os == Os::MacOs
+                && let Some(stripped) = ga.name.strip_prefix('_')
+            {
+                defined_gasm.insert(stripped, gsym);
+            }
+        }
+        let mut remaps: FxHashMap<u32, SymRef> = FxHashMap::default();
+        for (name, sym) in &mi.inline_asm_externs {
+            if let Some(&target_sym) = defined_gasm.get(name.as_str()) {
+                remaps.insert(sym.0, target_sym);
+                continue;
+            }
+            let used = functions
+                .iter()
+                .any(|cf| cf.relocs.iter().any(|r| r.symbol.0 == sym.0))
+                || outlined_functions
+                    .iter()
+                    .any(|of| of.relocs.iter().any(|r| r.symbol.0 == sym.0))
+                || inline_asm_retained.iter().any(|s| s.0 == sym.0);
+            if used {
+                helper_externs.push(HelperExtern {
+                    sym: *sym,
+                    name: name.clone(),
+                });
+            }
+        }
+        if !remaps.is_empty() {
+            for cf in &mut functions {
+                for r in &mut cf.relocs {
+                    if let Some(&dst) = remaps.get(&r.symbol.0) {
+                        r.symbol = ObjSymbolId(dst.0);
+                    }
+                }
+            }
+            for of in &mut outlined_functions {
+                for r in &mut of.relocs {
+                    if let Some(&dst) = remaps.get(&r.symbol.0) {
+                        r.symbol = ObjSymbolId(dst.0);
+                    }
+                }
+            }
+            for s in &mut inline_asm_retained {
+                if let Some(&dst) = remaps.get(&s.0) {
+                    *s = dst;
+                }
+            }
+        }
+    }
     Ok(CompiledModule {
         functions,
         helper_externs,
         outlined_functions,
         global_asm_functions: global_asm_out.functions,
+        global_asm_function_aliases: global_asm_out.function_aliases,
         global_asm_data: global_asm_out.data,
         global_asm_externs: global_asm_out.externs,
         global_asm_weak_externs: global_asm_out.weak_extern_syms,

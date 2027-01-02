@@ -184,15 +184,20 @@ pub(crate) fn fold_identical_functions(
         }
     }
     // wz-arm64::local_calls excludes alias owners from specialization.
+    let mut interior_alias_targets: FxHashSet<ObjSymbolId> = FxHashSet::default();
     for alias in function_aliases.iter() {
         direct_calls.remove(&alias.target);
+        if alias.offset != 0 || alias.alt_entry {
+            interior_alias_targets.insert(alias.target);
+        }
     }
 
     let mut remap: FxHashMap<ObjSymbolId, ObjSymbolId> = FxHashMap::default();
     let mut groups: FxHashMap<[u8; 32], Vec<usize>> = FxHashMap::default();
 
     for (idx, func) in functions.iter().enumerate() {
-        if is_icf_candidate(func)
+        if !interior_alias_targets.contains(&func.symbol.id)
+            && is_icf_candidate(func)
             && shape_buckets
                 .get(&(func.bytes.len(), func.relocs.len()))
                 .is_some_and(|&(count, has_foldable)| count >= 2 && has_foldable)
@@ -291,6 +296,8 @@ pub(crate) fn fold_identical_functions(
                 new_aliases.push(SymbolAlias {
                     symbol: functions[idx].symbol.clone(),
                     target: canonical_id,
+                    offset: 0,
+                    alt_entry: false,
                 });
             }
         }

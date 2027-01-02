@@ -537,7 +537,7 @@ fn fold_data_pass(
                 } else {
                     new_data_aliases.push(SymbolAlias {
                         symbol: data[idx].symbol.clone(),
-                        target: canonical_id,
+                        target: canonical_id, offset: 0, alt_entry: false,
                     });
                 }
             }

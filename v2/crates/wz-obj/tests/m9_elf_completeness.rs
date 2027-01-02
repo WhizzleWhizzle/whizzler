@@ -1004,6 +1004,8 @@ fn elf_strip_local_symbols_omits_unreferenced_local_funcs_and_keeps_referenced()
         module.function_aliases.push(SymbolAlias {
             symbol: make_sym(8, "global_alias", Linkage::Global, SymbolKind::Function),
             target: ObjSymbolId(7),
+            offset: 0,
+            alt_entry: false,
         });
         module.data.push(make_data(
             9,

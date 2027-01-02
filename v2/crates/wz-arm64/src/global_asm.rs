@@ -7,7 +7,8 @@
 use wz_asm::directives::SyntaxMode;
 use wz_asm::driver::{
     ArchAsmEmitter, AssembledFunctionBody, ExistingSymbols, FnEvent, FunctionAsmInput,
-    SymbolResolver, assemble_global_asm as driver_assemble_global_asm, linker_name_for_ir,
+    GlobalAsmFunctionAlias, SymbolResolver, assemble_global_asm as driver_assemble_global_asm,
+    linker_name_for_ir,
 };
 use wz_asm::lexer::{is_valid_symbol_name, parse_numeric_label_ref};
 use wz_asm::AsmError;
@@ -71,6 +72,7 @@ pub struct GlobalAsmExtern {
 #[derive(Clone, Debug, Default)]
 pub struct GlobalAsmOutput {
     pub functions: Vec<GlobalAsmFunction>,
+    pub function_aliases: Vec<GlobalAsmFunctionAlias>,
     pub data: Vec<GlobalAsmData>,
     pub externs: Vec<GlobalAsmExtern>,
     pub weak_extern_syms: Vec<SymRef>,
@@ -954,10 +956,22 @@ impl ArchAsmEmitter for Arm64AsmEmitter {
         let assembled = a.finish().map_err(|e| {
             AsmError::new(format!("wz-arm64: global_asm `{}` failed: {e}", input.name))
         })?;
-        let mut event_offsets = vec![0u32; input.events.len()];
+        let mut event_offsets = vec![assembled.code.len() as u32; input.events.len()];
+        let mut has_off = vec![false; input.events.len()];
         for (ev_id, off) in &assembled.debug_offsets {
             if let Some(slot) = event_offsets.get_mut(*ev_id as usize) {
                 *slot = *off;
+                has_off[*ev_id as usize] = true;
+            }
+        }
+        // `debug_offsets` keeps the last event id at each byte offset; propagate backwards
+        // so zero-width events (labels, `.cfi_*`) share the offset of the next emitted byte.
+        let mut next_off = assembled.code.len() as u32;
+        for idx in (0..input.events.len()).rev() {
+            if has_off[idx] {
+                next_off = event_offsets[idx];
+            } else {
+                event_offsets[idx] = next_off;
             }
         }
         let relocs = assembled.obj_relocs_for(input.target.object_format());
@@ -1006,6 +1020,16 @@ pub fn assemble_global_asm_full(
     data_syms: &[SymRef],
     next_sym: &mut u32,
 ) -> Result<GlobalAsmOutput, CodegenError> {
+    assemble_global_asm_with_extern_data(module, func_syms, data_syms, &[], next_sym)
+}
+
+pub(crate) fn assemble_global_asm_with_extern_data(
+    module: &Module,
+    func_syms: &[SymRef],
+    data_syms: &[SymRef],
+    extern_data: &[bool],
+    next_sym: &mut u32,
+) -> Result<GlobalAsmOutput, CodegenError> {
     if module.global_asm.iter().all(|s| s.trim().is_empty()) {
         return Ok(GlobalAsmOutput::default());
     }
@@ -1028,10 +1052,11 @@ pub fn assemble_global_asm_full(
     }
     for (idx, d) in module.data_objects.iter().enumerate() {
         let lname = linker_name_for_ir(&d.name, obj_fmt);
-        existing
-            .all_syms
-            .entry(lname)
-            .or_insert(ObjSymbolId(data_syms[idx].0));
+        let sym = ObjSymbolId(data_syms[idx].0);
+        if extern_data.get(idx).copied().unwrap_or(false) {
+            existing.extern_data.entry(lname.clone()).or_insert(sym);
+        }
+        existing.all_syms.entry(lname).or_insert(sym);
     }
 
     let mut emitter = Arm64AsmEmitter;
@@ -1045,6 +1070,7 @@ pub fn assemble_global_asm_full(
     .map_err(|e| CodegenError::new(format!("wz-arm64: global_asm failed: {e}")))?;
 
     Ok(GlobalAsmOutput {
+        function_aliases: out.function_aliases,
         functions: out
             .functions
             .into_iter()
@@ -1560,6 +1586,66 @@ after_prev_fn:
         assert!(bss.bytes.is_empty());
         assert_eq!(bss.zero_fill_len, 32);
         assert_eq!(bss.align, 16);
+    }
+
+    #[test]
+    fn corosensei_macho_alt_entry_and_cfi_interior_symbol() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut m = Module::new(target);
+        let sig = Signature::new(vec![], vec![], CallingConv::AppleAapcs64);
+        let entry_ext = m.declare_extern_func("stack_init_trampoline", sig);
+        let ret_data = m.add_data_object(
+            "stack_init_trampoline_return",
+            1,
+            wz_ir::DataSection::Rodata,
+            Vec::new(),
+        );
+        m.global_asm.push(
+            r#"
+.balign 4
+.globl _stack_init_trampoline
+.private_extern _stack_init_trampoline
+_stack_init_trampoline:
+    .cfi_startproc
+    stp x29, lr, [sp, #-32]!
+    adr lr, 0f
+    br x3
+0:
+.alt_entry _stack_init_trampoline_return
+.globl _stack_init_trampoline_return
+.private_extern _stack_init_trampoline_return
+_stack_init_trampoline_return:
+    brk #0
+    .cfi_endproc
+"#
+            .to_owned(),
+        );
+        let func_syms = [crate::enc::SymRef(0)];
+        let data_syms = [crate::enc::SymRef(1)];
+        let extern_data = [true];
+        let mut next_sym = 2u32;
+        let out = super::assemble_global_asm_with_extern_data(
+            &m,
+            &func_syms,
+            &data_syms,
+            &extern_data,
+            &mut next_sym,
+        )
+        .expect("corosensei Mach-O .alt_entry trampoline must assemble cleanly");
+        assert_eq!(out.functions.len(), 1);
+        assert_eq!(out.functions[0].sym, func_syms[entry_ext.index()]);
+        assert_eq!(out.functions[0].bytes.len(), 16);
+        assert_eq!(out.function_aliases.len(), 1);
+        let alias = &out.function_aliases[0];
+        assert_eq!(alias.name, "_stack_init_trampoline_return");
+        assert_eq!(alias.sym, wz_obj::ObjSymbolId(data_syms[ret_data.index()].0));
+        assert_eq!(
+            alias.target,
+            wz_obj::ObjSymbolId(func_syms[entry_ext.index()].0)
+        );
+        assert_eq!(alias.offset, 12);
+        assert!(alias.alt_entry);
+        assert_eq!(alias.visibility, ObjVisibility::Hidden);
     }
 }
 

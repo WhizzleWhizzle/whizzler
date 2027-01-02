@@ -175,6 +175,8 @@ pub struct CompiledModule {
     pub const_pools: Vec<DataObject>,
     /// Functions assembled from module-level `global_asm!` blocks.
     pub global_asm_functions: Vec<GlobalAsmFunction>,
+    /// Interior function entry points (e.g. Mach-O `.alt_entry` / labels inside `.cfi_startproc`).
+    pub global_asm_function_aliases: Vec<wz_asm::driver::GlobalAsmFunctionAlias>,
     /// Static data objects and zero-byte section anchors assembled from `global_asm!` blocks.
     pub global_asm_data: Vec<GlobalAsmData>,
     /// Additional external symbols referenced solely by `global_asm!` (`verbatim_name: true`).
@@ -709,10 +711,11 @@ pub fn compile_module_with_mono_cache_threads_and_dllimport(
         GlobalAsmOutput::default()
     } else {
         let mut next_sym = mi.peek_next_sym();
-        let out = global_asm::compile_global_asm(
+        let out = global_asm::compile_global_asm_with_extern_data(
             module,
             ctx.func_syms,
             ctx.data_syms,
+            ctx.extern_data,
             &mut next_sym,
         )?;
         let delta = next_sym.saturating_sub(mi.peek_next_sym());
@@ -746,6 +749,20 @@ pub fn compile_module_with_mono_cache_threads_and_dllimport(
             });
         }
     }
+    for (name, sym) in mi.inline_asm_externs() {
+        let used = functions
+            .iter()
+            .any(|cf| cf.relocs.iter().any(|r| r.symbol.0 == sym.0))
+            || funclets
+                .iter()
+                .any(|fl| fl.relocs.iter().any(|r| r.symbol.0 == sym.0));
+        if used {
+            helper_externs.push(HelperExtern {
+                sym: *sym,
+                name: name.clone(),
+            });
+        }
+    }
 
     if !global_asm_out.functions.is_empty() || !global_asm_out.externs.is_empty() {
         let helper_linker_name = |name: &str| -> String {
@@ -763,6 +780,9 @@ pub fn compile_module_with_mono_cache_threads_and_dllimport(
         let mut defined_gasm_by_name: FxHashMap<String, SymRef> = FxHashMap::default();
         for gf in &global_asm_out.functions {
             defined_gasm_by_name.insert(gf.name.clone(), gf.sym);
+        }
+        for ga in &global_asm_out.function_aliases {
+            defined_gasm_by_name.insert(ga.name.clone(), SymRef(ga.sym.0));
         }
         let mut helper_remaps: FxHashMap<u32, ObjSymbolId> = FxHashMap::default();
         helper_externs.retain(|h| {
@@ -832,6 +852,7 @@ pub fn compile_module_with_mono_cache_threads_and_dllimport(
         helper_externs,
         const_pools,
         global_asm_functions: global_asm_out.functions,
+        global_asm_function_aliases: global_asm_out.function_aliases,
         global_asm_data: global_asm_out.data,
         global_asm_externs: global_asm_out.externs,
         global_asm_weak_externs: global_asm_out.weak_extern_syms,

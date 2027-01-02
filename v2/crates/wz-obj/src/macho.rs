@@ -153,7 +153,8 @@ fn build_macho_writer<'a>(
             &reserved_l_names,
             &mut emitted_l_names,
         )?;
-        writer.set_symbol_data(sym_id, sec_id, offset)?;
+        writer.set_symbol_data(sym_id, sec_id, offset + alias.offset)?;
+        if alias.alt_entry { writer.set_symbol_alt_entry(sym_id); }
         sym_map.insert(alias.symbol.id, sym_id);
     }
 
@@ -276,7 +277,8 @@ fn build_macho_writer<'a>(
             &reserved_l_names,
             &mut emitted_l_names,
         )?;
-        writer.set_symbol_data(sym_id, sec_id, offset)?;
+        writer.set_symbol_data(sym_id, sec_id, offset + alias.offset)?;
+        if alias.alt_entry { writer.set_symbol_alt_entry(sym_id); }
         sym_map.insert(alias.symbol.id, sym_id);
     }
 

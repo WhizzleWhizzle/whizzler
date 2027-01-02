@@ -155,7 +155,8 @@ pub(super) fn parse_x86_clobbers(
 }
 
 /// Resolves a literal symbol name spliced by `rustc_codegen_ssa` (`sym STATIC` / `sym FUNC`)
-/// against the module's data objects, functions, and extern functions.
+/// or written directly in inline asm (e.g. `call stack_call_trampoline`) against the module's
+/// data objects, functions, extern functions, and pre-scanned inline-asm external symbols.
 pub(super) fn resolve_x86_module_sym(
     mi: &crate::isel::ModuleInfo<'_>,
     raw: &str,
@@ -182,7 +183,121 @@ pub(super) fn resolve_x86_module_sym(
             return mi.func_syms.get(ext.id.index()).copied();
         }
     }
+    for (name, sym) in mi.inline_asm_externs() {
+        if matches_name(name) {
+            return Some(*sym);
+        }
+    }
     None
+}
+
+fn is_x86_ident_not_reg(tok: &str) -> bool {
+    let Some(first) = tok.as_bytes().first().copied() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return false;
+    }
+    if !tok
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'$'))
+    {
+        return false;
+    }
+    parse_gpr_name(tok).is_none()
+        && vec_reg_number(&tok.to_ascii_lowercase()).is_none()
+        && parse_kreg_name(tok).is_none()
+}
+
+/// Deterministically pre-scans x86-64 inline `asm!` templates for literal external
+/// branch/call targets (`call`/`callq`/`jmp`/`jmpq`) not already declared in `module`.
+pub(crate) fn pre_scan_x86_inline_asm_externs(
+    module: &wz_ir::Module,
+    next_sym: &mut u32,
+) -> Vec<(String, crate::enc::regs::SymRef)> {
+    if module.functions.iter().all(|f| f.aux_asm.is_empty()) {
+        return Vec::new();
+    }
+    let os = module.target.os;
+    let normalize = |raw: &str| -> String {
+        if os == wz_target::Os::MacOs {
+            raw.strip_prefix('_').unwrap_or(raw).to_owned()
+        } else {
+            raw.to_owned()
+        }
+    };
+    let mut known: rustc_hash::FxHashSet<String> = rustc_hash::FxHashSet::default();
+    for d in &module.data_objects {
+        known.insert(d.name.clone());
+    }
+    for f in &module.functions {
+        known.insert(f.name.clone());
+    }
+    for ext in &module.extern_funcs {
+        known.insert(ext.name.clone());
+    }
+
+    let mut out = Vec::new();
+    for f in &module.functions {
+        for asm in &f.aux_asm {
+            let mut local_labels: rustc_hash::FxHashSet<String> = rustc_hash::FxHashSet::default();
+            let mut stmts = Vec::new();
+            for line in asm.template.lines() {
+                let no_comment = line
+                    .split("//")
+                    .next()
+                    .unwrap_or(line)
+                    .split('#')
+                    .next()
+                    .unwrap_or(line);
+                for raw_stmt in no_comment.split(';') {
+                    let mut s = raw_stmt.trim();
+                    while let Some((lbl, rest)) = s.split_once(':') {
+                        let lbl_t = lbl.trim();
+                        if !lbl_t.is_empty()
+                            && !lbl_t.contains(char::is_whitespace)
+                            && !lbl_t.starts_with('{')
+                            && !lbl_t.starts_with('$')
+                        {
+                            local_labels.insert(lbl_t.to_owned());
+                            s = rest.trim();
+                        } else {
+                            break;
+                        }
+                    }
+                    if !s.is_empty() {
+                        stmts.push(s);
+                    }
+                }
+            }
+            for stmt in stmts {
+                let mut split = stmt.splitn(2, |c: char| c.is_ascii_whitespace());
+                let mn = split.next().unwrap_or("").to_ascii_lowercase();
+                if !matches!(mn.as_str(), "call" | "callq" | "jmp" | "jmpq") {
+                    continue;
+                }
+                let tgt = split.next().unwrap_or("").trim();
+                let core = tgt
+                    .strip_suffix("@PLT")
+                    .or_else(|| tgt.strip_suffix("@plt"))
+                    .unwrap_or(tgt)
+                    .trim();
+                if core.is_empty()
+                    || local_labels.contains(core)
+                    || !is_x86_ident_not_reg(core)
+                {
+                    continue;
+                }
+                let norm = normalize(core);
+                if known.insert(norm.clone()) {
+                    let sym = crate::enc::regs::SymRef(*next_sym);
+                    *next_sym += 1;
+                    out.push((norm, sym));
+                }
+            }
+        }
+    }
+    out
 }
 
 pub(super) fn parse_kreg_name(s: &str) -> Option<KReg> {
@@ -1431,6 +1546,53 @@ ret
         let bytes = compile_x86(X86_64Features::baseline(), &m)
             .expect("MMX/x87/AMX inline asm clobbers should compile");
         assert!(!bytes.is_empty());
+    }
+
+    #[test]
+    fn inline_asm_call_to_external_trampoline_symbol_emits_helper_extern() {
+        let mut m = Module::new(TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap());
+        let sig = Signature::new(vec![], vec![], CallingConv::SysV64);
+        let fid = m.define_function("call_trampoline", sig, None);
+        {
+            let f = m.defined_func_mut(fid).unwrap();
+            let bb = f.create_block();
+            let mut fb = FunctionBuilder::new(f);
+            fb.switch_to_block(bb);
+            let _ = fb.inline_asm(
+                AsmData {
+                    template: "call stack_call_trampoline\nnop".into(),
+                    operands: vec![],
+                    clobbers: vec!["C".into()],
+                    options: AsmOptions::default(),
+                },
+                TypeId::VOID,
+            );
+            fb.ret(&[]);
+        }
+        let func_syms = [crate::enc::regs::SymRef(10)];
+        let ctx = crate::ModuleCtx {
+            func_syms: &func_syms,
+            data_syms: &[],
+            extern_data: &[],
+            first_free_sym: 11,
+            pic: true,
+            emit_debug: false,
+            verify_regalloc: true,
+            patchable_min_prefix: 0,
+        };
+        let compiled = crate::compile_module(&m, &ctx).expect("external call symbol must compile");
+        let ext = compiled
+            .helper_externs
+            .iter()
+            .find(|h| h.name == "stack_call_trampoline")
+            .expect("stack_call_trampoline must be emitted as HelperExtern");
+        assert!(
+            compiled.functions[0]
+                .relocs
+                .iter()
+                .any(|r| r.symbol.0 == ext.sym.0),
+            "compiled function must carry a relocation targeting stack_call_trampoline"
+        );
     }
 }
 

@@ -72,6 +72,7 @@ pub struct ModuleInfo<'a> {
     pub dllimport_func_syms: FxHashMap<FuncId, SymRef>,
     pub dllimport_data_syms: FxHashMap<DataId, SymRef>,
     helpers: Vec<HelperEntry>,
+    inline_asm_externs: Vec<(String, SymRef)>,
     next_sym: u32,
 }
 
@@ -90,44 +91,23 @@ impl<'a> ModuleInfo<'a> {
             if let Some(fid) = module.find_func_by_name(name)
                 && let Some(&sym) = func_syms.get(fid.index())
             {
-                helpers.push(HelperEntry {
-                    sym,
-                    name,
-                    declared_by_module: true,
-                });
-            } else if let Some((didx, _)) = module
-                .data_objects
-                .iter()
-                .enumerate()
-                .find(|(_, d)| d.name == name)
+                helpers.push(HelperEntry { sym, name, declared_by_module: true });
+            } else if let Some((didx, _)) =
+                module.data_objects.iter().enumerate().find(|(_, d)| d.name == name)
                 && let Some(&sym) = data_syms.get(didx)
             {
-                helpers.push(HelperEntry {
-                    sym,
-                    name,
-                    declared_by_module: true,
-                });
+                helpers.push(HelperEntry { sym, name, declared_by_module: true });
             } else {
                 let sym = SymRef(next_sym);
                 next_sym += 1;
-                helpers.push(HelperEntry {
-                    sym,
-                    name,
-                    declared_by_module: false,
-                });
+                helpers.push(HelperEntry { sym, name, declared_by_module: false });
             }
         }
+        let inline_asm_externs = asm::asm_late::pre_scan_x86_inline_asm_externs(module, &mut next_sym);
         Self {
-            module,
-            func_syms,
-            data_syms,
-            extern_data,
-            pic: true,
-            tls_dynamic: false,
-            dllimport_func_syms: FxHashMap::default(),
-            dllimport_data_syms: FxHashMap::default(),
-            helpers,
-            next_sym,
+            module, func_syms, data_syms, extern_data, pic: true, tls_dynamic: false,
+            dllimport_func_syms: FxHashMap::default(), dllimport_data_syms: FxHashMap::default(),
+            helpers, inline_asm_externs, next_sym,
         }
     }
 
@@ -164,6 +144,12 @@ impl<'a> ModuleInfo<'a> {
     #[inline]
     pub fn helpers(&self) -> &[HelperEntry] {
         &self.helpers
+    }
+
+    /// Returns pre-scanned external symbols referenced directly in inline `asm!`.
+    #[inline]
+    pub fn inline_asm_externs(&self) -> &[(String, SymRef)] {
+        &self.inline_asm_externs
     }
 
     /// Returns the symbol handle for the Win64 `__chkstk` stack-probing helper.

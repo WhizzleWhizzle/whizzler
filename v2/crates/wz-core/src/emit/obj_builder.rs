@@ -391,6 +391,9 @@ pub struct MachineModuleCode {
     /// `symbol.id` matches an existing `obj.extern_symbols` entry promote that
     /// declaration in-place so intra-object calls resolve directly to the defined body.
     pub global_asm_functions: Vec<ObjDefinedFunction>,
+    /// Interior function entry points (e.g. Mach-O `.alt_entry` or global labels inside
+    /// `.cfi_startproc`) assembled from module-level `global_asm!` blocks.
+    pub global_asm_function_aliases: Vec<ObjSymbolAlias>,
     /// Static data objects and zero-byte section anchors assembled from `global_asm!` blocks.
     pub global_asm_data: Vec<ObjDataObject>,
     /// Symbol IDs from `global_asm!` that must be added to `obj.retained_symbols`
@@ -960,6 +963,8 @@ pub(crate) fn build_object_module_with_meta(
                 verbatim_name: false,
             },
             target: target_sym,
+            offset: 0,
+            alt_entry: false,
         });
     }
 
@@ -1063,6 +1068,8 @@ pub(crate) fn build_object_module_with_meta(
                     verbatim_name: false,
                 },
                 target: data_sym_ids[target_did.index()],
+                offset: 0,
+                alt_entry: false,
             });
             continue;
         }
@@ -1493,6 +1500,36 @@ pub(crate) fn build_object_module_with_meta(
                 }
             }
         }
+        for ga in &mc.global_asm_function_aliases {
+            let decl = &ga.symbol;
+            let lname = decl.linker_name(obj_fmt);
+            if decl.id.0 < first_free_sym {
+                let Some(pos) = obj
+                    .extern_symbols
+                    .iter()
+                    .position(|ext| ext.id == decl.id && ext.linker_name(obj_fmt) == lname)
+                else {
+                    return Err(format!(
+                        "wz-mir: global_asm function alias `{}` (id {}) does not match an extern symbol",
+                        decl.name, decl.id.0
+                    ));
+                };
+                obj.extern_symbols.swap_remove(pos);
+            } else {
+                if !seen_extra_ids.insert(decl.id) {
+                    return Err(format!(
+                        "wz-mir: duplicate extra symbol id {} on global_asm function alias `{}`",
+                        decl.id.0, decl.name
+                    ));
+                }
+                if !seen_linker_names.insert(LinkerNameKey::from_linker_name(lname.clone())) {
+                    return Err(format!(
+                        "wz-mir: global_asm function alias `{}` collides with existing linker symbol `{lname}`",
+                        decl.name
+                    ));
+                }
+            }
+        }
         for gd in &mc.global_asm_data {
             let decl = &gd.symbol;
             let lname = decl.linker_name(obj_fmt);
@@ -1535,6 +1572,8 @@ pub(crate) fn build_object_module_with_meta(
         obj.extern_symbols.append(&mut mc.extra_externs);
         obj.functions.append(&mut mc.extra_functions);
         obj.functions.append(&mut mc.global_asm_functions);
+        obj.function_aliases
+            .append(&mut mc.global_asm_function_aliases);
         obj.data.append(&mut mc.global_asm_data);
         obj.retained_symbols.append(&mut mc.global_asm_retained);
     }
