@@ -149,6 +149,119 @@ fn const_elem_splat_u64(func: &Function, v: ValueId) -> Option<(u64, u64)> {
     }
 }
 
+fn const_u32_bits(func: &Function, v: ValueId) -> Option<u32> {
+    let meta = func.value_meta(v)?;
+    if meta.flags.contains(ValueFlags::IS_PARAM) || meta.ty != TypeId::I32 {
+        return None;
+    }
+    let inst = func.insts.get(meta.def as usize)?;
+    match inst.op {
+        Opcode::ConstZero => Some(0),
+        Opcode::ConstInt => Some(const_int_of(func, v)?.0 as u32),
+        _ => None,
+    }
+}
+
+/// Returns `true` when `base_root` is a local non-scalable `StackSlot` covering
+/// `[base_off .. base_off + count * 16)` with no non-lifetime memory uses outside `loop_blocks`
+/// that aren't dominated by `exit_bb` — proving any 4-byte padding gap (`WSABUF`) cannot hold
+/// live pre-existing values.
+fn fresh_slot_covers_pair16(
+    func: &Function,
+    dom: &DomTree,
+    base_root: ValueId,
+    base_off: i128,
+    count: u64,
+    loop_blocks: &FxHashSet<BlockId>,
+    exit_bb: BlockId,
+) -> bool {
+    let Some(meta) = func.value_meta(base_root) else {
+        return false;
+    };
+    if meta.flags.contains(ValueFlags::IS_PARAM) {
+        return false;
+    }
+    let Some(def) = func.insts.get(meta.def as usize) else {
+        return false;
+    };
+    if def.op != Opcode::AddrOfSlot {
+        return false;
+    }
+    let Some(&sraw) = func.inst_raw_operands(def).first() else {
+        return false;
+    };
+    let slot = SlotId::new(sraw);
+    let Some(sinfo) = func.slots.get(slot.index()) else {
+        return false;
+    };
+    if sinfo.scalable || base_off < 0 {
+        return false;
+    }
+    let Some(end) = (base_off as u64).checked_add(count.saturating_mul(16)) else {
+        return false;
+    };
+    if end > u64::from(sinfo.size) {
+        return false;
+    }
+    // Collect all AddrOfSlot + PtrOffset/Bitcast values rooted at `slot`.
+    let mut derived = FxHashSet::default();
+    for bi in 0..func.blocks.len() {
+        for iid in func.block_insts(BlockId::from_usize(bi)) {
+            let inst = &func.insts[iid.index()];
+            if inst.op == Opcode::AddrOfSlot
+                && func.inst_raw_operands(inst).first() == Some(&sraw)
+                && inst.result.is_valid()
+            {
+                derived.insert(inst.result);
+            }
+        }
+    }
+    for _ in 0..4 {
+        let mut added = false;
+        for bi in 0..func.blocks.len() {
+            for iid in func.block_insts(BlockId::from_usize(bi)) {
+                let inst = &func.insts[iid.index()];
+                if matches!(inst.op, Opcode::PtrOffset | Opcode::Bitcast)
+                    && inst.result.is_valid()
+                    && func
+                        .inst_raw_operands(inst)
+                        .first()
+                        .is_some_and(|&r| derived.contains(&ValueId::new(r)))
+                    && derived.insert(inst.result)
+                {
+                    added = true;
+                }
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+    for bi in 0..func.blocks.len() {
+        let bb = BlockId::from_usize(bi);
+        if loop_blocks.contains(&bb) || dom.dominates(exit_bb, bb) {
+            continue;
+        }
+        for iid in func.block_insts(bb) {
+            let inst = &func.insts[iid.index()];
+            if matches!(
+                inst.op,
+                Opcode::AddrOfSlot
+                    | Opcode::PtrOffset
+                    | Opcode::Bitcast
+                    | Opcode::LifetimeStart
+                    | Opcode::LifetimeEnd
+            ) {
+                continue;
+            }
+            if inst_value_uses(func, inst).into_iter().any(|u| derived.contains(&u)) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn const_u64_bits(func: &Function, mut v: ValueId) -> Option<u64> {
     for _ in 0..4 {
         let meta = func.value_meta(v)?;
@@ -430,7 +543,7 @@ pub(super) fn plan_const_pair16_loop(
             }
         }
     }
-    if !(stores.len() == 1 || stores.len() == 2) || hdr_phis.len() != 1 {
+    if !(stores.len() == 1 || stores.len() == 2) || !(hdr_phis.len() == 1 || (stores.len() == 2 && hdr_phis.len() == 2)) {
         return None;
     }
 
@@ -487,7 +600,23 @@ pub(super) fn plan_const_pair16_loop(
     };
     let (lhs, rhs) = (ValueId::new(cmp_ops[0]), ValueId::new(cmp_ops[1]));
 
-    let iv_phi_iid = hdr_phis[0];
+    let (iv_phi_iid, aux_ptr_phi) = if hdr_phis.len() == 1 {
+        (hdr_phis[0], None)
+    } else {
+        // Support 2-Phi `(idx: I64, ptr: PTR)` loops (e.g. after `PtrIvFoldPass`).
+        let (p0, p1) = (hdr_phis[0], hdr_phis[1]);
+        let (t0, t1) = (
+            func.value_type(func.insts[p0.index()].result)?,
+            func.value_type(func.insts[p1.index()].result)?,
+        );
+        if t0 == TypeId::I64 && t1 == TypeId::PTR {
+            (p0, Some(p1))
+        } else if t1 == TypeId::I64 && t0 == TypeId::PTR {
+            (p1, Some(p0))
+        } else {
+            return None;
+        }
+    };
     let iv_val = func.insts[iv_phi_iid.index()].result;
     let iv_ty = func.value_type(iv_val)?;
     let (init_val, step_val) = match_simple_loop_phi(func, iv_val, preheader, latch)?;
@@ -594,7 +723,9 @@ pub(super) fn plan_const_pair16_loop(
         return None;
     }
 
-    // Decode the two 8-byte constant stores.
+    // Decode the two constant stores: either two 8-byte (`I64`/`PTR`) stores (Unix `iovec`)
+    // or one 4-byte (`I32`) + one 8-byte (`I64`/`PTR`) store into a fresh local `StackSlot`
+    // (Windows `WSABUF` `[IoSlice::new(&[]); 64/16]`: `{ len: u32 = 0, pad[4], buf: *mut u8 = 1 }`).
     let s0_ops = func.inst_raw_operands(&func.insts[stores[0].index()]);
     let s1_ops = func.inst_raw_operands(&func.insts[stores[1].index()]);
     if s0_ops.len() < 3 || s1_ops.len() < 3 {
@@ -602,8 +733,12 @@ pub(super) fn plan_const_pair16_loop(
     }
     let (p0, v0, a0) = (ValueId::new(s0_ops[0]), ValueId::new(s0_ops[1]), s0_ops[2]);
     let (p1, v1, a1) = (ValueId::new(s1_ops[0]), ValueId::new(s1_ops[1]), s1_ops[2]);
-    let b0 = const_u64_bits(func, v0)?;
-    let b1 = const_u64_bits(func, v1)?;
+    let (b0, b1, needs_fresh_slot) = match (const_u64_bits(func, v0), const_u64_bits(func, v1)) {
+        (Some(x0), Some(x1)) => (x0, x1, false),
+        (Some(x0), None) => (x0, u64::from(const_u32_bits(func, v1)?), true),
+        (None, Some(x1)) => (u64::from(const_u32_bits(func, v0)?), x1, true),
+        (None, None) => return None,
+    };
     let align = a0.min(a1).clamp(1, 8);
 
     if iv_ty == TypeId::I64 {
@@ -615,8 +750,26 @@ pub(super) fn plan_const_pair16_loop(
         {
             return None;
         }
-        let (r0, off0) = decompose_idx16_ptr(func, p0, iv_val, &loop_defs)?;
-        let (r1, off1) = decompose_idx16_ptr(func, p1, iv_val, &loop_defs)?;
+        let (r0, off0, r1, off1) = if let Some(ptr_phi_iid) = aux_ptr_phi {
+            let ptr_val = func.insts[ptr_phi_iid.index()].result;
+            let (p_init, p_step) = match_simple_loop_phi(func, ptr_val, preheader, latch)?;
+            if !is_ptr_step(func, p_step, ptr_val, 16)
+                || !value_dominates_block(func, dom, p_init, preheader)
+            {
+                return None;
+            }
+            let (pr0, po0) = peel_ptr_const(func, p0);
+            let (pr1, po1) = peel_ptr_const(func, p1);
+            if pr0 != ptr_val || pr1 != ptr_val {
+                return None;
+            }
+            let (root, base_o) = peel_ptr_const(func, p_init);
+            (root, base_o + po0, root, base_o + po1)
+        } else {
+            let (r0, off0) = decompose_idx16_ptr(func, p0, iv_val, &loop_defs)?;
+            let (r1, off1) = decompose_idx16_ptr(func, p1, iv_val, &loop_defs)?;
+            (r0, off0, r1, off1)
+        };
         if r0 != r1 || off0.abs_diff(off1) != 8 || !value_dominates_block(func, dom, r0, preheader)
         {
             return None;
@@ -629,6 +782,17 @@ pub(super) fn plan_const_pair16_loop(
         let const_count = const_int_of(func, limit).and_then(|(c, _)| u64::try_from(c).ok());
         // On 1-block bottom-tested loops with constant `count == 0`, skip to preserve 1-trip semantics.
         if is_bottom_tested && const_count == Some(0) {
+            return None;
+        }
+        if needs_fresh_slot
+            && !const_count.is_some_and(|n| {
+                fresh_slot_covers_pair16(func, dom, r0, base_off, n, &loop_blocks, exit_bb)
+            })
+        {
+            return None;
+        }
+        // Only lower 2-Phi loops when `const_count` is known so the original loop is bypassed completely.
+        if aux_ptr_phi.is_some() && const_count.is_none() {
             return None;
         }
         return Some(ConstPair16Plan {
@@ -650,7 +814,8 @@ pub(super) fn plan_const_pair16_loop(
     }
 
     if iv_ty == TypeId::PTR {
-        if !is_ptr_step(func, step_val, iv_val, 16)
+        if aux_ptr_phi.is_some()
+            || !is_ptr_step(func, step_val, iv_val, 16)
             || !value_dominates_block(func, dom, init_val, preheader)
         {
             return None;
@@ -680,6 +845,13 @@ pub(super) fn plan_const_pair16_loop(
         }
         let (base_root, base_off) = peel_ptr_const(func, init_val);
         if !value_dominates_block(func, dom, base_root, preheader) {
+            return None;
+        }
+        if needs_fresh_slot
+            && !const_count.is_some_and(|n| {
+                fresh_slot_covers_pair16(func, dom, base_root, base_off, n, &loop_blocks, exit_bb)
+            })
+        {
             return None;
         }
         return Some(ConstPair16Plan {
@@ -727,6 +899,32 @@ fn append_const_vec_pair16(func: &mut Function, bb: BlockId, c0: u64, c1: u64) -
     res
 }
 
+fn append_const_vec_pair32(func: &mut Function, bb: BlockId, c0: u64, c1: u64) -> ValueId {
+    let mut arr = [0u8; 64];
+    arr[0..8].copy_from_slice(&c0.to_le_bytes());
+    arr[8..16].copy_from_slice(&c1.to_le_bytes());
+    arr[16..24].copy_from_slice(&c0.to_le_bytes());
+    arr[24..32].copy_from_slice(&c1.to_le_bytes());
+    let cid = func.aux_consts.len() as u32;
+    func.aux_consts.push(ConstData::Vec { bytes: arr, len: 32 });
+    let vty = TypeId::vec(VecWidth::V256, LaneType::I64);
+    let next_id = func.insts.len() as u32;
+    let res = func.alloc_value(next_id, vty, ValueFlags::CONST);
+    let iid = func.append_inst(
+        bb,
+        Inst {
+            op: Opcode::ConstVec,
+            flags: InstFlags::NONE,
+            aux: 0,
+            ops_start: cid,
+            ops_len: 0,
+            result: res,
+        },
+    );
+    func.values[res.index()].def = iid.raw();
+    res
+}
+
 fn add_exit_phi_incomings(func: &mut Function, exit_phis: &[(InstId, ValueId)], pred: BlockId) {
     for &(phi_id, inc_val) in exit_phis {
         let inst = func.insts[phi_id.index()];
@@ -744,7 +942,7 @@ fn add_exit_phi_incomings(func: &mut Function, exit_phis: &[(InstId, ValueId)], 
 }
 
 pub(super) fn lower_const_pair16_loop(
-    func: &mut Function, plan: ConstPair16Plan, dead_prefix_init: bool,
+    func: &mut Function, plan: ConstPair16Plan, dead_prefix_init: bool, use_avx2: bool,
 ) {
     // Bump local StackSlot alignment to 16 when `base` is 16-byte aligned within the slot so
     // ARM64 pairs consecutive 16B stores into 32B `stp q, q` instructions.
@@ -813,13 +1011,19 @@ pub(super) fn lower_const_pair16_loop(
         return;
     }
 
-    // Fast path 3: constant `count > 16` -> 8x (128B/iter) NEON loop + `n & 7` 16B tail stores.
+    // Fast path 3: constant `count > 16` -> 128B/iter SIMD loop (4x 32B AVX2 or 8x 16B) + tail.
     if let Some(n) = plan.const_count
         && n > 16
         && n <= (i64::MAX as u64) / 16
     {
         let loop_chunks = n & !7;
         let tail_chunks = n & 7;
+        let v_loop = if use_avx2 {
+            append_const_vec_pair32(func, ph, plan.c0, plan.c1)
+        } else {
+            v_const
+        };
+        let (stores_per_iter, store_stride) = if use_avx2 { (4u128, 32u128) } else { (8u128, 16u128) };
         let exit_pred = {
             let mut b = FunctionBuilder::new(func);
             let vec_bb = b.create_block();
@@ -833,14 +1037,14 @@ pub(super) fn lower_const_pair16_loop(
             b.switch_to_block(vec_bb);
             let (off_phi, off) = b.phi(TypeId::I64, &[(ph, zero)]);
             let p = b.ptr_offset(base, off);
-            for k in 0..8u128 {
+            for k in 0..stores_per_iter {
                 let pk = if k == 0 {
                     p
                 } else {
-                    let delta = b.const_int(TypeId::I64, k * 16);
+                    let delta = b.const_int(TypeId::I64, k * store_stride);
                     b.ptr_offset(p, delta)
                 };
-                b.store(pk, v_const, store_align);
+                b.store(pk, v_loop, store_align);
             }
             let next_off = b.add(off, step_bytes);
             b.add_phi_incoming(off_phi, vec_bb, next_off);

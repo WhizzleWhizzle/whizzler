@@ -82,14 +82,102 @@ fn is_alloc_only_call(func: &Function, module: Option<&Module>, inst: &Inst) -> 
     )
 }
 
+/// Collects uncaptured, strictly read-only `NO_ALIAS` pointer parameters along with their
+/// `PtrOffset`/`Bitcast` derived-value map. Any value derived from such a parameter cannot be
+/// mutated by any store or call in `func` and is disjoint from every `Memcpy` destination.
+fn collect_readonly_noalias_params(
+    func: &Function,
+    live_insts: &[InstId],
+) -> (FxHashSet<ValueId>, FxHashMap<ValueId, ValueId>) {
+    let mut ro: FxHashSet<ValueId> = FxHashSet::default();
+    let mut param_of: FxHashMap<ValueId, ValueId> = FxHashMap::default();
+    for (idx, &p) in func.params.iter().enumerate() {
+        if p.is_valid()
+            && func.value_type(p) == Some(TypeId::PTR)
+            && crate::analysis::alias::param_is_noalias(func, idx as u32)
+        {
+            ro.insert(p);
+            param_of.insert(p, p);
+        }
+    }
+    if ro.is_empty() {
+        return (ro, param_of);
+    }
+    for _ in 0..4 {
+        let mut added = false;
+        for &iid in live_insts {
+            let inst = &func.insts[iid.index()];
+            if matches!(inst.op, Opcode::PtrOffset | Opcode::Bitcast)
+                && inst.result.is_valid()
+                && let Some(&raw) = func.inst_raw_operands(inst).first()
+                && let Some(&root) = param_of.get(&ValueId::new(raw))
+                && param_of.insert(inst.result, root).is_none()
+            {
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+    for &iid in live_insts {
+        let inst = &func.insts[iid.index()];
+        let ops = func.inst_raw_operands(inst);
+        match inst.op {
+            Opcode::PtrOffset | Opcode::Bitcast => {
+                for &raw in ops.iter().skip(1) {
+                    if let Some(&root) = param_of.get(&ValueId::new(raw)) {
+                        ro.remove(&root);
+                    }
+                }
+            }
+            Opcode::Load => {
+                if inst.flags.contains(InstFlags::VOLATILE)
+                    && let Some(&raw) = ops.first()
+                    && let Some(&root) = param_of.get(&ValueId::new(raw))
+                {
+                    ro.remove(&root);
+                }
+            }
+            Opcode::Memcpy | Opcode::Memmove => {
+                if let Some(&raw) = ops.first()
+                    && let Some(&root) = param_of.get(&ValueId::new(raw))
+                {
+                    ro.remove(&root);
+                }
+                for &raw in ops.iter().skip(2) {
+                    if let Some(&root) = param_of.get(&ValueId::new(raw)) {
+                        ro.remove(&root);
+                    }
+                }
+            }
+            Opcode::ICmp => {}
+            _ => {
+                crate::passes::util::for_each_inst_value_use(func, inst, |v| {
+                    if let Some(&root) = param_of.get(&v) {
+                        ro.remove(&root);
+                    }
+                });
+            }
+        }
+        if ro.is_empty() {
+            break;
+        }
+    }
+    (ro, param_of)
+}
+
 /// Returns `true` if `inst` may overwrite `tmp_slot`, or (when `src_slot` is `Some(s)`)
-/// overwrite `s`, or (when `src_slot` is `None`) perform any write to non-`NoEscape`-slot memory.
+/// overwrite `s`, or (when `src_slot` is `None` and `src_ro_param` is `None`) perform any write
+/// to non-`NoEscape`-slot memory.
+#[allow(clippy::too_many_arguments)]
 fn inst_may_clobber(
     func: &Function,
     module: Option<&Module>,
     inst: &Inst,
     tmp_slot: SlotId,
     src_slot: Option<SlotId>,
+    src_ro_param: Option<ValueId>,
     (escapes, untraced): (&[EscapeKind], &[bool]),
     ptr_map: &FxHashMap<ValueId, SlotPtrInfo>,
 ) -> bool {
@@ -111,9 +199,9 @@ fn inst_may_clobber(
                     return false;
                 }
             }
-            // Unknown stores cannot reach a fully traced, uncaptured slot.
-            // A non-slot source still needs a disjoint destination.
-            src_slot.is_none()
+            // Unknown stores cannot reach a fully traced uncaptured slot or a strictly read-only
+            // uncaptured `NO_ALIAS` parameter.
+            src_slot.is_none() && src_ro_param.is_none()
         }
         Opcode::Call | Opcode::Invoke | Opcode::IndirectCall | Opcode::TailCall => {
             // Even a nocapture call may write through its arguments.
@@ -130,8 +218,8 @@ fn inst_may_clobber(
             if is_alloc_only_call(func, module, inst) {
                 return false;
             }
-            // Other calls may still mutate a non-slot source.
-            src_slot.is_none()
+            // Other calls may still mutate a non-slot, non-read-only-noalias source.
+            src_slot.is_none() && src_ro_param.is_none()
         }
         Opcode::AtomicStore
         | Opcode::AtomicRmw
@@ -142,7 +230,10 @@ fn inst_may_clobber(
         Opcode::LifetimeEnd | Opcode::LifetimeStart => {
             if let Some(&raw) = ops.first() {
                 let sl = SlotId::new(raw);
-                if sl == tmp_slot || src_slot == Some(sl) || (src_slot.is_none() && untraced[sl.index()]) {
+                if sl == tmp_slot
+                    || src_slot == Some(sl)
+                    || (src_slot.is_none() && src_ro_param.is_none() && untraced[sl.index()])
+                {
                     return true;
                 }
             }
@@ -298,6 +389,7 @@ fn forward_traced(
         tmp_off: u64,
         src_val: ValueId,
         src_slot: Option<SlotId>,
+        src_ro_param: Option<ValueId>,
         len: u64,
         align: u32,
     }
@@ -311,6 +403,11 @@ fn forward_traced(
         align: u32,
     }
 
+    let (ro_noalias_params, param_of) = if !arg_tmp {
+        collect_readonly_noalias_params(func, live_insts)
+    } else {
+        (FxHashSet::default(), FxHashMap::default())
+    };
     let mut writes_by_slot: FxHashMap<SlotId, Vec<McWrite>> = FxHashMap::default();
     let mut reads: Vec<McRead> = Vec::new();
 
@@ -354,6 +451,14 @@ fn forward_traced(
             if (arg_tmp && src_slot.is_none()) || ptr_map.get(&src).is_some_and(|si| si.slot == di.slot) {
                 continue;
             }
+            let src_ro_param = if src_slot.is_none() {
+                param_of
+                    .get(&src)
+                    .copied()
+                    .filter(|p| ro_noalias_params.contains(p))
+            } else {
+                None
+            };
             writes_by_slot.entry(di.slot).or_default().push(McWrite {
                 iid,
                 bb,
@@ -361,6 +466,7 @@ fn forward_traced(
                 tmp_off,
                 src_val: src,
                 src_slot,
+                src_ro_param,
                 len,
                 align,
             });
@@ -418,6 +524,8 @@ fn forward_traced(
             // Verify `dst` is provably disjoint from `src` (required for `Memcpy` non-overlap).
             let dst_disjoint = if let Some(ss) = w.src_slot {
                 !untraced[ss.index()] && ptr_map.get(&r.dst_val).is_none_or(|di| di.slot != ss)
+            } else if w.src_ro_param.is_some() {
+                true
             } else {
                 // Non-slot `src`: require `dst` to be a fresh allocation or a `NoEscape` stack slot.
                 is_fresh_alloc_ptr(func, module, r.dst_val)
@@ -441,7 +549,7 @@ fn forward_traced(
             let mut clobbered = false;
             let mut cur = func.inst_links[w.iid.index()].next;
             while cur.is_valid() {
-                if inst_may_clobber(func, module, &func.insts[cur.index()], w.tmp_slot, w.src_slot, facts, ptr_map) {
+                if inst_may_clobber(func, module, &func.insts[cur.index()], w.tmp_slot, w.src_slot, w.src_ro_param, facts, ptr_map) {
                     clobbered = true;
                     break;
                 }
@@ -453,7 +561,7 @@ fn forward_traced(
             // Check no clobber in intermediate blocks.
             'mid: for &mb in &mid_blocks {
                 for iid in func.block_insts(mb) {
-                    if inst_may_clobber(func, module, &func.insts[iid.index()], w.tmp_slot, w.src_slot, facts, ptr_map) {
+                    if inst_may_clobber(func, module, &func.insts[iid.index()], w.tmp_slot, w.src_slot, w.src_ro_param, facts, ptr_map) {
                         clobbered = true;
                         break 'mid;
                     }
@@ -467,7 +575,7 @@ fn forward_traced(
                 if iid == r.iid {
                     break;
                 }
-                if inst_may_clobber(func, module, &func.insts[iid.index()], w.tmp_slot, w.src_slot, facts, ptr_map) {
+                if inst_may_clobber(func, module, &func.insts[iid.index()], w.tmp_slot, w.src_slot, w.src_ro_param, facts, ptr_map) {
                     clobbered = true;
                     break;
                 }
@@ -919,5 +1027,64 @@ mod tests {
                 assert_eq!(out.status, InterpStatus::Returned(vec![InterpValue::i64(want)]));
             }
         }
+    }
+
+    #[test]
+    fn forwards_readonly_noalias_param_copy_across_reserve_call() {
+        let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let reserve = mb.declare_extern(
+            "vec_reserve",
+            wz_ir::Signature::new(vec![TypeId::PTR], vec![], CallingConv::Rust),
+        );
+        let fid = mb.declare_function(
+            "push_state",
+            vec![TypeId::PTR, TypeId::PTR, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut b = mb.build_function(fid);
+            let entry = b.create_block();
+            let grow = b.create_block();
+            let write_bb = b.create_block();
+            b.switch_to_block(entry);
+            let dst = b.param(0);
+            let src = b.param(1);
+            let need_grow = b.param(2);
+            b.func_mut().values[src.index()].flags =
+                wz_ir::ValueFlags::IS_PARAM.union(wz_ir::ValueFlags::NO_ALIAS);
+            let tmp = b.create_slot(32, 8);
+            let tp = b.addr_of_slot(tmp);
+            let c32 = b.const_int(TypeId::I64, 32);
+            let z = b.const_int(TypeId::I64, 0);
+            b.memcpy(tp, src, c32, 8, false);
+            let cond = b.icmp(ICmpPred::Ne, need_grow, z);
+            b.branch(cond, grow, write_bb);
+            b.switch_to_block(grow);
+            b.call(reserve, &[dst], TypeId::VOID, None, None);
+            b.jump(write_bb);
+            b.switch_to_block(write_bb);
+            b.memcpy(dst, tp, c32, 8, false);
+            let out = b.load(dst, TypeId::I64, 8);
+            b.ret(&[out]);
+            b.finish();
+        }
+        let before = mb.finish();
+        verify_module(&before).unwrap();
+        let mut after = before.clone();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut ac = crate::pipeline::FunctionAnalysisCache::default();
+        let mut f = after.defined_func(fid).unwrap().clone();
+        SroaMem2RegPass.run(&mut f, Some(&after), &cfg, &mut ac).unwrap();
+        *after.defined_func_mut(fid).unwrap() = f;
+        verify_module(&after).unwrap();
+        let pf = after.defined_func(fid).unwrap();
+        let wb_srcs: Vec<_> = pf
+            .block_insts(wz_ir::BlockId::new(2))
+            .filter(|&i| pf.insts[i.index()].op == Opcode::Memcpy)
+            .map(|i| wz_ir::ValueId::new(pf.inst_raw_operands(&pf.insts[i.index()])[1]))
+            .collect();
+        assert_eq!(wb_srcs, vec![pf.params[1]]);
     }
 }

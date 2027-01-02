@@ -1589,7 +1589,23 @@ pub(super) fn try_lower_store_imm(
         TypeId::I64 | TypeId::PTR => GprSize::B64,
         _ => return false,
     };
-    let Some(imm) = ctx.const_imm32(val_v, ty) else {
+    let Some(imm) = ctx.const_imm32(val_v, ty).or_else(|| {
+        if ty != TypeId::PTR {
+            return None;
+        }
+        let def = ctx.same_block_def(val_v).or_else(|| {
+            let meta = ctx.func.value_meta(val_v)?;
+            (!meta.flags.contains(wz_ir::ValueFlags::IS_PARAM))
+                .then(|| ctx.func.insts.get(meta.def as usize).copied())
+                .flatten()
+        })?;
+        if def.op != Opcode::IntToPtr {
+            return None;
+        }
+        let src_v = ValueId::new(*ctx.func.inst_raw_operands(&def).first()?);
+        let src_ty = ctx.val_ty(src_v);
+        matches!(src_ty, TypeId::I64).then(|| ctx.const_imm32(src_v, src_ty)).flatten()
+    }) else {
         return false;
     };
     let uses = ctx.total_uses.get(val_v.index()).copied().unwrap_or(0);

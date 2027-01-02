@@ -123,7 +123,8 @@ fn zip_result(
 fn check(
     f: &Function, m: &Module, cfg: &CfgInfo, dom: &DomTree, p: &ConstPair16Plan, cap: u64,
 ) -> Option<()> {
-    if p.base_off != 0 || p.is_ptr_iv || p.c0 != 1 || p.c1 != 0
+    let is_ioslice = (p.c0 == 1 && p.c1 == 0) || (p.c0 == 0 && p.c1 == 1);
+    if p.base_off != 0 || p.is_ptr_iv || !is_ioslice
         || !cfg.is_reachable(p.header)
         || cfg.preds(p.exit_bb) != [p.header] || f.insts.len() > 12_288
     {
@@ -134,23 +135,42 @@ fn check(
     } else {
         *cfg.succs(p.header).iter().find(|&&s| s != p.exit_bb)?
     };
-    check_core(f, m, cfg, dom, p.base_root, Some(body_bb), p.exit_bb, Some(p.header), &FxHashSet::default(), cap)
+    let allow_low4 = p.c0 == 0 && p.c1 == 1;
+    check_core(f, m, cfg, dom, p.base_root, Some(body_bb), p.exit_bb, Some(p.header), &FxHashSet::default(), cap, allow_low4)
 }
 
-fn is_const_vec_1_0(f: &Function, v: ValueId) -> bool {
-    let Some(i) = def(f, v) else { return false };
+/// Returns `Some((vec_bytes, is_wsabuf))` when `v` is a 16B or 32B `ConstVec` repeating an
+/// empty `IoSlice` (`(1, 0)` on Unix `iovec` or `(0, 1)` on Windows `WSABUF`).
+fn const_vec_ioslice(f: &Function, v: ValueId) -> Option<(u8, bool)> {
+    let i = def(f, v)?;
     if i.op != Opcode::ConstVec {
-        return false;
+        return None;
     }
-    let Some(ConstData::Vec { bytes, len }) = f.aux_consts.get(i.ops_start as usize) else {
-        return false;
+    let ConstData::Vec { bytes, len } = f.aux_consts.get(i.ops_start as usize)? else {
+        return None;
     };
-    if *len < 16 {
-        return false;
+    if *len == 16 {
+        let c0 = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
+        let c1 = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+        if c0 == 1 && c1 == 0 {
+            return Some((16, false));
+        }
+        if c0 == 0 && c1 == 1 {
+            return Some((16, true));
+        }
+    } else if *len == 32 {
+        let c0 = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
+        let c1 = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+        let c2 = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
+        let c3 = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
+        if c0 == 1 && c1 == 0 && c2 == 1 && c3 == 0 {
+            return Some((32, false));
+        }
+        if c0 == 0 && c1 == 1 && c2 == 0 && c3 == 1 {
+            return Some((32, true));
+        }
     }
-    let c0 = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
-    let c1 = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
-    c0 == 1 && c1 == 0
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -165,6 +185,7 @@ fn check_core(
     start_from: Option<BlockId>,
     skip_stores: &FxHashSet<InstId>,
     cap: u64,
+    allow_low4: bool,
 ) -> Option<()> {
     if f.insts.len() > 12_288 {
         return None;
@@ -189,19 +210,19 @@ fn check_core(
         let summary = lookup_prefix_summary(m, fid)?;
         let get = |n: u16| arg(f, i, n as usize);
         match summary.fact {
-            PrefixFact::Read { ptr_arg, len_arg, stride: 16 }
+            PrefixFact::Read { ptr_arg, len_arg, stride: 16, low4_at_zero }
                 if !scratch && pos == [ptr_arg as usize] && roots.contains(&get(ptr_arg)?) =>
             {
                 if reader.replace(id).is_some() {
                     return None;
                 }
-                walk.actions[id.index()] = Some(Action::Read(root, get(len_arg)?));
+                walk.actions[id.index()] = Some(Action::Read(root, get(len_arg)?, low4_at_zero));
             }
-            PrefixFact::InitReturnedPrefix { ptr_arg, capacity_arg, stride: 16 }
+            PrefixFact::InitReturnedPrefix { ptr_arg, capacity_arg, stride: 16, low4_at_zero }
                 if !scratch && pos == [ptr_arg as usize] && i.result.is_valid() =>
             {
                 walk.actions[id.index()] = Some(Action::Produce(
-                    get(ptr_arg)?, get(capacity_arg)?, i.result,
+                    get(ptr_arg)?, get(capacity_arg)?, i.result, low4_at_zero,
                 ));
             }
             PrefixFact::ZipRanges16 {
@@ -295,7 +316,7 @@ fn check_core(
         }
         work.extend_from_slice(cfg.succs(bb));
     }
-    walk.check(start_bb, start_from, cap, None)
+    walk.check(start_bb, start_from, cap, None, allow_low4)
 }
 
 /// Phase-2 follow-up: eliminates dead `[IoSlice::new(&[]); 64]` 8x-unrolled `ConstVec(1, 0)`
@@ -339,7 +360,8 @@ pub(super) fn eliminate_lowered_vec_inits(
         if has_exit_phi {
             continue;
         }
-        let mut store_count = 0usize;
+        let mut store_bytes = 0u64;
+        let mut wsabuf_opt: Option<bool> = None;
         let mut root_opt: Option<ValueId> = None;
         let mut ok = true;
         for id in f.block_insts(header) {
@@ -348,9 +370,16 @@ pub(super) fn eliminate_lowered_vec_inits(
                 Opcode::Store => {
                     let Some(p) = arg(f, inst, 0) else { ok = false; break; };
                     let Some(v) = arg(f, inst, 1) else { ok = false; break; };
-                    if inst.flags.contains(InstFlags::VOLATILE) || !is_const_vec_1_0(f, v) {
+                    let Some((vbytes, is_wsabuf)) = (!inst.flags.contains(InstFlags::VOLATILE))
+                        .then(|| const_vec_ioslice(f, v))
+                        .flatten()
+                    else {
+                        ok = false; break;
+                    };
+                    if wsabuf_opt.is_some_and(|w| w != is_wsabuf) {
                         ok = false; break;
                     }
+                    wsabuf_opt = Some(is_wsabuf);
                     // Peel PtrOffsets, Bitcasts, and LSR pointer induction Phis back to AddrOfSlot.
                     let mut cur = p;
                     for _ in 0..8 {
@@ -385,7 +414,7 @@ pub(super) fn eliminate_lowered_vec_inits(
                         ok = false; break;
                     }
                     root_opt = Some(cur);
-                    store_count += 1;
+                    store_bytes += u64::from(vbytes);
                 }
                 Opcode::Phi | Opcode::PtrOffset | Opcode::Bitcast | Opcode::Add | Opcode::Sub
                 | Opcode::Shl | Opcode::ICmp | Opcode::Branch | Opcode::ConstInt
@@ -393,28 +422,29 @@ pub(super) fn eliminate_lowered_vec_inits(
                 _ => { ok = false; break; }
             }
         }
-        if !ok || store_count != 8 {
+        if !ok || store_bytes != 128 {
             continue;
         }
         let Some(root) = root_opt else { continue };
-        if check_core(f, m, cfg, dom, root, Some(header), exit_bb, Some(header), &FxHashSet::default(), 64).is_some() {
+        let allow_low4 = wsabuf_opt.unwrap_or(false);
+        if check_core(f, m, cfg, dom, root, Some(header), exit_bb, Some(header), &FxHashSet::default(), 64, allow_low4).is_some() {
             loop_bypasses.push((preheader, header, exit_bb));
         }
     }
 
-    // Also find 16-store straight-line `ConstVec(1, 0)` initializers into a 256B slot.
+    // Also find 16-store straight-line `ConstVec(1, 0)` / `(0, 1)` initializers into a 256B slot.
     let mut dead_stores: Vec<InstId> = Vec::new();
     for &bb in cfg.rpo() {
-        let mut by_root: rustc_hash::FxHashMap<ValueId, Vec<(u64, InstId)>> = Default::default();
+        let mut by_root: rustc_hash::FxHashMap<ValueId, Vec<(u64, InstId, bool)>> = Default::default();
         for id in f.block_insts(bb) {
             let inst = &f.insts[id.index()];
             if inst.op != Opcode::Store || inst.flags.contains(InstFlags::VOLATILE) {
                 continue;
             }
             let (Some(p), Some(v)) = (arg(f, inst, 0), arg(f, inst, 1)) else { continue };
-            if !is_const_vec_1_0(f, v) {
+            let Some((16, is_wsabuf)) = const_vec_ioslice(f, v) else {
                 continue;
-            }
+            };
             let mut cur = p;
             let mut off = 0u64;
             let mut ok = true;
@@ -440,16 +470,20 @@ pub(super) fn eliminate_lowered_vec_inits(
                 }
             }
             if ok && def(f, cur).is_some_and(|d| d.op == Opcode::AddrOfSlot) {
-                by_root.entry(cur).or_default().push((off, id));
+                by_root.entry(cur).or_default().push((off, id, is_wsabuf));
             }
         }
         for (root, stores) in by_root {
             if stores.len() != 16 {
                 continue;
             }
+            let is_wsabuf = stores[0].2;
+            if stores.iter().any(|s| s.2 != is_wsabuf) {
+                continue;
+            }
             let mut mask = 0u16;
             let mut set = FxHashSet::default();
-            for &(off, id) in &stores {
+            for &(off, id, _) in &stores {
                 if off % 16 == 0 && off < 256 {
                     mask |= 1u16 << (off / 16);
                     set.insert(id);
@@ -479,7 +513,7 @@ pub(super) fn eliminate_lowered_vec_inits(
             if !order_ok {
                 continue;
             }
-            if check_core(f, m, cfg, dom, root, None, bb, None, &set, 16).is_some() {
+            if check_core(f, m, cfg, dom, root, None, bb, None, &set, 16, is_wsabuf).is_some() {
                 dead_stores.extend(set);
             }
         }
@@ -527,9 +561,9 @@ mod tests {
             id
         };
         let read = declare("read", Signature::new(vec![ptr, int], vec![], cc),
-            PrefixFact::Read { ptr_arg: 0, len_arg: 1, stride: 16 });
+            PrefixFact::Read { ptr_arg: 0, len_arg: 1, stride: 16, low4_at_zero: false });
         let produce = declare("produce", Signature::new(vec![ptr, int], vec![int], cc),
-            PrefixFact::InitReturnedPrefix { ptr_arg: 0, capacity_arg: 1, stride: 16 });
+            PrefixFact::InitReturnedPrefix { ptr_arg: 0, capacity_arg: 1, stride: 16, low4_at_zero: false });
         let mut attrs = vec![ParamAttrs::PLAIN; 5];
         attrs[0] = ParamAttrs::SRET;
         let zip = declare("zip", Signature::new(vec![ptr; 5], vec![], cc).with_param_attrs(attrs),
@@ -610,7 +644,7 @@ mod tests {
         let dead = prove(f, &m, &cfg, &dom, &plan);
         if dead {
             let f = m.defined_func_mut(id).unwrap();
-            lower_const_pair16_loop(f, plan, true);
+            lower_const_pair16_loop(f, plan, true, false);
             f.recompute_cfg();
             assert!(!f.insts.iter().any(|i| i.op == Opcode::ConstVec));
         }
@@ -635,5 +669,70 @@ mod tests {
                 assert!(!case(scratch, fault));
             }
         }
+    }
+
+    #[test]
+    fn win64_wsabuf_i32_len_and_dangling_ptr_eliminates_dead_prefix_init() {
+        let mut mb = ModuleBuilder::new(TargetSpec::parse("x86_64-pc-windows-msvc").unwrap());
+        let (ptr, int, cc) = (TypeId::PTR, TypeId::I64, CallingConv::Rust);
+        let mut effects = FxHashMap::default();
+        let mut declare = |name: &str, sig: Signature, fact| {
+            let id = mb.declare_extern(name, sig.clone());
+            effects.insert(name.to_owned(), FnEffectSummary {
+                prefix_summary: Some(Box::new(PrefixSummary { sig, fact })),
+                ..Default::default()
+            });
+            id
+        };
+        let read = declare("read_wsabuf", Signature::new(vec![ptr, int], vec![], cc),
+            PrefixFact::Read { ptr_arg: 0, len_arg: 1, stride: 16, low4_at_zero: true });
+        let produce = declare("produce_wsabuf", Signature::new(vec![ptr, int], vec![int], cc),
+            PrefixFact::InitReturnedPrefix { ptr_arg: 0, capacity_arg: 1, stride: 16, low4_at_zero: true });
+        let _guard = push_scoped_extern_effects(Some(Arc::new(effects)));
+        let id = mb.declare_function("caller_wsabuf", vec![], vec![], cc);
+        let mut b = mb.build_function(id);
+        let (entry, header, exit) = (b.create_block(), b.create_block(), b.create_block());
+        b.switch_to_block(entry);
+        let slot = b.create_slot(64 * 16, 8);
+        b.lifetime_start(slot);
+        let p = b.addr_of_slot(slot);
+        let zero64 = b.const_int(int, 0);
+        let zero32 = b.const_int(TypeId::I32, 0);
+        let one = b.const_int(int, 1);
+        let four = b.const_int(int, 4);
+        let eight = b.const_int(int, 8);
+        let count = b.const_int(int, 64);
+        let dangling = b.cast(Opcode::IntToPtr, one, ptr);
+        b.jump(header);
+        b.switch_to_block(header);
+        let (phi, iv) = b.phi(int, &[(entry, zero64)]);
+        let offset = b.binop(Opcode::Shl, InstFlags::NONE, iv, four);
+        let dst = b.ptr_offset(p, offset);
+        b.store(dst, zero32, 4);
+        let high = b.ptr_offset(dst, eight);
+        b.store(high, dangling, 8);
+        let next = b.add(iv, one);
+        b.add_phi_incoming(phi, header, next);
+        let more = b.icmp(ICmpPred::Ult, next, count);
+        b.branch(more, header, exit);
+        b.switch_to_block(exit);
+        let r = b.call(produce, &[p, count], int, None, None).unwrap();
+        b.call(read, &[p, r], TypeId::VOID, None, None);
+        b.lifetime_end(slot);
+        b.ret(&[]);
+        b.finish();
+        let mut m = mb.finish();
+        wz_ir::verify_module(&m).unwrap();
+        let f = m.defined_func(id).unwrap();
+        let cfg = CfgInfo::compute(f);
+        let dom = DomTree::compute(f, &cfg);
+        let loops = LoopForest::compute(f, &cfg, &dom);
+        let plan = plan_const_pair16_loop(f, &cfg, &dom, &loops.loops[0]).unwrap();
+        assert_eq!((plan.c0, plan.c1), (0, 1));
+        assert!(prove(f, &m, &cfg, &dom, &plan));
+        let f = m.defined_func_mut(id).unwrap();
+        lower_const_pair16_loop(f, plan, true, true);
+        f.recompute_cfg();
+        assert!(!f.insts.iter().any(|i| i.op == Opcode::ConstVec));
     }
 }

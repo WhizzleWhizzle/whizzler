@@ -1254,6 +1254,41 @@ pub(super) fn try_emit_icmp_zero_flags(
             }
         }
     }
+    // Fold unsigned sign-bit threshold comparisons against `i32::MAX`/`i64::MAX` or
+    // `0x8000_0000`/`0x8000_0000_0000_0000` into `test x, x; js/jns` (avoids 10-byte `movabs`
+    // in `clone_waker`/`Arc::clone` refcount overflow guards).
+    if matches!(size, GprSize::B32 | GprSize::B64) {
+        let (smax, smin) = if size == GprSize::B64 {
+            (i64::MAX as u128, (1u64 << 63) as u128)
+        } else {
+            (i32::MAX as u128, (1u32 << 31) as u128)
+        };
+        let sign_cc = if let Some(rc) = ctx.const_int_val(rhs_v) {
+            match pred {
+                ICmpPred::Ugt if rc == smax => Some((lhs_v, Cc::S)),
+                ICmpPred::Uge if rc == smin => Some((lhs_v, Cc::S)),
+                ICmpPred::Ule if rc == smax => Some((lhs_v, Cc::Ns)),
+                ICmpPred::Ult if rc == smin => Some((lhs_v, Cc::Ns)),
+                _ => None,
+            }
+        } else if let Some(lc) = ctx.const_int_val(lhs_v) {
+            match pred {
+                ICmpPred::Ult if lc == smax => Some((rhs_v, Cc::S)),
+                ICmpPred::Ule if lc == smin => Some((rhs_v, Cc::S)),
+                ICmpPred::Uge if lc == smax => Some((rhs_v, Cc::Ns)),
+                ICmpPred::Ugt if lc == smin => Some((rhs_v, Cc::Ns)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some((v, cc)) = sign_cc {
+            let r = ctx.val_reg(v)?;
+            ctx.vcode
+                .push_inst(MKind::Test { size, imm: None }, &[use_any(r), use_any(r)]);
+            return Ok(Some(cc));
+        }
+    }
     if ctx.const_imm32(rhs_v, ty) != Some(0) {
         return Ok(None);
     }

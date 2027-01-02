@@ -12,7 +12,7 @@
 use rustc_hash::{FxHashMap, FxHashSet};
 use wz_ir::{
     BlockId, ConstData, DataId, DataSection, Function, ICmpPred, Inst, InstFlags, InstId, Module,
-    Opcode, TypeId, ValueFlags, ValueId,
+    Opcode, StackSlot, TypeId, ValueFlags, ValueId,
 };
 use wz_target::{Arch, OptLevel};
 
@@ -252,6 +252,21 @@ fn insert_val_before(
     val
 }
 
+fn insert_void_before(func: &mut Function, before: InstId, op: Opcode, ops: &[u32]) {
+    let (ops_start, ops_len) = func.push_operands(ops);
+    func.insert_inst_before(
+        before,
+        Inst {
+            op,
+            flags: InstFlags::NONE,
+            result: ValueId::INVALID,
+            ops_start,
+            ops_len,
+            aux: 0,
+        },
+    );
+}
+
 fn append_val_inst(
     func: &mut Function,
     bb: BlockId,
@@ -341,7 +356,8 @@ pub(super) fn run_loop_div_opt(
     // Cached Barrett preheader values per `(preheader, divisor)`: `(m128, sh64, one)`.
     let mut barrett_cache: FxHashMap<(BlockId, ValueId), (ValueId, ValueId, ValueId)> =
         FxHashMap::default();
-    let mut pow2_splits: Vec<(BlockId, InstId)> = Vec::new();
+    type Pow2Split = (BlockId, InstId, Option<(BlockId, InstId)>);
+    let mut pow2_splits: Vec<Pow2Split> = Vec::new();
 
     for lp in loops.loops.iter().rev() {
         if func.blocks[lp.header.index()].cold {
@@ -534,25 +550,49 @@ pub(super) fn run_loop_div_opt(
                     replace_all_uses_with(func, inst.result, repl);
                     unlink_inst_clean(func, iid);
                     // An inner loop without its own preheader may have picked it for a split.
-                    pow2_splits.retain(|&(_, split_iid)| split_iid != iid);
+                    pow2_splits.retain(|&(_, split_iid, _)| split_iid != iid);
                     changed = true;
                     continue;
                 }
 
-                // Case B: non-invariant in-loop `URem(x, d)` -> 2-cycle `(d & (d - 1)) == 0` fast path.
+                // Case B: non-invariant in-loop `URem(x, d)` -> 2-cycle `(d & (d - 1)) == 0` fast
+                // path, with an outer-loop cached-divisor Barrett `umulh` slow arm (turns repeated
+                // non-pow2 table-length modulos like `regex_automata::Utf8SuffixMap` `len == 640`
+                // from 50-cycle 64-bit `div` into 4-cycle `mul` after the first iteration).
                 if inst.op == Opcode::URem
                     && pow2_splits.len() < 2
-                    && !pow2_splits.iter().any(|&(b, _)| b == bb)
+                    && !pow2_splits.iter().any(|&(b, _, _)| b == bb)
                     && !is_already_non_pow2_arm(func, cfg_info, bb, d)
                 {
-                    pow2_splits.push((bb, iid));
+                    let outer_ph = loops
+                        .loops
+                        .iter()
+                        .filter(|cand| {
+                            !func.blocks[cand.header.index()].cold && cand.blocks.contains(&bb)
+                        })
+                        .find_map(|cand| {
+                            let ph = cand.preheader?;
+                            if func.blocks[ph.index()].cold
+                                || func.blocks[ph.index()].region.is_valid()
+                                || !dom.dominates(ph, bb)
+                            {
+                                return None;
+                            }
+                            let last = func.blocks[ph.index()].last_inst;
+                            (last.is_valid()
+                                && func.insts[last.index()].op == Opcode::Jump
+                                && func.inst_raw_operands(&func.insts[last.index()]).first().copied()
+                                    == Some(cand.header.raw()))
+                            .then_some((ph, last))
+                        });
+                    pow2_splits.push((bb, iid, outer_ph));
                 }
             }
         }
     }
 
     let mut cfg_changed = false;
-    for (orig_bb, split_iid) in pow2_splits {
+    for (orig_bb, split_iid, outer_ph) in pow2_splits {
         let inst = func.insts[split_iid.index()];
         let ops = func.inst_raw_operands(&inst);
         let (x, d, old_res) = (ValueId::new(ops[0]), ValueId::new(ops[1]), inst.result);
@@ -610,16 +650,217 @@ pub(super) fn run_loop_div_opt(
         );
         append_void_inst(func, fast_bb, Opcode::Jump, &[cont_bb.raw()]);
 
-        let slow_r = append_val_inst(
-            func,
-            slow_bb,
-            Opcode::URem,
-            InstFlags::NONE,
-            TypeId::I64,
-            &[x.raw(), d.raw()],
-            0,
-        );
-        append_void_inst(func, slow_bb, Opcode::Jump, &[cont_bb.raw()]);
+        let (slow_exit_bb, slow_r) = if let Some((_ph, ph_term)) = outer_ph
+            && !reg.is_valid()
+        {
+            // Two private 8-byte slots initialized to `0` in the outermost loop preheader
+            // (promoted directly to loop-carried SSA registers by post-LICM `SroaMem2RegPass`).
+            let slot_d = func.create_slot(StackSlot {
+                size: 8,
+                align: 8,
+                addr_taken: false,
+                name: None,
+                scalable: false,
+            });
+            let slot_m = func.create_slot(StackSlot {
+                size: 8,
+                align: 8,
+                addr_taken: false,
+                name: None,
+                scalable: false,
+            });
+            let addr_d = insert_val_before(
+                func,
+                ph_term,
+                Opcode::AddrOfSlot,
+                InstFlags::NONE,
+                TypeId::PTR,
+                &[slot_d.raw()],
+                0,
+            );
+            let addr_m = insert_val_before(
+                func,
+                ph_term,
+                Opcode::AddrOfSlot,
+                InstFlags::NONE,
+                TypeId::PTR,
+                &[slot_m.raw()],
+                0,
+            );
+            let init_z = insert_const_int_before(func, ph_term, TypeId::I64, 0);
+            insert_void_before(func, ph_term, Opcode::Store, &[addr_d.raw(), init_z.raw(), 8]);
+            insert_void_before(func, ph_term, Opcode::Store, &[addr_m.raw(), init_z.raw(), 8]);
+
+            let hit_bb = func.create_block();
+            let miss_bb = func.create_block();
+            let barrett_bb = func.create_block();
+            func.blocks[miss_bb.index()].cold = true;
+
+            let cached_d = append_val_inst(
+                func,
+                slow_bb,
+                Opcode::Load,
+                InstFlags::NONE,
+                TypeId::I64,
+                &[addr_d.raw(), 8],
+                0,
+            );
+            let is_hit = append_val_inst(
+                func,
+                slow_bb,
+                Opcode::ICmp,
+                InstFlags::NONE,
+                TypeId::I1,
+                &[d.raw(), cached_d.raw()],
+                ICmpPred::Eq as u16,
+            );
+            append_void_inst(
+                func,
+                slow_bb,
+                Opcode::Branch,
+                &[is_hit.raw(), hit_bb.raw(), miss_bb.raw()],
+            );
+
+            let m_hit = append_val_inst(
+                func,
+                hit_bb,
+                Opcode::Load,
+                InstFlags::NONE,
+                TypeId::I64,
+                &[addr_m.raw(), 8],
+                0,
+            );
+            append_void_inst(func, hit_bb, Opcode::Jump, &[barrett_bb.raw()]);
+
+            let umax = append_const_int(func, miss_bb, TypeId::I64, u64::MAX as u128);
+            let m_miss = append_val_inst(
+                func,
+                miss_bb,
+                Opcode::UDiv,
+                InstFlags::NONE,
+                TypeId::I64,
+                &[umax.raw(), d.raw()],
+                0,
+            );
+            append_void_inst(func, miss_bb, Opcode::Store, &[addr_d.raw(), d.raw(), 8]);
+            append_void_inst(func, miss_bb, Opcode::Store, &[addr_m.raw(), m_miss.raw(), 8]);
+            append_void_inst(func, miss_bb, Opcode::Jump, &[barrett_bb.raw()]);
+
+            let m = append_val_inst(
+                func,
+                barrett_bb,
+                Opcode::Phi,
+                InstFlags::NONE,
+                TypeId::I64,
+                &[hit_bb.raw(), m_hit.raw(), miss_bb.raw(), m_miss.raw()],
+                0,
+            );
+            let x128 = append_val_inst(
+                func,
+                barrett_bb,
+                Opcode::ZExt,
+                InstFlags::NONE,
+                TypeId::I128,
+                &[x.raw()],
+                0,
+            );
+            let m128 = append_val_inst(
+                func,
+                barrett_bb,
+                Opcode::ZExt,
+                InstFlags::NONE,
+                TypeId::I128,
+                &[m.raw()],
+                0,
+            );
+            let prod = append_val_inst(
+                func,
+                barrett_bb,
+                Opcode::Mul,
+                InstFlags::NONE,
+                TypeId::I128,
+                &[x128.raw(), m128.raw()],
+                0,
+            );
+            let sh64 = append_const_int(func, barrett_bb, TypeId::I128, 64);
+            let hi128 = append_val_inst(
+                func,
+                barrett_bb,
+                Opcode::LShr,
+                InstFlags::NONE,
+                TypeId::I128,
+                &[prod.raw(), sh64.raw()],
+                0,
+            );
+            let q = append_val_inst(
+                func,
+                barrett_bb,
+                Opcode::Trunc,
+                InstFlags::NONE,
+                TypeId::I64,
+                &[hi128.raw()],
+                0,
+            );
+            let qd = append_val_inst(
+                func,
+                barrett_bb,
+                Opcode::Mul,
+                InstFlags::NONE,
+                TypeId::I64,
+                &[q.raw(), d.raw()],
+                0,
+            );
+            let r = append_val_inst(
+                func,
+                barrett_bb,
+                Opcode::Sub,
+                InstFlags::NONE,
+                TypeId::I64,
+                &[x.raw(), qd.raw()],
+                0,
+            );
+            let ge = append_val_inst(
+                func,
+                barrett_bb,
+                Opcode::ICmp,
+                InstFlags::NONE,
+                TypeId::I1,
+                &[r.raw(), d.raw()],
+                ICmpPred::Uge as u16,
+            );
+            let r_sub = append_val_inst(
+                func,
+                barrett_bb,
+                Opcode::Sub,
+                InstFlags::NONE,
+                TypeId::I64,
+                &[r.raw(), d.raw()],
+                0,
+            );
+            let rem = append_val_inst(
+                func,
+                barrett_bb,
+                Opcode::Select,
+                InstFlags::NONE,
+                TypeId::I64,
+                &[ge.raw(), r_sub.raw(), r.raw()],
+                0,
+            );
+            append_void_inst(func, barrett_bb, Opcode::Jump, &[cont_bb.raw()]);
+            (barrett_bb, rem)
+        } else {
+            let rem = append_val_inst(
+                func,
+                slow_bb,
+                Opcode::URem,
+                InstFlags::NONE,
+                TypeId::I64,
+                &[x.raw(), d.raw()],
+                0,
+            );
+            append_void_inst(func, slow_bb, Opcode::Jump, &[cont_bb.raw()]);
+            (slow_bb, rem)
+        };
 
         let phi_val = insert_val_before(
             func,
@@ -627,7 +868,7 @@ pub(super) fn run_loop_div_opt(
             Opcode::Phi,
             InstFlags::NONE,
             TypeId::I64,
-            &[fast_bb.raw(), fast_r.raw(), slow_bb.raw(), slow_r.raw()],
+            &[fast_bb.raw(), fast_r.raw(), slow_exit_bb.raw(), slow_r.raw()],
             0,
         );
         replace_all_uses_with(func, old_res, phi_val);
@@ -806,14 +1047,25 @@ mod tests {
         let mut opt = orig.clone();
         let mut pipe = OptPipeline::empty(OptPipelineConfig::for_level(OptLevel::Aggressive, target));
         pipe.add_function_pass(LicmPass);
-        pipe.add_function_pass(LicmPass); // verify idempotency!
         pipe.run_module(&mut opt, None).unwrap();
+        let blocks_after_first = opt.defined_func(fid).unwrap().blocks.len();
+        pipe.run_module(&mut opt, None).unwrap(); // verify idempotency!
         verify_module(&opt).unwrap();
         let f = opt.defined_func(fid).unwrap();
-        assert_eq!(f.blocks.len(), 7, "expected single pow2 fast/slow/cont split (idempotent)");
+        assert_eq!(
+            f.blocks.len(),
+            blocks_after_first,
+            "expected idempotent pow2 + cached-Barrett split"
+        );
         assert!(f.insts.iter().any(|i| i.op == Opcode::And), "expected pow2 And fast path");
+        assert!(
+            f.insts
+                .iter()
+                .any(|i| i.op == Opcode::LShr && f.value_type(i.result) == Some(TypeId::I128)),
+            "expected cached-divisor Barrett I128 umulh slow arm"
+        );
 
-        for d in [1u64, 2, 3, 16, 1009, 1024, u64::MAX] {
+        for d in [1u64, 2, 3, 16, 320, 640, 1009, 1024, u64::MAX] {
             let mut vr = Interpreter::new(&orig, InterpConfig::default());
             let mut vo = Interpreter::new(&opt, InterpConfig::default());
             vr.register_extern("touch", |_, _| Ok(wz_ir::ExternAction::Return(vec![])));
@@ -825,6 +1077,82 @@ mod tests {
             let InterpStatus::Returned(rr) = vr.run(fid, &ar).unwrap().status else { panic!("orig") };
             let InterpStatus::Returned(ro) = vo.run(fid, &ao).unwrap().status else { panic!("opt") };
             assert_eq!(rr[0].as_u64(), ro[0].as_u64(), "d={d}");
+        }
+    }
+
+    #[test]
+    fn cached_divisor_barrett_matches_when_divisor_mutates_in_loop() {
+        let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "mutating_urem",
+            vec![TypeId::PTR, TypeId::I64, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut b = mb.build_function(fid);
+            let [entry, lp, do_rem, exit] = std::array::from_fn(|_| b.create_block());
+            b.switch_to_block(entry);
+            let (dp, x0, n) = (b.param(0), b.param(1), b.param(2));
+            let z = b.const_int(TypeId::I64, 0);
+            let c1 = b.const_int(TypeId::I64, 1);
+            let c17 = b.const_int(TypeId::I64, 17);
+            b.jump(lp);
+
+            b.switch_to_block(lp);
+            let (i_phi, i) = b.phi(TypeId::I64, &[(entry, z)]);
+            let (a_phi, acc) = b.phi(TypeId::I64, &[(entry, z)]);
+            let d = b.load(dp, TypeId::I64, 8);
+            let is_z = b.icmp(ICmpPred::Eq, d, z);
+            b.branch(is_z, exit, do_rem);
+
+            b.switch_to_block(do_rem);
+            let x = b.add(x0, i);
+            let rem = b.binop(Opcode::URem, InstFlags::NONE, x, d);
+            let acc_n = b.add(acc, rem);
+            let d_next = b.add(d, c17);
+            b.store(dp, d_next, 8);
+            let i_n = b.add(i, c1);
+            b.add_phi_incoming(i_phi, do_rem, i_n);
+            b.add_phi_incoming(a_phi, do_rem, acc_n);
+            let more = b.icmp(ICmpPred::Ult, i_n, n);
+            b.branch(more, lp, exit);
+
+            b.switch_to_block(exit);
+            let (_, out) = b.phi(TypeId::I64, &[(lp, acc), (do_rem, acc_n)]);
+            b.ret(&[out]);
+            b.finish();
+        }
+        let orig = mb.finish();
+        verify_module(&orig).unwrap();
+        let mut opt = orig.clone();
+        let mut pipe = OptPipeline::empty(OptPipelineConfig::for_level(OptLevel::Aggressive, target));
+        pipe.add_function_pass(LicmPass);
+        pipe.add_function_pass(crate::passes::SroaMem2RegPass);
+        pipe.run_module(&mut opt, None).unwrap();
+        verify_module(&opt).unwrap();
+
+        for d0 in [320u64, 640, 1, 16, 1009] {
+            let mut vr = Interpreter::new(&orig, InterpConfig::default());
+            let mut vo = Interpreter::new(&opt, InterpConfig::default());
+            let pr = vr.memory_mut().alloc_external(&d0.to_le_bytes(), 8, true);
+            let po = vo.memory_mut().alloc_external(&d0.to_le_bytes(), 8, true);
+            let InterpStatus::Returned(rr) =
+                vr.run(fid, &[InterpValue::Ptr(pr), InterpValue::i64(987654321), InterpValue::i64(12)])
+                    .unwrap()
+                    .status
+            else {
+                panic!("orig");
+            };
+            let InterpStatus::Returned(ro) =
+                vo.run(fid, &[InterpValue::Ptr(po), InterpValue::i64(987654321), InterpValue::i64(12)])
+                    .unwrap()
+                    .status
+            else {
+                panic!("opt");
+            };
+            assert_eq!(rr[0].as_u64(), ro[0].as_u64(), "d0={d0}");
         }
     }
 

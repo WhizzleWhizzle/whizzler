@@ -129,8 +129,15 @@ impl FunctionPass for FillMemsetPass {
         for (fill, provably_safe) in fills.into_iter().zip(safe_flags) {
             lower_fill_loop(func, fill, provably_safe);
         }
+        let use_avx2 = matches!(
+            cfg.target.target.features,
+            wz_target::CpuFeatures::X86_64(f) if f.supports_avx2()
+        ) && matches!(
+            func.meta.target_features,
+            wz_target::CpuFeatures::X86_64(f) if f.supports_avx2()
+        );
         for (pair16, dead) in pair16s {
-            wide::lower_const_pair16_loop(func, pair16, dead);
+            wide::lower_const_pair16_loop(func, pair16, dead, use_avx2);
         }
         func.recompute_cfg();
         Ok(PreservedAnalyses::NONE)

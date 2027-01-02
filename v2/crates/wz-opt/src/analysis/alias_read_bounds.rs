@@ -11,8 +11,8 @@ use crate::passes::util::{const_int_of, for_each_inst_value_use};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PrefixFact {
-    Read { ptr_arg: u16, len_arg: u16, stride: u16 },
-    InitReturnedPrefix { ptr_arg: u16, capacity_arg: u16, stride: u16 },
+    Read { ptr_arg: u16, len_arg: u16, stride: u16, low4_at_zero: bool },
+    InitReturnedPrefix { ptr_arg: u16, capacity_arg: u16, stride: u16, low4_at_zero: bool },
     ZipRanges16 { sret: u16, dst_begin: u16, dst_end: u16, src_begin: u16, src_end: u16 },
 }
 
@@ -210,6 +210,7 @@ fn zip(f: &Function) -> Option<PrefixFact> {
 pub(crate) fn width(f: &Function, i: &Inst) -> Option<u64> {
     let v = if i.op == Opcode::Store { arg(f, i, 1)? } else { i.result };
     match f.value_type(v)? {
+        TypeId::I32 => Some(4),
         TypeId::PTR | TypeId::I64 => Some(8),
         TypeId::V128_I64 | TypeId::I128 => Some(16),
         _ => None,
@@ -240,12 +241,16 @@ fn iterator_guard(
         .then_some((cur, latch, nonempty))
 }
 
+/// Returns `Some(reads_hi4_at_zero)` when `id` is a bounded load within `[0, len * 16)`.
+/// `reads_hi4_at_zero` is `true` if the load reads bytes `[4..8)` of an element (i.e. an
+/// 8-byte or 16-byte load at element offset 0, incompatible with Windows `WSABUF`'s 4B `len` + 4B pad).
 fn bounded_load(
     f: &Function, cfg: &CfgInfo, dom: &DomTree, id: InstId, root: ValueId, len: ValueId,
-) -> Option<()> {
+) -> Option<bool> {
     let i = &f.insts[id.index()];
     let mut p = arg(f, i, 0)?;
-    let mut end = width(f, i)?;
+    let w = width(f, i)?;
+    let mut off = 0u64;
     let mut index = None;
     for _ in 0..6 {
         if p == root || def(f, p)?.op == Opcode::Phi {
@@ -253,7 +258,7 @@ fn bounded_load(
         }
         let (base, delta) = binary(f, p, Opcode::PtrOffset)?;
         if let Some(n) = num(f, delta) {
-            end = end.checked_add(n)?;
+            off = off.checked_add(n)?;
         } else {
             let (k, shift) = binary(f, delta, Opcode::Shl)?;
             if index.replace(k).is_some() || num(f, shift)? != 4 {
@@ -262,9 +267,11 @@ fn bounded_load(
         }
         p = base;
     }
+    let end = off.checked_add(w)?;
     if end > 16 || (p != root && index.is_some()) {
         return None;
     }
+    let reads_hi4_at_zero = off < 8 && end > 4;
     let mut child = f.inst_links[id.index()].block;
     while let Some(parent) = dom.idom(child) {
         if parent == child {
@@ -281,7 +288,7 @@ fn bounded_load(
                 if p != root && let Some((cur, latch, nonempty)) = iterator_guard(f, cfg, c, root, len)
                     && cur == p && yes == nonempty && dom.dominates(child, latch)
                 {
-                    return Some(());
+                    return Some(reads_hi4_at_zero);
                 }
                 let (a, b) = (arg(f, c, 0)?, arg(f, c, 1)?);
                 let idx = |v| index.map_or_else(|| num(f, v) == Some(0), |k| k == v);
@@ -293,7 +300,7 @@ fn bounded_load(
                     _ => false,
                 };
                 if p == root && ok {
-                    return Some(());
+                    return Some(reads_hi4_at_zero);
                 }
             }
         }
@@ -342,12 +349,24 @@ fn infer(m: &Module, f: &Function, depth: usize) -> Option<PrefixSummary> {
             for (id, _) in accesses {
                 walk.memory(id)?;
             }
-            for cap in 0..=4 {
-                walk.check(BlockId::new(0), None, cap, Some(len))?;
+            let full_ok = (0..=4).all(|cap| walk.check(BlockId::new(0), None, cap, Some(len), false).is_some());
+            let low4_at_zero = if full_ok {
+                false
+            } else {
+                for cap in 0..=4 {
+                    walk.check(BlockId::new(0), None, cap, Some(len), true)?;
+                }
+                true
+            };
+            PrefixFact::InitReturnedPrefix {
+                ptr_arg: n as u16,
+                capacity_arg: n as u16 + 1,
+                stride: 16,
+                low4_at_zero,
             }
-            PrefixFact::InitReturnedPrefix { ptr_arg: n as u16, capacity_arg: n as u16 + 1, stride: 16 }
         } else {
             let mut forwarded = false;
+            let mut low4_at_zero = true;
             for (id, pos) in accesses {
                 let i = &f.insts[id.index()];
                 if i.op == Opcode::Phi {
@@ -355,14 +374,19 @@ fn infer(m: &Module, f: &Function, depth: usize) -> Option<PrefixSummary> {
                 } else if i.op == Opcode::ICmp {
                     iterator_guard(f, &cfg, i, p, len)?;
                 } else if i.op == Opcode::Load {
-                    bounded_load(f, &cfg, &dom, id, p, len)?;
+                    if bounded_load(f, &cfg, &dom, id, p, len)? {
+                        low4_at_zero = false;
+                    }
                 } else {
                     if forwarded {
                         return None;
                     }
                     forwarded = true;
-                    let PrefixFact::Read { ptr_arg, len_arg, stride: 16 } =
+                    let PrefixFact::Read { ptr_arg, len_arg, stride: 16, low4_at_zero: callee_low4 } =
                         lookup(m, direct(f, i)?, depth)?.fact else { return None };
+                    if !callee_low4 {
+                        low4_at_zero = false;
+                    }
                     // Value-use positions already exclude Invoke's two block IDs.
                     let skip = if i.op == Opcode::Invoke { 2 } else { 0 };
                     let get = |n: u16| arg(f, i, skip + n as usize);
@@ -372,17 +396,22 @@ fn infer(m: &Module, f: &Function, depth: usize) -> Option<PrefixSummary> {
                     }
                 }
             }
-            PrefixFact::Read { ptr_arg: n as u16, len_arg: n as u16 + 1, stride: 16 }
+            PrefixFact::Read { ptr_arg: n as u16, len_arg: n as u16 + 1, stride: 16, low4_at_zero }
         }
     };
     Some(PrefixSummary { sig: sig.clone(), fact })
 }
 
-// Each bit covers a complete eight-byte field. A missing value means unknown,
-// never zero. The only persistent SSA values are phis and modeled call results.
+// Even bit positions (0, 2, 4, ...) correspond to the first 8-byte half of each 16-byte element
+// (`off % 16 == 0`), where Windows `WSABUF` stores a 4-byte `len: u32` followed by 4B padding.
+const EVEN_HALF_MASK: u128 = 0x5555_5555_5555_5555_5555_5555_5555_5555;
+
+// Each bit covers an eight-byte half of a 16-byte element; `pad4_unwritten` records halves where
+// only the low 4 bytes (`[+0..+4)`) were written (so 8B/16B loads reject them while 4B loads pass).
 #[derive(Clone, Default, Hash, PartialEq, Eq)]
 struct State {
     written: u128,
+    pad4_unwritten: u128,
     zip_one: bool,
     values: Vec<(ValueId, u64)>,
 }
@@ -392,21 +421,36 @@ impl State {
         if off % 8 != 0 || off.checked_add(bytes)? > cap * 16 {
             return None;
         }
+        if bytes == 4 {
+            let bit = (off / 8) as u32;
+            return (bit < 128).then(|| 1u128 << bit);
+        }
+        if bytes % 8 != 0 {
+            return None;
+        }
         let low = |n: u64| 1u128.checked_shl((n / 8) as u32).unwrap_or(0).wrapping_sub(1);
         Some(low(off + bytes) ^ low(off))
     }
 
-    fn covers(&self, off: u64, n: u64, cap: u64) -> Option<()> {
+    fn covers(&self, off: u64, n: u64, cap: u64, allow_low4_at_zero: bool) -> Option<()> {
         let mask = Self::mask(off, n.checked_mul(16)?, cap)?;
-        (self.written & mask == mask).then_some(())
+        if self.written & mask != mask {
+            return None;
+        }
+        let bad_pad = if allow_low4_at_zero {
+            self.pad4_unwritten & mask & !EVEN_HALF_MASK
+        } else {
+            self.pad4_unwritten & mask
+        };
+        (bad_pad == 0).then_some(())
     }
 }
 
 #[derive(Clone, Copy)]
 pub(crate) enum Action {
     Access(ValueId, u64, bool),
-    Produce(ValueId, ValueId, ValueId),
-    Read(ValueId, ValueId),
+    Produce(ValueId, ValueId, ValueId, bool),
+    Read(ValueId, ValueId, bool),
     Zip(ValueId, ValueId),
     End,
     Reject,
@@ -531,7 +575,7 @@ impl<'a> Walk<'a> {
         for a in self.actions.iter().flatten() {
             match *a {
                 Action::Access(p, ..) => work.push(p),
-                Action::Produce(p, n, _) | Action::Read(p, n) | Action::Zip(p, n) => work.extend([p, n]),
+                Action::Produce(p, n, _, _) | Action::Read(p, n, _) | Action::Zip(p, n) => work.extend([p, n]),
                 _ => {}
             }
         }
@@ -563,6 +607,7 @@ impl<'a> Walk<'a> {
     // one interval. In that interval only comparisons with values <4 fold.
     pub(crate) fn check(
         &self, start: BlockId, from: Option<BlockId>, cap: u64, len: Option<ValueId>,
+        allow_low4_at_zero: bool,
     ) -> Option<()> {
         let f = self.f;
         let big = len.filter(|_| cap == 4);
@@ -621,41 +666,54 @@ impl<'a> Walk<'a> {
                                 return None;
                             }
                             if cap == 64 && store {
-                                state.covers(0, off / 16, cap)?;
+                                state.covers(0, off / 16, cap, allow_low4_at_zero)?;
                             }
                             if store {
                                 state.written |= mask;
-                            } else if state.written & mask != mask {
+                                if bytes == 4 {
+                                    state.pad4_unwritten |= mask;
+                                } else {
+                                    state.pad4_unwritten &= !mask;
+                                }
+                            } else if state.written & mask != mask
+                                || (bytes > 4 && state.pad4_unwritten & mask != 0)
+                            {
                                 return None;
                             }
                         }
-                        Action::Read(p, n) => {
+                        Action::Read(p, n, reader_low4_ok) => {
                             if val(p)? != 0 { return None; }
-                            state.covers(0, val(n)?, cap)?;
+                            state.covers(0, val(n)?, cap, reader_low4_ok)?;
                         }
                         Action::Zip(p, k) => {
                             let n = val(k)?;
                             if n > 1 { return None; }
                             if cap == 16 {
-                                state.covers(0, n, cap)?;
+                                state.covers(0, n, cap, allow_low4_at_zero)?;
                                 state.zip_one = n == 1;
                             } else {
                                 let off = val(p)?;
                                 if off % 16 != 0 || off.checked_add(n * 16)? > cap * 16 {
                                     return None;
                                 }
-                                state.covers(0, off / 16, cap)?;
+                                state.covers(0, off / 16, cap, allow_low4_at_zero)?;
                             }
                         }
-                        Action::Produce(p, count, result) => {
+                        Action::Produce(p, count, result, prod_low4_only) => {
                             let (off, n) = (val(p)?, val(count)?);
                             if off % 16 != 0 || (off / 16).checked_add(n)? != cap {
                                 return None;
                             }
-                            state.covers(0, off / 16, cap)?;
+                            state.covers(0, off / 16, cap, allow_low4_at_zero)?;
                             for r in 0..=n {
                                 let mut branch = state.clone();
-                                branch.written |= State::mask(off, r * 16, cap)?;
+                                let pm = State::mask(off, r * 16, cap)?;
+                                branch.written |= pm;
+                                if prod_low4_only {
+                                    branch.pad4_unwritten |= pm & EVEN_HALF_MASK;
+                                } else {
+                                    branch.pad4_unwritten &= !pm;
+                                }
                                 branch.values.push((result, r));
                                 next.push(branch);
                             }
@@ -673,7 +731,7 @@ impl<'a> Walk<'a> {
                 match term.op {
                     Opcode::Return => {
                         len?;
-                        state.covers(0, val(arg(f, term, 0)?)?, cap)?;
+                        state.covers(0, val(arg(f, term, 0)?)?, cap, allow_low4_at_zero)?;
                         finished = true;
                     }
                     Opcode::Unreachable | Opcode::Trap => {}
@@ -741,7 +799,7 @@ mod tests {
         id
     }
 
-    const READ: PrefixFact = PrefixFact::Read { ptr_arg: 3, len_arg: 4, stride: 16 };
+    const READ: PrefixFact = PrefixFact::Read { ptr_arg: 3, len_arg: 4, stride: 16, low4_at_zero: true };
 
     #[test]
     fn sret_invoke_checks_unwind_uses() {
