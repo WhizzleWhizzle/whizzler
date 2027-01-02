@@ -747,6 +747,7 @@ pub(crate) fn macos_platform_version(
         .text("MACOSX_DEPLOYMENT_TARGET")
         .map(str::trim)
         .filter(|v| is_valid_apple_version(v))
+        .filter(|v| !cfg!(target_arch = "aarch64") || v.split('.').next().and_then(|m| m.parse::<u32>().ok()).is_none_or(|m| m >= 11))
         .unwrap_or("11.0.0")
         .to_string();
     Some((minos, sdk_ver))
@@ -1826,6 +1827,9 @@ mod tests {
             );
             assert!(!d_user.flags.iter().any(|f| f == "-Clink-arg=-platform_version"));
         }
+        let env_old = env_of(&[(names::SDKROOT, sdk_str), ("MACOSX_DEPLOYMENT_TARGET", "10.12")]);
+        let (clamped, _) = macos_platform_version(&env_old, None).unwrap();
+        assert_eq!(clamped, if cfg!(target_arch = "aarch64") { "11.0.0" } else { "10.12" });
         let _ = std::fs::remove_dir_all(&dir);
     }
 
