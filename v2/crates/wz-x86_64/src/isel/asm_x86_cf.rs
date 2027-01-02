@@ -184,7 +184,8 @@ pub(super) fn parse_template_with_labels<'a>(
     allow_evex_vl: bool,
     mi: Option<&'a crate::isel::ModuleInfo<'a>>,
 ) -> Result<Vec<AsmInst>, CodegenError> {
-    let cleaned = widen_lea_addresses(&strip_asm_comments(template)?);
+    let expanded = super::asm_late::expand_inline_asm_macros(template)?;
+    let cleaned = widen_lea_addresses(&strip_asm_comments(&expanded)?);
     let mut items: Vec<Pass1Item<'_>> = Vec::new();
     let mut numeric_defs: Vec<(usize, u32, u32)> = Vec::new();
     let mut named_defs: FxHashMap<String, u32> = FxHashMap::default();

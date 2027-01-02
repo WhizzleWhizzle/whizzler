@@ -187,6 +187,68 @@ pub(super) fn parse_kreg_name(s: &str) -> Option<KReg> {
     KReg::from_enc(n)
 }
 
+/// Expands GAS preprocessor directives (`.macro`/`.endm`/`.purgem`, `.rept`/`.irp`/`.irpc`,
+/// `.if*`, `.equ`/`.set`) inside an x86-64 inline-assembly template using [`wz_asm::macros`].
+/// Fast-paths templates containing no preprocessor directives to avoid unnecessary allocations.
+pub(super) fn expand_inline_asm_macros(template: &str) -> Result<String, CodegenError> {
+    if !template_has_gas_preprocessor(template) {
+        return Ok(template.to_owned());
+    }
+    let mut pp = wz_asm::macros::MacroPreprocessor::new();
+    let out = pp
+        .preprocess(template, wz_asm::lexer::CommentStyle::HashAnywhere)
+        .map_err(|e| CodegenError::new(format!("wz-x86_64: inline asm macro expansion failed: {e}")))?;
+    Ok(out.lines.join("\n"))
+}
+
+fn template_has_gas_preprocessor(template: &str) -> bool {
+    if !template.contains('.') {
+        return false;
+    }
+    for line in template.split(['\n', ';']) {
+        let trimmed = line.trim_start();
+        if !trimmed.starts_with('.') {
+            continue;
+        }
+        let end = trimmed
+            .find(|c: char| c.is_ascii_whitespace())
+            .unwrap_or(trimmed.len());
+        let head = &trimmed[..end];
+        if head.eq_ignore_ascii_case(".macro")
+            || head.eq_ignore_ascii_case(".endm")
+            || head.eq_ignore_ascii_case(".purgem")
+            || head.eq_ignore_ascii_case(".rept")
+            || head.eq_ignore_ascii_case(".irp")
+            || head.eq_ignore_ascii_case(".irpc")
+            || head.eq_ignore_ascii_case(".endr")
+            || head.eq_ignore_ascii_case(".if")
+            || head.eq_ignore_ascii_case(".ifeq")
+            || head.eq_ignore_ascii_case(".ifne")
+            || head.eq_ignore_ascii_case(".iflt")
+            || head.eq_ignore_ascii_case(".ifle")
+            || head.eq_ignore_ascii_case(".ifgt")
+            || head.eq_ignore_ascii_case(".ifge")
+            || head.eq_ignore_ascii_case(".ifdef")
+            || head.eq_ignore_ascii_case(".ifndef")
+            || head.eq_ignore_ascii_case(".ifb")
+            || head.eq_ignore_ascii_case(".ifnb")
+            || head.eq_ignore_ascii_case(".ifc")
+            || head.eq_ignore_ascii_case(".ifnc")
+            || head.eq_ignore_ascii_case(".else")
+            || head.eq_ignore_ascii_case(".elseif")
+            || head.eq_ignore_ascii_case(".endif")
+            || head.eq_ignore_ascii_case(".equ")
+            || head.eq_ignore_ascii_case(".set")
+            || head.eq_ignore_ascii_case(".equiv")
+            || head.eq_ignore_ascii_case(".altmacro")
+            || head.eq_ignore_ascii_case(".noaltmacro")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Scans `template` (outside `${...}` placeholders) for literal `k0..k7` mask
 /// register references so `kreg` / `kreg0` operand selection never collides with them.
 pub(super) fn template_literal_kregs(template: &str) -> u8 {
@@ -1037,6 +1099,162 @@ mod tests {
         }
         let bytes = compile_x86(feat, &m).expect("kreg inline asm should compile");
         assert!(!bytes.is_empty());
+    }
+
+    #[test]
+    fn pulp_global_asm_avx_and_avx512_forms_compile() {
+        let mut m = Module::new(TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap());
+        m.global_asm.push(
+            r#"
+.globl pulp_probe
+pulp_probe:
+    vmovss xmm0, [rax + 0]
+    vmovss [rax + 0 + 8], xmm0
+    vmovsd xmm0, [rax + 0]
+    vmovsd [rax + 0 + 8], xmm0
+    vpinsrd xmm0, xmm0, [rax + 0 + 8], 0x2
+    vpinsrq xmm0, xmm0, [rax + 0 + 8], 0x1
+    vinsertf128 ymm0, ymm0, [rax + 0 + 16], 0x1
+    vextractf128 [rax + 0 + 16], ymm0, 0x1
+    vinsertf64x2 ymm0, ymm0, [rax + 0 + 16], 0x1
+    vinsertf64x2 zmm0, zmm0, [rax + 0 + 16], 0x1
+    vinsertf64x4 zmm0, zmm0, [rax + 0 + 32], 0x1
+    vextractf64x2 [rax + 0 + 16], ymm0, 0x1
+    vextractf64x2 [rax + 0 + 16], zmm0, 0x1
+    vextractf64x4 [rax + 0 + 32], zmm0, 0x1
+    vpslldq xmm0, xmm0, 4
+    vpsrldq xmm0, xmm0, 4
+    vmovups zmm0, [rax]
+    ret
+"#
+            .to_owned(),
+        );
+        let mut next_sym = 0u32;
+        let out = crate::global_asm::compile_global_asm(&m, &[], &[], &mut next_sym)
+            .expect("pulp global_asm AVX/AVX-512 sequence should assemble");
+        assert_eq!(out.functions.len(), 1);
+        assert!(out.functions[0].bytes.len() > 64);
+    }
+
+    #[test]
+    fn inline_asm_gas_macros_and_avx512_sha256_compile() {
+        let feat = X86_64Features {
+            avx: true,
+            avx2: true,
+            avx512f: true,
+            avx512bw: true,
+            avx512vl: true,
+            ..X86_64Features::default()
+        };
+
+        let mut m = Module::new(TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap());
+        let fid = m.define_function(
+            "sha256_macro_probe",
+            Signature::new(
+                vec![TypeId::I64, TypeId::I64, TypeId::I64],
+                vec![],
+                CallingConv::SysV64,
+            ),
+            None,
+        );
+        {
+            let f = m.defined_func_mut(fid).unwrap();
+            let bb = f.create_block();
+            let mut fb = FunctionBuilder::new(f);
+            fb.switch_to_block(bb);
+            let state = fb.param(0);
+            let k_ptr = fb.param(1);
+            let mask_ptr = fb.param(2);
+            let template = r#"
+.macro LOAD_ROW dst, offset
+    mov rax, qword ptr [r8 + \offset]
+    vmovdqu32 \dst, zmmword ptr [rax]
+    add rax, 64
+    mov qword ptr [r8 + \offset], rax
+.endm
+.macro PAIR_DWORDS lo, hi
+    vpunpckldq zmm0, \lo, \hi
+    vpunpckhdq \hi, \lo, \hi
+    vmovdqa32 \lo, zmm0
+.endm
+.macro ROUNDS4 abef, cdgh, sched, offset
+    vpaddd xmm0, \sched, xmmword ptr [${1} + \offset]
+    sha256rnds2 \cdgh, \abef, xmm0
+    vpshufd xmm0, xmm0, 14
+    sha256rnds2 \abef, \cdgh, xmm0
+.endm
+    mov r8, ${0}
+    mov r9, ${1}
+    LOAD_ROW zmm16, 0
+    LOAD_ROW zmm17, 8
+    PAIR_DWORDS zmm16, zmm17
+    vpunpcklqdq zmm0, zmm16, zmm17
+    vpunpckhqdq zmm1, zmm16, zmm17
+    vshufi32x4 zmm2, zmm0, zmm1, 0x44
+    vmovdqu8 ymm15, ymmword ptr [${2}]
+    vshufi32x4 zmm15, zmm15, zmm15, 0x44
+    vpshufb zmm16, zmm16, zmm15
+    vpaddd zmm8, zmm8, dword ptr [r9]{1to16}
+    vprord zmm9, zmm4, 6
+    vpsrld zmm14, zmm16, 10
+    vpternlogd zmm9, zmm10, zmm14, 0x96
+    vmovdqu32 zmm0, zmmword ptr [${0}]
+    vmovdqu32 zmmword ptr [${0} + 64], zmm1
+    ROUNDS4 xmm1, xmm2, xmm5, 0
+    sha256msg1 xmm5, xmm6
+    sha256msg2 xmm5, xmm8
+    vzeroupper
+.purgem LOAD_ROW
+.purgem PAIR_DWORDS
+.purgem ROUNDS4
+"#;
+            let _ = fb
+                .inline_asm(
+                    AsmData {
+                        template: template.into(),
+                        operands: vec![
+                            AsmOperandKind::In {
+                                constraint: "reg".into(),
+                                value: state,
+                            },
+                            AsmOperandKind::In {
+                                constraint: "reg".into(),
+                                value: k_ptr,
+                            },
+                            AsmOperandKind::In {
+                                constraint: "reg".into(),
+                                value: mask_ptr,
+                            },
+                        ],
+                        clobbers: vec![
+                            "rax".into(),
+                            "r8".into(),
+                            "r9".into(),
+                            "xmm0".into(),
+                            "xmm1".into(),
+                            "xmm2".into(),
+                            "xmm4".into(),
+                            "xmm5".into(),
+                            "xmm6".into(),
+                            "xmm8".into(),
+                            "xmm9".into(),
+                            "xmm10".into(),
+                            "xmm14".into(),
+                            "xmm15".into(),
+                            "xmm16".into(),
+                            "xmm17".into(),
+                        ],
+                        options: AsmOptions {
+                            nostack: true,
+                            ..AsmOptions::default()
+                        },
+                    },
+                    TypeId::VOID,
+                );
+            fb.ret(&[]);
+        }
+        let bytes = compile_x86(feat, &m).expect("macro + AVX-512 + SHA-NI inline asm should compile");
+        assert!(bytes.len() > 64);
     }
 }
 

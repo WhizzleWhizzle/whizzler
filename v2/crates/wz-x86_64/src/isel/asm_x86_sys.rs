@@ -240,7 +240,7 @@ pub(super) fn collect_sys_literal_fixed_regs(
             for &g in &usage.gprs {
                 out_gprs.insert(preg_gpr(g));
             }
-            *out_vec_banks |= u32::from(usage.vec_banks);
+            *out_vec_banks |= usage.vec_banks;
             if usage.uses_wide_avx {
                 *uses_wide_avx = true;
             }
@@ -249,7 +249,7 @@ pub(super) fn collect_sys_literal_fixed_regs(
             for &g in &def.usage.gprs {
                 out_gprs.insert(preg_gpr(g));
             }
-            *out_vec_banks |= u32::from(def.usage.vec_banks);
+            *out_vec_banks |= def.usage.vec_banks;
             if def.usage.uses_wide_avx {
                 *uses_wide_avx = true;
             }
@@ -702,10 +702,18 @@ pub(super) fn try_parse_table_fallback(
 
 fn has_template_placeholder(tok: &str) -> bool {
     let bytes = tok.as_bytes();
-    for i in 0..bytes.len().saturating_sub(1) {
+    let mut i = 0usize;
+    while i + 1 < bytes.len() {
         if bytes[i] == b'{' && bytes[i + 1].is_ascii_digit() {
-            return true;
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j < bytes.len() && (bytes[j] == b'}' || bytes[j] == b':') {
+                return true;
+            }
         }
+        i += 1;
     }
     false
 }

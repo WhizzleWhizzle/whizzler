@@ -109,6 +109,55 @@ def build_forms() -> List[X86Form]:
             # Store supports {k1} only (no {z})
             F.append(evex(mnem, pp, ll, w, "M0F", st, ("Reg",), [op(mk, "Rm"), op(vr, "Reg")], tup=tup, flags=EVEX_ALLOW_MASK))
 
+    # EVEX scalar moves (vmovss / vmovsd)
+    F.append(evex("vmovss", 2, 3, 0, "M0F", 0x10, ("Reg",), [op("Xmm", "Reg"), op("M32", "Rm")], tup="Tuple1Scalar4", flags=EVEX_MASK_Z))
+    F.append(evex("vmovss", 2, 3, 0, "M0F", 0x11, ("Reg",), [op("M32", "Rm"), op("Xmm", "Reg")], tup="Tuple1Scalar4", flags=EVEX_ALLOW_MASK))
+    F.append(evex("vmovss", 2, 3, 0, "M0F", 0x10, ("Reg",), [op("Xmm", "Reg"), op("Xmm", "Vvvv"), op("Xmm", "Rm")], tup="Tuple1Scalar4", flags=EVEX_MASK_Z))
+    F.append(evex("vmovsd", 3, 3, 1, "M0F", 0x10, ("Reg",), [op("Xmm", "Reg"), op("M64", "Rm")], tup="Tuple1Scalar8", flags=EVEX_MASK_Z))
+    F.append(evex("vmovsd", 3, 3, 1, "M0F", 0x11, ("Reg",), [op("M64", "Rm"), op("Xmm", "Reg")], tup="Tuple1Scalar8", flags=EVEX_ALLOW_MASK))
+    F.append(evex("vmovsd", 3, 3, 1, "M0F", 0x10, ("Reg",), [op("Xmm", "Reg"), op("Xmm", "Vvvv"), op("Xmm", "Rm")], tup="Tuple1Scalar8", flags=EVEX_MASK_Z))
+
+    # EVEX element inserts (vpinsrb / vpinsrw / vpinsrd / vpinsrq, no masking)
+    F.append(evex("vpinsrb", 1, 0, 0, "M0F3A", 0x20, ("Reg",), [op("Xmm", "Reg"), op("Xmm", "Vvvv"), op("R32", "Rm"), op("Imm8", "Imm8")], tup="Tuple1Scalar1", flags=0, disp_imm="Imm8"))
+    F.append(evex("vpinsrb", 1, 0, 0, "M0F3A", 0x20, ("Reg",), [op("Xmm", "Reg"), op("Xmm", "Vvvv"), op("M8", "Rm"), op("Imm8", "Imm8")], tup="Tuple1Scalar1", flags=0, disp_imm="Imm8"))
+    F.append(evex("vpinsrw", 1, 0, 0, "M0F", 0xC4, ("Reg",), [op("Xmm", "Reg"), op("Xmm", "Vvvv"), op("R32", "Rm"), op("Imm8", "Imm8")], tup="Tuple1Scalar2", flags=0, disp_imm="Imm8"))
+    F.append(evex("vpinsrw", 1, 0, 0, "M0F", 0xC4, ("Reg",), [op("Xmm", "Reg"), op("Xmm", "Vvvv"), op("M16", "Rm"), op("Imm8", "Imm8")], tup="Tuple1Scalar2", flags=0, disp_imm="Imm8"))
+    F.append(evex("vpinsrd", 1, 0, 0, "M0F3A", 0x22, ("Reg",), [op("Xmm", "Reg"), op("Xmm", "Vvvv"), op("Rm32", "Rm"), op("Imm8", "Imm8")], tup="Tuple1Scalar4", flags=0, disp_imm="Imm8"))
+    F.append(evex("vpinsrq", 1, 0, 1, "M0F3A", 0x22, ("Reg",), [op("Xmm", "Reg"), op("Xmm", "Vvvv"), op("Rm64", "Rm"), op("Imm8", "Imm8")], tup="Tuple1Scalar8", flags=0, disp_imm="Imm8"))
+
+    # EVEX sub-vector lane inserts & extracts (128-bit in 256/512 and 256-bit in 512)
+    for mnem, w, opc, tup in [
+        ("vinsertf32x4", 0, 0x18, "Tuple4_4"), ("vinsertf64x2", 1, 0x18, "Tuple2_8"),
+        ("vinserti32x4", 0, 0x38, "Tuple4_4"), ("vinserti64x2", 1, 0x38, "Tuple2_8"),
+    ]:
+        for ll, vr in [(1, "Ymm"), (2, "Zmm")]:
+            F.append(evex(mnem, 1, ll, w, "M0F3A", opc, ("Reg",), [op(vr, "Reg"), op(vr, "Vvvv"), op("XmmM128", "Rm"), op("Imm8", "Imm8")], tup=tup, flags=EVEX_MASK_Z, disp_imm="Imm8"))
+    for mnem, w, opc, tup in [
+        ("vinsertf32x8", 0, 0x1A, "Tuple8_4"), ("vinsertf64x4", 1, 0x1A, "Tuple4_8"),
+        ("vinserti32x8", 0, 0x3A, "Tuple8_4"), ("vinserti64x4", 1, 0x3A, "Tuple4_8"),
+    ]:
+        F.append(evex(mnem, 1, 2, w, "M0F3A", opc, ("Reg",), [op("Zmm", "Reg"), op("Zmm", "Vvvv"), op("YmmM256", "Rm"), op("Imm8", "Imm8")], tup=tup, flags=EVEX_MASK_Z, disp_imm="Imm8"))
+    for mnem, w, opc, tup in [
+        ("vextractf32x4", 0, 0x19, "Tuple4_4"), ("vextractf64x2", 1, 0x19, "Tuple2_8"),
+        ("vextracti32x4", 0, 0x39, "Tuple4_4"), ("vextracti64x2", 1, 0x39, "Tuple2_8"),
+    ]:
+        for ll, vr in [(1, "Ymm"), (2, "Zmm")]:
+            F.append(evex(mnem, 1, ll, w, "M0F3A", opc, ("Reg",), [op("Xmm", "Rm"), op(vr, "Reg"), op("Imm8", "Imm8")], tup=tup, flags=EVEX_MASK_Z, disp_imm="Imm8"))
+            F.append(evex(mnem, 1, ll, w, "M0F3A", opc, ("Reg",), [op("M128", "Rm"), op(vr, "Reg"), op("Imm8", "Imm8")], tup=tup, flags=EVEX_ALLOW_MASK, disp_imm="Imm8"))
+    for mnem, w, opc, tup in [
+        ("vextractf32x8", 0, 0x1B, "Tuple8_4"), ("vextractf64x4", 1, 0x1B, "Tuple4_8"),
+        ("vextracti32x8", 0, 0x3B, "Tuple8_4"), ("vextracti64x4", 1, 0x3B, "Tuple4_8"),
+    ]:
+        F.append(evex(mnem, 1, 2, w, "M0F3A", opc, ("Reg",), [op("Ymm", "Rm"), op("Zmm", "Reg"), op("Imm8", "Imm8")], tup=tup, flags=EVEX_MASK_Z, disp_imm="Imm8"))
+        F.append(evex(mnem, 1, 2, w, "M0F3A", opc, ("Reg",), [op("M256", "Rm"), op("Zmm", "Reg"), op("Imm8", "Imm8")], tup=tup, flags=EVEX_ALLOW_MASK, disp_imm="Imm8"))
+
+    # EVEX 128-bit lane shuffles (256 & 512)
+    for mnem, w, opc, tup in [
+        ("vshuff32x4", 0, 0x23, "Full4"), ("vshuff64x2", 1, 0x23, "Full8"),
+        ("vshufi32x4", 0, 0x43, "Full4"), ("vshufi64x2", 1, 0x43, "Full8"),
+    ]:
+        _evex_vl(F, mnem, 1, w, "M0F3A", opc, lambda vr, rmb, _: [op(vr, "Reg"), op(vr, "Vvvv"), op(rmb, "Rm"), op("Imm8", "Imm8")], tup, EVEX_MASK_Z_BCST, "Imm8", widths=(1, 2))
+
     # ------------------------------------------------------------------
     # AVX-512F / DQ / VL FP32 & FP64 arithmetic + FMA3 + compare
     # ------------------------------------------------------------------
@@ -182,6 +231,15 @@ def build_forms() -> List[X86Form]:
         ("vpmullq", 1, 1, "M0F38", 0x40, "Full8", EVEX_MASK_Z_BCST),
         ("vpmuldq", 1, 1, "M0F38", 0x28, "Full8", EVEX_MASK_Z_BCST),
         ("vpmuludq", 1, 1, "M0F", 0xF4, "Full8", EVEX_MASK_Z_BCST),
+        ("vpshufb", 1, 0, "M0F38", 0x00, "FullMem", EVEX_MASK_Z),
+        ("vpunpcklbw", 1, 0, "M0F", 0x60, "FullMem", EVEX_MASK_Z),
+        ("vpunpcklwd", 1, 0, "M0F", 0x61, "FullMem", EVEX_MASK_Z),
+        ("vpunpckldq", 1, 0, "M0F", 0x62, "Full4", EVEX_MASK_Z_BCST),
+        ("vpunpcklqdq", 1, 1, "M0F", 0x6C, "Full8", EVEX_MASK_Z_BCST),
+        ("vpunpckhbw", 1, 0, "M0F", 0x68, "FullMem", EVEX_MASK_Z),
+        ("vpunpckhwd", 1, 0, "M0F", 0x69, "FullMem", EVEX_MASK_Z),
+        ("vpunpckhdq", 1, 0, "M0F", 0x6A, "Full4", EVEX_MASK_Z_BCST),
+        ("vpunpckhqdq", 1, 1, "M0F", 0x6D, "Full8", EVEX_MASK_Z_BCST),
         ("vpandd", 1, 0, "M0F", 0xDB, "Full4", EVEX_MASK_Z_BCST),
         ("vpandq", 1, 1, "M0F", 0xDB, "Full8", EVEX_MASK_Z_BCST),
         ("vpandnd", 1, 0, "M0F", 0xDF, "Full4", EVEX_MASK_Z_BCST),
@@ -302,12 +360,28 @@ def build_forms() -> List[X86Form]:
     # 512-bit EVEX vpclmulqdq (W0)
     F.append(evex("vpclmulqdq", 1, 2, 0, "M0F3A", 0x44, ("Reg",), [op("Zmm", "Reg"), op("Zmm", "Vvvv"), op("ZmmM512", "Rm"), op("Imm8", "Imm8")], tup="FullMem", flags=0, disp_imm="Imm8"))
 
-    # EVEX rotates by imm8 (vprold/q, vprord/q)
-    for mnem, w, ext, tup in [("vprold", 0, 1, "Full4"), ("vprolq", 1, 1, "Full8"), ("vprord", 0, 0, "Full4"), ("vprorq", 1, 0, "Full8")]:
+    # EVEX rotates & shifts by imm8 (vprold/q, vprord/q, vpsll*/vpsrl*/vpsra*)
+    for mnem, w, opc, ext, tup, fl in [
+        ("vprold", 0, 0x72, 1, "Full4", EVEX_MASK_Z_BCST),
+        ("vprolq", 1, 0x72, 1, "Full8", EVEX_MASK_Z_BCST),
+        ("vprord", 0, 0x72, 0, "Full4", EVEX_MASK_Z_BCST),
+        ("vprorq", 1, 0x72, 0, "Full8", EVEX_MASK_Z_BCST),
+        ("vpsllw", 0, 0x71, 6, "FullMem", EVEX_MASK_Z),
+        ("vpsrlw", 0, 0x71, 2, "FullMem", EVEX_MASK_Z),
+        ("vpsraw", 0, 0x71, 4, "FullMem", EVEX_MASK_Z),
+        ("vpslld", 0, 0x72, 6, "Full4", EVEX_MASK_Z_BCST),
+        ("vpsrld", 0, 0x72, 2, "Full4", EVEX_MASK_Z_BCST),
+        ("vpsrad", 0, 0x72, 4, "Full4", EVEX_MASK_Z_BCST),
+        ("vpsllq", 1, 0x73, 6, "Full8", EVEX_MASK_Z_BCST),
+        ("vpsrlq", 1, 0x73, 2, "Full8", EVEX_MASK_Z_BCST),
+        ("vpsraq", 1, 0x72, 4, "Full8", EVEX_MASK_Z_BCST),
+        ("vpslldq", 0, 0x73, 7, "FullMem", 0),
+        ("vpsrldq", 0, 0x73, 3, "FullMem", 0),
+    ]:
         for ll in (0, 1, 2):
             vr = ("Xmm", "Ymm", "Zmm")[ll]
-            rmb = ("XmmM128Bcst", "YmmM256Bcst", "ZmmM512Bcst")[ll]
-            F.append(evex(mnem, 1, ll, w, "M0F", 0x72, ("Ext", ext), [op(vr, "Vvvv"), op(rmb, "Rm"), op("Imm8", "Imm8")], tup=tup, flags=EVEX_MASK_Z_BCST, disp_imm="Imm8"))
+            rm_k = (("XmmM128Bcst", "YmmM256Bcst", "ZmmM512Bcst") if (fl & 4) else ("XmmM128", "YmmM256", "ZmmM512"))[ll]
+            F.append(evex(mnem, 1, ll, w, "M0F", opc, ("Ext", ext), [op(vr, "Vvvv"), op(rm_k, "Rm"), op("Imm8", "Imm8")], tup=tup, flags=fl, disp_imm="Imm8"))
 
     # EVEX mask-producing compares & tests & BITALG vpshufbitqmb & VP2INTERSECT
     for mnem, w, opc, tup, bcst in [

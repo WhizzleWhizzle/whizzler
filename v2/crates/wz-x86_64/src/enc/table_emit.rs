@@ -73,8 +73,8 @@ pub enum TableOperand {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct TableRegUsage {
     pub gprs: Vec<Gpr>,
-    /// Bitmask of low-16 vector banks (`xmm/ymm/zmm0..15`) referenced explicitly or implicitly.
-    pub vec_banks: u16,
+    /// Bitmask of vector banks (`xmm/ymm/zmm0..31`) referenced explicitly or implicitly.
+    pub vec_banks: u32,
     /// `true` whenever a `ymm`/`zmm` operand or 256/512-bit VEX/EVEX form is emitted.
     pub uses_wide_avx: bool,
     /// `true` whenever any opmask register `k0..k7` or EVEX `{k1..k7}` mask is used.
@@ -297,8 +297,8 @@ fn collect_form_reg_usage(
         match op {
             TableOperand::Gpr(g, _) => u.push_gpr(g),
             TableOperand::Vec(v, w) => {
-                if v.enc() < 16 {
-                    u.vec_banks |= 1u16 << v.enc();
+                if v.enc() < 32 {
+                    u.vec_banks |= 1u32 << v.enc();
                 }
                 if w != VecWidth::V128 {
                     u.uses_wide_avx = true;
@@ -376,7 +376,7 @@ fn collect_form_reg_usage(
             u.push_gpr(Gpr::Rdx);
         }
         "sha256rnds2" | "pblendvb" | "blendvps" | "blendvpd" => {
-            u.vec_banks |= 1u16 << 0;
+            u.vec_banks |= 1u32 << 0;
         }
         "vzeroall" => {
             u.vec_banks = 0xFFFF;

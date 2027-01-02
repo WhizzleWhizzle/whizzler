@@ -185,6 +185,14 @@ def build_forms() -> List[X86Form]:
     ]:
         F.append(legacy(mnem, "M0F", opc, ("Reg",), [op(dstk, "Reg"), op(srck, "Rm")], prefix=pref))
 
+    # SSE4.1 element inserts (legacy xmm, r32/r64/m, imm8)
+    F.append(legacy("pinsrb", "M0F3A", 0x20, ("Reg",), [op("Xmm", "Reg"), op("R32", "Rm"), op("Imm8", "Imm8")], prefix="Legacy66", disp_imm="Imm8"))
+    F.append(legacy("pinsrb", "M0F3A", 0x20, ("Reg",), [op("Xmm", "Reg"), op("M8", "Rm"), op("Imm8", "Imm8")], prefix="Legacy66", disp_imm="Imm8"))
+    F.append(legacy("pinsrw", "M0F", 0xC4, ("Reg",), [op("Xmm", "Reg"), op("R32", "Rm"), op("Imm8", "Imm8")], prefix="Legacy66", disp_imm="Imm8"))
+    F.append(legacy("pinsrw", "M0F", 0xC4, ("Reg",), [op("Xmm", "Reg"), op("M16", "Rm"), op("Imm8", "Imm8")], prefix="Legacy66", disp_imm="Imm8"))
+    F.append(legacy("pinsrd", "M0F3A", 0x22, ("Reg",), [op("Xmm", "Reg"), op("Rm32", "Rm"), op("Imm8", "Imm8")], prefix="Legacy66", disp_imm="Imm8"))
+    F.append(legacy("pinsrq", "M0F3A", 0x22, ("Reg",), [op("Xmm", "Reg"), op("Rm64", "Rm"), op("Imm8", "Imm8")], prefix="Legacy66RexW", disp_imm="Imm8"))
+
     # ------------------------------------------------------------------
     # AVX / AVX2 (VEX 128-bit & 256-bit)
     # ------------------------------------------------------------------
@@ -192,6 +200,22 @@ def build_forms() -> List[X86Form]:
     F.append(vex("vzeroall", 0, 1, 0, "M0F", 0x77, ("None",), []))
     F.append(vex("vldmxcsr", 0, 0, 0, "M0F", 0xAE, ("Ext", 2), [op("M32", "Rm")]))
     F.append(vex("vstmxcsr", 0, 0, 0, "M0F", 0xAE, ("Ext", 3), [op("M32", "Rm")]))
+
+    # VEX scalar moves (vmovss / vmovsd: load, store, and 3-op reg merge)
+    F.append(vex("vmovss", 2, 0, 0, "M0F", 0x10, ("Reg",), [op("Xmm", "Reg"), op("M32", "Rm")]))
+    F.append(vex("vmovss", 2, 0, 0, "M0F", 0x11, ("Reg",), [op("M32", "Rm"), op("Xmm", "Reg")]))
+    F.append(vex("vmovss", 2, 0, 0, "M0F", 0x10, ("Reg",), [op("Xmm", "Reg"), op("Xmm", "Vvvv"), op("Xmm", "Rm")]))
+    F.append(vex("vmovsd", 3, 0, 0, "M0F", 0x10, ("Reg",), [op("Xmm", "Reg"), op("M64", "Rm")]))
+    F.append(vex("vmovsd", 3, 0, 0, "M0F", 0x11, ("Reg",), [op("M64", "Rm"), op("Xmm", "Reg")]))
+    F.append(vex("vmovsd", 3, 0, 0, "M0F", 0x10, ("Reg",), [op("Xmm", "Reg"), op("Xmm", "Vvvv"), op("Xmm", "Rm")]))
+
+    # VEX element inserts (vpinsrb / vpinsrw / vpinsrd / vpinsrq)
+    F.append(vex("vpinsrb", 1, 0, 0, "M0F3A", 0x20, ("Reg",), [op("Xmm", "Reg"), op("Xmm", "Vvvv"), op("R32", "Rm"), op("Imm8", "Imm8")], disp_imm="Imm8"))
+    F.append(vex("vpinsrb", 1, 0, 0, "M0F3A", 0x20, ("Reg",), [op("Xmm", "Reg"), op("Xmm", "Vvvv"), op("M8", "Rm"), op("Imm8", "Imm8")], disp_imm="Imm8"))
+    F.append(vex("vpinsrw", 1, 0, 0, "M0F", 0xC4, ("Reg",), [op("Xmm", "Reg"), op("Xmm", "Vvvv"), op("R32", "Rm"), op("Imm8", "Imm8")], disp_imm="Imm8"))
+    F.append(vex("vpinsrw", 1, 0, 0, "M0F", 0xC4, ("Reg",), [op("Xmm", "Reg"), op("Xmm", "Vvvv"), op("M16", "Rm"), op("Imm8", "Imm8")], disp_imm="Imm8"))
+    F.append(vex("vpinsrd", 1, 0, 0, "M0F3A", 0x22, ("Reg",), [op("Xmm", "Reg"), op("Xmm", "Vvvv"), op("Rm32", "Rm"), op("Imm8", "Imm8")], disp_imm="Imm8"))
+    F.append(vex("vpinsrq", 1, 0, 1, "M0F3A", 0x22, ("Reg",), [op("Xmm", "Reg"), op("Xmm", "Vvvv"), op("Rm64", "Rm"), op("Imm8", "Imm8")], disp_imm="Imm8"))
 
     # VEX moves (128 & 256)
     for mnem, pp, ld, st in [
