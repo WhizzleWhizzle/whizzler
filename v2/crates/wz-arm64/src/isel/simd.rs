@@ -1805,13 +1805,12 @@ impl Lower<'_> {
             }
             let ras = self.regs(a)?;
             let rbs = self.regs(b)?;
-            let mask_val = u64::from(esize - 1);
-            let mask_v = self.vconst(vec_splat_const_bytes(lane, mask_val).unwrap());
-            let width_v = self.vconst(vec_splat_const_bytes(lane, u64::from(esize)).unwrap());
+            // NEON `ushl` reads each lane's signed low byte; `(-k) & (esize - 1)` avoids `width_v`.
+            let mask_v = self.vconst([esize - 1; 16]);
             let mut out = Vec::with_capacity(chunks);
             for c in 0..chunks {
                 let k = self.vbin(VecBinOp::And, VArr::B16, rbs[c], mask_v);
-                let inv = self.vbin(VecBinOp::Sub, arr, width_v, k);
+                let inv = self.vun(VecUnOp::Neg, arr, k);
                 let inv = self.vbin(VecBinOp::And, VArr::B16, inv, mask_v);
                 let (lsh, rsh) = if op == Opcode::Rotl { (k, inv) } else { (inv, k) };
                 let neg_r = self.vun(VecUnOp::Neg, arr, rsh);
