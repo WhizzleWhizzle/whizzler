@@ -6,8 +6,10 @@ use std::path::{Path, PathBuf};
 use wz_runtime::conductor::env_registry::default_on_flag_is_on;
 use whizzler_depot::HexKey;
 
+use crate::envplan::child::ConductorEnv;
 use crate::envplan::names;
 use crate::rustcwrap::depinfo::{add_env_deps, unremap_workspace};
+use crate::rustcwrap::invocation::RustcLine;
 use crate::rustcwrap::wzid::{read_wzid, write_wzid, wzid_path, WzidStamp};
 use crate::rustcwrap::UnitJob;
 use crate::seams::{ClockLog, ClockRow, UnitFacts};
@@ -61,13 +63,50 @@ pub fn record_ids(outputs: &[(PathBuf, HexKey)], unit: Option<&HexKey>, complete
     }
 }
 
+fn path_in_out_dir(raw: &Path, cwd: &Path, out_dir_abs: &Path) -> bool {
+    let abs = if raw.is_absolute() { raw.to_path_buf() } else { cwd.join(raw) };
+    if abs.starts_with(out_dir_abs) {
+        return true;
+    }
+    let Ok(canon_out) = std::fs::canonicalize(out_dir_abs) else {
+        return false;
+    };
+    if let Ok(canon_abs) = std::fs::canonicalize(&abs) {
+        return canon_abs.starts_with(&canon_out);
+    }
+    abs.parent()
+        .and_then(|p| std::fs::canonicalize(p).ok())
+        .is_some_and(|p| p.starts_with(&canon_out))
+}
+
+/// True when `OUT_DIR` is set and `line`'s `--out-dir`, input source, or any listed
+/// output lives inside `OUT_DIR` (a `build.rs` `$RUSTC` probe rather than a Cargo unit).
+pub(super) fn targets_build_script_out_dir(
+    line: &RustcLine,
+    env: &ConductorEnv,
+    cwd: &Path,
+    outputs: &[PathBuf],
+) -> bool {
+    let Some(out_dir) = env.present_value(names::OUT_DIR).map(PathBuf::from) else {
+        return false;
+    };
+    let out_dir_abs = if out_dir.is_absolute() { out_dir } else { cwd.join(out_dir) };
+    let in_out = |p: &Path| path_in_out_dir(p, cwd, &out_dir_abs);
+    line.out_dir.as_deref().is_some_and(in_out)
+        || line.input.as_deref().map(Path::new).is_some_and(in_out)
+        || outputs.iter().any(|p| in_out(p))
+}
+
 /// Returns `true` when post-unit mutations require synchronous depot shelving before
 /// returning to Cargo:
 /// - `build_script_*` units (`shim_build_script` immediately renames `<exe>` to `.wz-inner`)
 /// - units emitting macOS frozen-exec artifacts (`.dylib` / `build-script-*` / `build_script_*`,
-///   which the depot hard-links and `chmod 0o555`s in place).
+///   which the depot hard-links and `chmod 0o555`s in place)
+/// - `build.rs` probes writing inside `OUT_DIR` (which `build.rs` may `remove_dir_all`
+///   immediately after `rustc` exits, racing with background `ShelfWorker` `.wzid` writes).
 pub fn requires_sync_shelve(job: &UnitJob<'_>, outputs: &[PathBuf]) -> bool {
     job.line.is_setup_script()
+        || targets_build_script_out_dir(job.line, job.base_env, &job.cwd, outputs)
         || outputs
             .iter()
             .any(|p| whizzler_depot::frozen_exec_leaf(p.file_name().unwrap_or_default()))
@@ -604,5 +643,50 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn requires_sync_shelve_guards_build_script_out_dir_probes_only() {
+        let env = ConductorEnv::seeded_with([
+            ("__WHIZZLER_GEN_ENGINE".into(), "whizzler-v2:ab".into()),
+            (names::TC_HOST.into(), "aarch64-apple-darwin".into()),
+            (names::CARGO_PKG_NAME.into(), "proc-macro2".into()),
+            (names::OUT_DIR.into(), "/t/debug/build/proc-macro2/f8b51deb65e502e8/out".into()),
+        ]);
+        let handoff = read_handoff(&env).unwrap();
+        let make_job = |line: &'static RustcLine| UnitJob {
+            handoff: &handoff,
+            line,
+            programs: &[],
+            cwd: PathBuf::from("/w/pkg"),
+            base_env: &env,
+            dress: UnitDress::default(),
+            relocation: UnitRelocation::default(),
+            krate: "proc_macro2".into(),
+            engine: "llvm".into(),
+            rustc_id: "r1".into(),
+            target: "aarch64-apple-darwin".into(),
+            plugin_unit: false,
+        };
+        let probe_line = Box::leak(Box::new(
+            read_rustc_line(
+                "--crate-name proc_macro2 --crate-type lib --emit=dep-info,link --out-dir /t/debug/build/proc-macro2/f8b51deb65e502e8/out/probe src/probe/span.rs"
+                    .split_whitespace()
+                    .map(str::to_string)
+                    .collect(),
+            )
+            .unwrap(),
+        ));
+        let cargo_unit_line = Box::leak(Box::new(
+            read_rustc_line(
+                "--crate-name proc_macro2 --crate-type lib --emit=dep-info,metadata,link --out-dir /t/debug/build/proc-macro2/0fbf24f4b94e6d27/out src/lib.rs"
+                    .split_whitespace()
+                    .map(str::to_string)
+                    .collect(),
+            )
+            .unwrap(),
+        ));
+        assert!(requires_sync_shelve(&make_job(probe_line), &[]));
+        assert!(!requires_sync_shelve(&make_job(cargo_unit_line), &[]));
     }
 }

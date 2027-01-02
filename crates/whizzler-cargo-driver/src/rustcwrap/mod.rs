@@ -131,7 +131,7 @@ pub fn run(args: Vec<OsString>) -> RunCode {
     if line.asks_only() {
         return answer_probe(&split, &line, &env);
     }
-    if !line.emits_link() && line.depinfo_path().is_none() {
+    if !line.emits_link() {
         let cwd = std::env::current_dir().unwrap_or_default();
         if is_build_script_metadata_probe(&line, &env, &cwd) {
             return RunCode(run_verbatim(&split.programs, &split.rest));
@@ -141,26 +141,17 @@ pub fn run(args: Vec<OsString>) -> RunCode {
 }
 
 /// True when `line` is a metadata-only / check-only `build.rs` `$RUSTC` probe (no `link`
-/// emit, no `dep-info` emit, and either lacking `CARGO_PKG_NAME` or reading/writing inside
-/// `OUT_DIR`), so stock `rustc` runs directly without opening the depot, gathering
-/// relocation roots, injecting `-Zthreads`/remap flags, or acquiring a CPU seat.
+/// emit, and either lacking `CARGO_PKG_NAME` without `dep-info` or reading/writing inside
+/// `OUT_DIR`, including `proc-macro2`'s `--emit=dep-info,metadata --out-dir $OUT_DIR/probe`),
+/// so stock `rustc` runs directly without depot shelving or background `.wzid` writes.
 fn is_build_script_metadata_probe(line: &RustcLine, env: &ConductorEnv, cwd: &Path) -> bool {
-    if line.emits_link() || line.depinfo_path().is_some() {
+    if line.emits_link() {
         return false;
     }
     if env.present_value(names::CARGO_PKG_NAME).is_none() {
-        return true;
+        return line.depinfo_path().is_none();
     }
-    let Some(out_dir) = env.present_value(names::OUT_DIR).map(PathBuf::from) else {
-        return false;
-    };
-    let out_dir_abs = if out_dir.is_absolute() { out_dir } else { cwd.join(out_dir) };
-    let in_out_dir = |raw: &Path| {
-        let abs = if raw.is_absolute() { raw.to_path_buf() } else { cwd.join(raw) };
-        abs.starts_with(&out_dir_abs)
-    };
-    line.out_dir.as_deref().is_some_and(in_out_dir)
-        || line.input.as_deref().map(Path::new).is_some_and(in_out_dir)
+    postunit::targets_build_script_out_dir(line, env, cwd, &[])
 }
 
 /// Cargo put a user workspace wrapper first (`<wrapper> <rustc> args…`): run it as the
@@ -1720,7 +1711,17 @@ mod tests {
             cwd,
         ));
         assert!(is_build_script_metadata_probe(
+            &parse("--crate-name proc_macro2 --crate-type lib --emit=dep-info,metadata --out-dir /t/build/anyhow-1/out/probe src/probe/span.rs"),
+            &with_pkg,
+            cwd,
+        ));
+        assert!(is_build_script_metadata_probe(
             &parse("--crate-name probe --crate-type lib --emit=metadata probe.rs"),
+            &pkgless,
+            cwd,
+        ));
+        assert!(!is_build_script_metadata_probe(
+            &parse("--crate-name probe --crate-type lib --emit=dep-info,metadata --out-dir /t/deps probe.rs"),
             &pkgless,
             cwd,
         ));
