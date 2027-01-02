@@ -1,0 +1,69 @@
+claim_folder,rival_tool,rival_ref,workload,scenario,metric_kind,unit,cargo_val,rival_val,whizzler_val,whizzler_vs_rival_x,whizzler_vs_cargo_x,trials,wins_vs_rival,validated_checks,llvm_fallbacks,status,host,rustc,commit,measured_at
+rustc-brr,rustc-brr,269823b4,ripgrep 16.0.0,clean,build_time,s,4.214,3.215,2.912,1.10,1.45,6,4/6,90,0,verified,"Linux ARM64 VM (8 vCPU, internal)",1.101.0,1a4a600c,2027-01-02
+rustc-brr,rustc-brr,269823b4,ripgrep 16.0.0,library_first,build_time,s,1.307,0.416,0.227,1.83,5.75,6,6/6,90,0,verified,"Linux ARM64 VM (8 vCPU, internal)",1.101.0,1a4a600c,2027-01-02
+rustc-brr,rustc-brr,269823b4,ripgrep 16.0.0,library_body,build_time,s,1.106,0.249,0.183,1.36,6.04,6,5/6,90,0,verified,"Linux ARM64 VM (8 vCPU, internal)",1.101.0,1a4a600c,2027-01-02
+rustc-brr,rustc-brr,269823b4,ripgrep 16.0.0,library_lines,build_time,s,1.058,0.360,0.194,1.86,5.46,6,6/6,90,0,verified,"Linux ARM64 VM (8 vCPU, internal)",1.101.0,1a4a600c,2027-01-02
+rustc-brr,rustc-brr,269823b4,ripgrep 16.0.0,executable_body,build_time,s,0.883,0.345,0.195,1.78,4.54,6,6/6,90,0,verified,"Linux ARM64 VM (8 vCPU, internal)",1.101.0,1a4a600c,2027-01-02
+rustc-brr,rustc-brr,269823b4,ripgrep 16.0.0,exe_only:clean,build_time,s,4.465,2.090,2.564,0.81,1.74,6,0/6,36,0,verified,"Linux ARM64 VM (8 vCPU, internal)",1.101.0,1a4a600c,2027-01-02
+rustc-brr,rustc-brr,269823b4,ripgrep 16.0.0,exe_only:executable_first,build_time,s,0.936,0.394,0.152,2.60,6.16,6,6/6,36,0,verified,"Linux ARM64 VM (8 vCPU, internal)",1.101.0,1a4a600c,2027-01-02
+rustc-brr,rustc-brr,269823b4,ripgrep 16.0.0,clean,build_time,s,3.848,2.209,2.311,0.96,1.67,6,3/6,90,0,verified,"Linux ARM64 VM (8 vCPU, ext disk)",1.101.0,1a4a600c,2027-01-02
+rustc-brr,rustc-brr,269823b4,ripgrep 16.0.0,library_first,build_time,s,1.051,0.359,0.179,2.00,5.86,6,6/6,90,0,verified,"Linux ARM64 VM (8 vCPU, ext disk)",1.101.0,1a4a600c,2027-01-02
+rustc-brr,rustc-brr,269823b4,ripgrep 16.0.0,library_body,build_time,s,0.924,0.210,0.164,1.28,5.62,6,5/6,90,0,verified,"Linux ARM64 VM (8 vCPU, ext disk)",1.101.0,1a4a600c,2027-01-02
+rustc-brr,rustc-brr,269823b4,ripgrep 16.0.0,library_lines,build_time,s,1.011,0.352,0.172,2.04,5.86,6,6/6,90,0,verified,"Linux ARM64 VM (8 vCPU, ext disk)",1.101.0,1a4a600c,2027-01-02
+rustc-brr,rustc-brr,269823b4,ripgrep 16.0.0,executable_body,build_time,s,0.881,0.306,0.180,1.70,4.90,6,6/6,90,0,verified,"Linux ARM64 VM (8 vCPU, ext disk)",1.101.0,1a4a600c,2027-01-02
+rustc-brr,rustc-brr,269823b4,ripgrep 16.0.0,exe_only:clean,build_time,s,4.097,3.068,2.828,1.08,1.45,6,3/6,36,0,verified,"Linux ARM64 VM (8 vCPU, ext disk)",1.101.0,1a4a600c,2027-01-02
+rustc-brr,rustc-brr,269823b4,ripgrep 16.0.0,exe_only:executable_first,build_time,s,1.032,0.423,0.180,2.35,5.72,6,6/6,36,0,verified,"Linux ARM64 VM (8 vCPU, ext disk)",1.101.0,1a4a600c,2027-01-02
+rustc-brr,cargo (BRR suite),269823b4,ripgrep 16.0.0,clean,build_time,s,4.714,,2.027,2.33,2.33,6,6/6,60,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,1a4a600c,2027-01-02
+rustc-brr,cargo (BRR suite),269823b4,ripgrep 16.0.0,library_first,build_time,s,0.904,,0.179,5.06,5.06,6,6/6,60,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,1a4a600c,2027-01-02
+rustc-brr,cargo (BRR suite),269823b4,ripgrep 16.0.0,library_body,build_time,s,0.716,,0.176,4.08,4.08,6,6/6,60,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,1a4a600c,2027-01-02
+rustc-brr,cargo (BRR suite),269823b4,ripgrep 16.0.0,library_lines,build_time,s,0.843,,0.172,4.90,4.90,6,6/6,60,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,1a4a600c,2027-01-02
+rustc-brr,cargo (BRR suite),269823b4,ripgrep 16.0.0,executable_body,build_time,s,0.512,,0.175,2.93,2.93,6,6/6,60,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,1a4a600c,2027-01-02
+rustc-brr,rustc-brr,269823b4,ripgrep 16.0.0,cold_debug_8jobs,build_time,s,,1.790,2.305,0.78,,6,0/6,12,0,verified,Linux ARM64 VM (8 vCPU),1.101.0,17ee9d35,2027-01-01
+huacnlee-cargo,huacnlee/cargo,v0.103.0-6,nsh-core (archive),cold,build_time,s,,16.211,13.754,1.18,,5,5/5,10,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,main,2027-01-01
+huacnlee-cargo,huacnlee/cargo,v0.103.0-6,nsh-core (archive),noop,build_time,s,,0.235,0.041,5.78,,5,5/5,10,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,main,2027-01-01
+huacnlee-cargo,huacnlee/cargo,v0.103.0-6,nsh-core (archive),edit1,build_time,s,,2.965,1.318,2.25,,5,5/5,10,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,main,2027-01-01
+huacnlee-cargo,huacnlee/cargo,v0.103.0-6,nsh-core (archive),edit2,build_time,s,,2.951,1.118,2.64,,5,5/5,10,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,main,2027-01-01
+huacnlee-cargo,huacnlee/cargo,v0.103.0-6,nsh-core (archive),edit3,build_time,s,,2.896,1.062,2.73,,5,5/5,10,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,main,2027-01-01
+huacnlee-cargo,huacnlee/cargo,v0.103.0-6,nsh-core (archive),fresh_same_edit3,build_time,s,,0.279,0.106,2.64,,5,5/5,10,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,main,2027-01-01
+huacnlee-cargo,huacnlee/cargo,v0.103.0-6,nsh-core (archive),fresh_new_edit4,build_time,s,,2.918,1.488,1.96,,5,5/5,10,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,main,2027-01-01
+huacnlee-cargo,huacnlee/cargo,v0.103.0-6,nsh-core (archive),revert_original_tree,build_time,s,,2.925,0.229,12.75,,5,5/5,10,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,main,2027-01-01
+huacnlee-cargo,huacnlee/cargo,v0.103.0-6,nsh-cli (7 edit types),cold,build_time,s,,70.236,58.767,1.20,,3,3/3,6,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,main,2027-01-01
+huacnlee-cargo,huacnlee/cargo,v0.103.0-6,nsh-cli (7 edit types),noop,build_time,s,,0.959,0.058,16.51,,3,3/3,6,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,main,2027-01-01
+huacnlee-cargo,huacnlee/cargo,v0.103.0-6,nsh-cli (7 edit types),plat_literal,build_time,s,,3.063,1.177,2.60,,3,3/3,6,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,main,2027-01-01
+huacnlee-cargo,huacnlee/cargo,v0.103.0-6,nsh-cli (7 edit types),plat_logic,build_time,s,,3.659,0.866,4.23,,3,3/3,6,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,main,2027-01-01
+huacnlee-cargo,huacnlee/cargo,v0.103.0-6,nsh-cli (7 edit types),main_logic,build_time,s,,3.644,1.144,3.18,,3,3/3,6,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,main,2027-01-01
+huacnlee-cargo,huacnlee/cargo,v0.103.0-6,nsh-cli (7 edit types),ui_submod,build_time,s,,3.230,1.094,2.95,,3,3/3,6,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,main,2027-01-01
+huacnlee-cargo,huacnlee/cargo,v0.103.0-6,nsh-cli (7 edit types),main_new_call,build_time,s,,3.745,1.309,2.86,,3,3/3,6,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,main,2027-01-01
+huacnlee-cargo,huacnlee/cargo,v0.103.0-6,nsh-cli (7 edit types),main_followup,build_time,s,,3.057,1.201,2.55,,3,3/3,6,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,main,2027-01-01
+huacnlee-cargo,huacnlee/cargo,v0.103.0-6,nsh-cli (7 edit types),core_for_cli,build_time,s,,16.246,1.496,10.86,,3,3/3,6,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,main,2027-01-01
+huacnlee-cargo,huacnlee/cargo,v0.103.0-6,nsh-core (archive),cold,build_time,s,,27.307,23.766,1.15,,3,3/3,6,0,verified,Linux ARM64 VM (6 vCPU),1.101.0,main,2027-01-01
+huacnlee-cargo,huacnlee/cargo,v0.103.0-6,nsh-core (archive),noop,build_time,s,,0.296,0.057,5.24,,3,2/3,6,0,verified,Linux ARM64 VM (6 vCPU),1.101.0,main,2027-01-01
+huacnlee-cargo,huacnlee/cargo,v0.103.0-6,nsh-core (archive),edit1,build_time,s,,5.282,1.863,2.84,,3,2/3,6,0,verified,Linux ARM64 VM (6 vCPU),1.101.0,main,2027-01-01
+huacnlee-cargo,huacnlee/cargo,v0.103.0-6,nsh-core (archive),edit2,build_time,s,,4.896,2.073,2.36,,3,3/3,6,0,verified,Linux ARM64 VM (6 vCPU),1.101.0,main,2027-01-01
+huacnlee-cargo,huacnlee/cargo,v0.103.0-6,nsh-core (archive),edit3,build_time,s,,4.765,2.107,2.26,,3,2/3,6,0,verified,Linux ARM64 VM (6 vCPU),1.101.0,main,2027-01-01
+huacnlee-cargo,huacnlee/cargo,v0.103.0-6,nsh-core (archive),fresh_same_edit3,build_time,s,,0.436,0.132,3.32,,3,2/3,6,0,verified,Linux ARM64 VM (6 vCPU),1.101.0,main,2027-01-01
+huacnlee-cargo,huacnlee/cargo,v0.103.0-6,nsh-core (archive),fresh_new_edit4,build_time,s,,5.821,2.137,2.72,,3,3/3,6,0,verified,Linux ARM64 VM (6 vCPU),1.101.0,main,2027-01-01
+huacnlee-cargo,huacnlee/cargo,v0.103.0-6,nsh-core (archive),revert_original_tree,build_time,s,,4.129,0.660,6.26,,3,3/3,6,0,verified,Linux ARM64 VM (6 vCPU),1.101.0,main,2027-01-01
+huacnlee-cargo,huacnlee/cargo,v0.103.0-6,nsh-cli (7 edit types),cold,build_time,s,,200.839,167.959,1.20,,3,3/3,6,0,verified,Linux ARM64 VM (6 vCPU),1.101.0,main,2027-01-01
+huacnlee-cargo,huacnlee/cargo,v0.103.0-6,nsh-cli (7 edit types),noop,build_time,s,,2.405,0.255,9.42,,3,3/3,6,0,verified,Linux ARM64 VM (6 vCPU),1.101.0,main,2027-01-01
+huacnlee-cargo,huacnlee/cargo,v0.103.0-6,nsh-cli (7 edit types),plat_literal,build_time,s,,55.050,7.293,7.55,,3,3/3,6,0,verified,Linux ARM64 VM (6 vCPU),1.101.0,main,2027-01-01
+huacnlee-cargo,huacnlee/cargo,v0.103.0-6,nsh-cli (7 edit types),plat_logic,build_time,s,,42.862,3.745,11.45,,3,2/3,6,0,verified,Linux ARM64 VM (6 vCPU),1.101.0,main,2027-01-01
+huacnlee-cargo,huacnlee/cargo,v0.103.0-6,nsh-cli (7 edit types),main_logic,build_time,s,,65.823,4.907,13.41,,3,3/3,6,0,verified,Linux ARM64 VM (6 vCPU),1.101.0,main,2027-01-01
+huacnlee-cargo,huacnlee/cargo,v0.103.0-6,nsh-cli (7 edit types),ui_submod,build_time,s,,57.599,2.496,23.08,,3,3/3,6,0,verified,Linux ARM64 VM (6 vCPU),1.101.0,main,2027-01-01
+huacnlee-cargo,huacnlee/cargo,v0.103.0-6,nsh-cli (7 edit types),main_new_call,build_time,s,,62.877,5.699,11.03,,3,3/3,6,0,verified,Linux ARM64 VM (6 vCPU),1.101.0,main,2027-01-01
+huacnlee-cargo,huacnlee/cargo,v0.103.0-6,nsh-cli (7 edit types),main_followup,build_time,s,,60.163,2.951,20.39,,3,3/3,6,0,verified,Linux ARM64 VM (6 vCPU),1.101.0,main,2027-01-01
+huacnlee-cargo,huacnlee/cargo,v0.103.0-6,nsh-cli (7 edit types),core_for_cli,build_time,s,,79.032,3.853,20.51,,3,3/3,6,0,verified,Linux ARM64 VM (6 vCPU),1.101.0,main,2027-01-01
+blood,Blood,0.0.23,mandelbrot_zoom_180f,4096x zoom single-thread,runtime,s,4.955,4.921,1.317,3.74,3.76,6,6/6,3240,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,TS-1721,2026-12-28
+blood,Blood,0.0.20,paired200_suite,sum of 200 medians,runtime,ms,69.847,72.984,49.978,1.46,1.40,6,196/200,200,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,6ca45154,2027-01-01
+bddicken-languages,Cargo (LLVM),1.101.0,bfs_maze_250k,release single-thread median,runtime,ms,109.570,109.570,57.310,1.91,1.91,6,6/6,1,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,main,2026-12-31
+bddicken-languages,Cargo (LLVM),1.101.0,levenshtein_7656,release single-thread median,runtime,ms,489.430,489.430,149.180,3.28,3.28,6,6/6,1,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,main,2026-12-31
+forge-kache,mr-boxington worktree,defaults-14j,omp-diff,fresh_worktree,build_time,s,,,0.054,,,1,,1,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,96273155,2027-01-01
+forge-kache,mr-boxington worktree,defaults-14j,omp-diff,unchanged_test,build_time,s,,,0.073,,,1,,1,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,96273155,2027-01-01
+forge-kache,mr-boxington worktree,defaults-14j,omp-diff,single_edit,build_time,s,,,0.410,,,1,,1,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,96273155,2027-01-01
+forge-kache,mr-boxington worktree,defaults-14j,omp-diff,parallel_4_edit,build_time,s,,,1.978,,,1,,1,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,96273155,2027-01-01
+forge-kache,mr-boxington worktree,defaults-14j,omp-diff,same_size_mtime_edit,build_time,s,,,0.455,,,1,,1,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,96273155,2027-01-01
+forge-kache,mr-boxington worktree,defaults-14j,ripgrep,fresh_worktree,build_time,s,,,0.024,,,1,,1,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,96273155,2027-01-01
+forge-kache,mr-boxington worktree,defaults-14j,ripgrep,unchanged_test,build_time,s,,,0.017,,,1,,1,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,96273155,2027-01-01
+forge-kache,mr-boxington worktree,defaults-14j,ripgrep,single_edit,build_time,s,,,0.111,,,1,,1,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,96273155,2027-01-01
+forge-kache,mr-boxington worktree,defaults-14j,ripgrep,parallel_4_edit,build_time,s,,,3.325,,,1,,1,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,96273155,2027-01-01
+forge-kache,mr-boxington worktree,defaults-14j,ripgrep,same_size_mtime_edit,build_time,s,,,1.494,,,1,,1,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,96273155,2027-01-01

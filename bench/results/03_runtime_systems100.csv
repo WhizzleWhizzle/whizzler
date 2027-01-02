@@ -1,0 +1,101 @@
+category,workload,seed_groups,llvm_median_us,whizzler_median_us,speedup_x,time_saved_pct,groups_won,llvm_instructions,whizzler_instructions,llvm_cycles,whizzler_cycles,llvm_ipc,whizzler_ipc,llvm_peak_rss_kb,whizzler_peak_rss_kb,checksum_match,llvm_fallbacks,status,host,rustc,commit,measured_at
+JSON parsing and serialization,json_typed,5,69.342,60.384,1.148,12.9,5,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+JSON parsing and serialization,json_pointer,5,173.692,139.083,1.249,19.9,5,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+JSON parsing and serialization,json_projection,5,44.258,39.517,1.120,10.7,5,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+JSON parsing and serialization,json_ndjson,5,49.542,48.267,1.026,2.6,5,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+JSON parsing and serialization,json_raw_envelope,5,82.375,80.658,1.021,2.1,5,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+JSON parsing and serialization,json_update,5,178.425,144.333,1.236,19.1,5,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+JSON parsing and serialization,json_compact,5,31.059,24.975,1.244,19.6,5,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+JSON parsing and serialization,json_line_writer,5,28.767,23.484,1.225,18.4,5,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+JSON parsing and serialization,json_escapes,5,18.642,17.467,1.067,6.3,5,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+JSON parsing and serialization,json_reject_bad_rows,5,67.758,65.392,1.036,3.5,5,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+HTTP headers and requests,http_request_head,5,18.083,16.900,1.070,6.5,5,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+HTTP headers and requests,http_response_head,5,21.183,17.042,1.243,19.6,5,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+HTTP headers and requests,http_incremental,5,44.442,43.550,1.020,2.0,5,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+HTTP headers and requests,http_proxy_headers,5,71.991,70.942,1.015,1.5,4,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+HTTP headers and requests,http_query,5,102.375,95.125,1.076,7.1,5,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+HTTP headers and requests,http_post_json,5,99.575,94.917,1.049,4.7,4,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+HTTP headers and requests,http_form,5,148.866,133.467,1.115,10.3,5,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+HTTP headers and requests,http_chunks,5,4.900,3.967,1.235,19.0,5,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+HTTP headers and requests,http_cookies,5,10.684,8.100,1.319,24.2,5,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+HTTP headers and requests,http_conditional_get,5,21.883,8.200,2.669,62.5,5,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+"Tokio, Hyper and async I/O",tokio_http_roundtrip,5,606.375,587.725,1.032,3.1,5,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+"Tokio, Hyper and async I/O",tokio_bounded_queue,5,17.767,17.383,1.022,2.2,5,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+"Tokio, Hyper and async I/O",tokio_actor_rpc,5,44.617,44.608,1.000,0.0,2,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+"Tokio, Hyper and async I/O",tokio_broadcast,5,23.525,24.566,0.958,-4.4,0,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+"Tokio, Hyper and async I/O",tokio_config_watch,5,14.508,15.825,0.917,-9.1,0,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+"Tokio, Hyper and async I/O",tokio_limited_tasks,5,86.391,92.791,0.931,-7.4,0,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+"Tokio, Hyper and async I/O",tokio_shared_cache,5,13.500,13.842,0.975,-2.5,0,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+"Tokio, Hyper and async I/O",tokio_framed_io,5,38.900,38.450,1.012,1.2,4,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+"Tokio, Hyper and async I/O",tokio_read_lines,5,23.867,21.484,1.111,10.0,5,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+"Tokio, Hyper and async I/O",tokio_fan_in,5,30.983,32.917,0.941,-6.2,0,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+"URLs, routing and addresses",url_components,5,68.608,63.000,1.089,8.2,5,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+"URLs, routing and addresses",url_resolve,5,64.892,42.500,1.527,34.5,5,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+"URLs, routing and addresses",url_encode_form,5,53.600,50.908,1.053,5.0,5,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+"URLs, routing and addresses",url_decode_query,5,61.567,56.516,1.089,8.2,5,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+"URLs, routing and addresses",url_route_params,5,5.150,4.175,1.233,18.9,5,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+"URLs, routing and addresses",url_international_host,5,127.642,132.117,0.966,-3.5,1,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+"URLs, routing and addresses",url_redirects,5,75.367,71.583,1.053,5.0,5,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+"URLs, routing and addresses",url_path_segments,5,45.692,45.583,1.002,0.2,2,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+"URLs, routing and addresses",url_subnet,5,8.475,8.383,1.011,1.1,4,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+"URLs, routing and addresses",url_socket_addr,5,50.083,31.725,1.579,36.7,5,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+"CSV, TOML, XML, dates and UUIDs",formats_csv_typed,5,64.242,55.033,1.167,14.3,5,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+"CSV, TOML, XML, dates and UUIDs",formats_csv_write,5,22.675,22.558,1.005,0.5,3,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+"CSV, TOML, XML, dates and UUIDs",formats_csv_filter,5,31.542,27.084,1.165,14.1,5,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+"CSV, TOML, XML, dates and UUIDs",formats_toml_config,5,103.758,121.233,0.856,-16.8,0,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+"CSV, TOML, XML, dates and UUIDs",formats_toml_patch,5,218.100,226.025,0.965,-3.6,0,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+"CSV, TOML, XML, dates and UUIDs",formats_xml_read,5,24.283,22.417,1.083,7.7,5,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+"CSV, TOML, XML, dates and UUIDs",formats_xml_write,5,42.542,39.616,1.074,6.9,5,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+"CSV, TOML, XML, dates and UUIDs",formats_parse_time,5,4.292,4.950,0.867,-15.3,0,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+"CSV, TOML, XML, dates and UUIDs",formats_format_time,5,59.192,62.634,0.945,-5.8,0,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+"CSV, TOML, XML, dates and UUIDs",formats_uuid,5,3.800,2.467,1.541,35.1,5,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+Protobuf and wire formats,wire_protobuf_encode,5,11.333,9.492,1.194,16.3,5,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+Protobuf and wire formats,wire_protobuf_decode,5,17.600,13.909,1.265,21.0,5,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+Protobuf and wire formats,wire_protobuf_stream,5,18.600,15.200,1.224,18.3,5,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+Protobuf and wire formats,wire_frame_encode,5,2.675,1.617,1.655,39.6,5,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+Protobuf and wire formats,wire_frame_split,5,16.883,14.492,1.165,14.2,5,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+Protobuf and wire formats,wire_shared_slices,5,9.775,10.025,0.975,-2.6,0,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+Protobuf and wire formats,wire_tagged_fields,5,5.825,4.850,1.201,16.7,5,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+Protobuf and wire formats,wire_redis_reply,5,7.917,7.225,1.096,8.7,5,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+Protobuf and wire formats,wire_dns_names,5,19.459,9.767,1.992,49.8,5,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+Protobuf and wire formats,wire_varints,5,6.075,3.575,1.699,41.2,5,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+Compression and text codecs,codec_gzip,5,56.392,64.842,0.870,-15.0,0,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+Compression and text codecs,codec_gunzip,5,63.250,68.575,0.922,-8.4,0,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+Compression and text codecs,codec_lz4,5,21.908,24.208,0.905,-10.5,0,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+Compression and text codecs,codec_unlz4,5,13.092,13.125,0.998,-0.3,2,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+Compression and text codecs,codec_base64,5,14.950,14.958,0.999,-0.1,3,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+Compression and text codecs,codec_unbase64,5,13.542,13.408,1.010,1.0,4,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+Compression and text codecs,codec_url_token,5,17.367,13.725,1.265,21.0,5,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+Compression and text codecs,codec_hex,5,2.983,1.617,1.845,45.8,5,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+Compression and text codecs,codec_utf16,5,28.534,9.258,3.082,67.6,5,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+Compression and text codecs,codec_lossy_utf8,5,16.583,16.883,0.982,-1.8,1,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+Log analysis and redaction,logs_capture,5,183.208,196.075,0.934,-7.0,0,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+Log analysis and redaction,logs_redact,5,475.142,482.850,0.984,-1.6,2,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+Log analysis and redaction,logs_classify,5,304.617,282.592,1.078,7.2,5,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+Log analysis and redaction,logs_line_scan,5,5.275,4.342,1.215,17.7,5,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+Log analysis and redaction,logs_trace_context,5,14.692,12.659,1.161,13.8,5,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+Log analysis and redaction,logs_group_errors,5,4.759,4.758,1.000,0.0,3,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+Log analysis and redaction,logs_percentiles,5,8.083,8.991,0.899,-11.2,0,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+Log analysis and redaction,logs_slow_requests,5,9.716,8.100,1.200,16.6,5,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+Log analysis and redaction,logs_sessionize,5,2.217,1.833,1.209,17.3,5,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+Log analysis and redaction,logs_byte_search,5,3.692,3.834,0.963,-3.8,1,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+"Indexes, caches and joins",storage_range_scan,5,15.133,13.759,1.100,9.1,5,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+"Indexes, caches and joins",storage_hash_join,5,2.717,2.275,1.194,16.3,5,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+"Indexes, caches and joins",storage_ttl,5,16.867,14.558,1.159,13.7,5,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+"Indexes, caches and joins",storage_lru,5,7.108,6.683,1.064,6.0,4,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+"Indexes, caches and joins",storage_inverted_index,5,61.475,44.758,1.373,27.2,5,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+"Indexes, caches and joins",storage_prefix,5,23.125,17.608,1.313,23.9,5,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+"Indexes, caches and joins",storage_top_k,5,5.283,4.475,1.181,15.3,5,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+"Indexes, caches and joins",storage_sorted_merge,5,3.108,2.925,1.063,5.9,5,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+"Indexes, caches and joins",storage_latest_version,5,11.250,11.192,1.005,0.5,3,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+"Indexes, caches and joins",storage_bitmap,5,1.700,2.534,0.671,-49.0,0,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+"Scheduling, rate limits and accounting",service_deadlines,5,10.742,10.058,1.068,6.4,4,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+"Scheduling, rate limits and accounting",service_token_bucket,5,2.316,1.500,1.544,35.2,5,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+"Scheduling, rate limits and accounting",service_retry,5,4.242,2.666,1.591,37.1,5,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+"Scheduling, rate limits and accounting",service_sliding_window,5,5.608,3.917,1.432,30.2,5,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+"Scheduling, rate limits and accounting",service_circuit_breaker,5,3.533,1.725,2.048,51.2,5,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+"Scheduling, rate limits and accounting",service_load_balance,5,5.917,4.234,1.398,28.4,5,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+"Scheduling, rate limits and accounting",service_shard_lookup,5,11.775,11.250,1.047,4.5,5,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+"Scheduling, rate limits and accounting",service_quota,5,2.325,1.608,1.446,30.8,5,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+"Scheduling, rate limits and accounting",service_invoice,5,1.192,0.983,1.212,17.5,5,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01
+"Scheduling, rate limits and accounting",service_inventory,5,1.900,1.708,1.112,10.1,5,,,,,,,,,true,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,47d215f3,2027-01-01

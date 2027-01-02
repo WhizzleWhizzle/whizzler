@@ -1,0 +1,12 @@
+suite,target,metric_kind,unit,llvm_val,whizzler_val,delta_pct,speedup_x,llvm_bytes,whizzler_bytes,paired_wins,checks_passed,llvm_fallbacks,status,host,rustc,commit,measured_at
+assembly,compile_9_kernels,compile_time,ms,62.79,46.13,-26.5,1.36,,,6/6,30312,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,main,2026-12-31
+assembly,wz_bit_distance,runtime,ns/call,1026.00,784.50,-23.5,1.31,,,12/12,,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,main,2026-12-31
+assembly,wz_sum,runtime,ns/call,3112.10,758.80,-75.6,4.10,,,12/12,,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,main,2026-12-31
+assembly,wz_count,runtime,ns/call,7925.70,507.90,-93.6,15.60,,,12/12,,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,main,2026-12-31
+assembly,wz_digits,runtime,ns/call,8434.90,773.80,-90.8,10.90,,,12/12,,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,main,2026-12-31
+assembly,wz_find,runtime,ns/call,16526.70,570.50,-96.5,28.97,,,12/12,,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,main,2026-12-31
+assembly,wz_delimiters,runtime,ns/call,20790.40,1541.30,-92.6,13.49,,,12/12,,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,main,2026-12-31
+assembly,wz_min_plus,runtime,ns/call,50906.70,7088.40,-86.1,7.18,,,12/12,,0,verified,Apple M4 Pro (macOS ARM64),1.101.0,main,2026-12-31
+edit_paths,512fn_macho_fast_patch,edit_time,ms,,,,,,,,,,pending,Apple M4 Pro (macOS ARM64),,,
+lto_reachability,20_of_10k_live_fns,compile_time,ms,,,,,,,,,,pending,Apple M4 Pro (macOS ARM64),,,
+asm_conformance,aarch64_oracle_regressions,conformance,cases,,,,,,,,,,pending,Apple M4 Pro (macOS ARM64),,,

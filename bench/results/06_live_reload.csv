@@ -1,0 +1,8 @@
+app,case,mode,edit_kind,cargo_restart_ms,whizzler_first_ms,whizzler_warm_median_ms,whizzler_warm_p95_ms,speedup_vs_restart_x,pid_kept,state_preserved,coverage_passed,coverage_total,status,host,rustc,commit,measured_at
+sculta,2-file 3-fn CAD plate geometry edit,live --patch,multi-fn body edit,2962.6,696.3,696.3,731.1,4.25,true,true,3,3,verified,Apple M4 Pro (macOS ARM64),1.101.0,main,2027-01-01
+live-apps,live-cli price edit,live --patch,bin fn body,,,,,,,,,,pending,,,,
+live-apps,live-cli rates lib edit,live --patch,lib fn body,,,,,,,,,,pending,,,,
+live-apps,live-http Axum handler edit,live --patch,async handler,,,,,,,,,,pending,,,,
+live-egui,mounted egui click action,live --patch,UI action,,,,,,,,,,pending,,,,
+native-service,3-conn concurrent TCP service,live --native --whole-crate,service handler,,,,,,,,,,pending,,,,
+live-native,two-crate generic + formatter,live --native --whole-crate,generic + fmt,,,,,,,,,,pending,,,,
