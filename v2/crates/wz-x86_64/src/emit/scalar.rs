@@ -133,17 +133,12 @@ pub(super) fn emit_scalar_inst(
         MKind::CmpMemImm { size, addr, imm } => { let mem = resolve_vaddr(*addr, ctx.alloc, inst, ctx.frame)?; asm.alu_ri(EncAluOp::Cmp, *size, GprRm::Mem(mem), *imm)?; Ok(()) }
         MKind::CmpMemReg { size, addr, reg_lhs } => { let mem = resolve_vaddr(*addr, ctx.alloc, inst, ctx.frame)?; let r = use_gpr(ctx, inst, super::simd::addr_op_count(*addr))?; if *reg_lhs { asm.alu_rm(EncAluOp::Cmp, *size, r, mem)?; } else { asm.alu_mr(EncAluOp::Cmp, *size, mem, r)?; } Ok(()) }
         MKind::Test { size, imm } => match *imm {
-            Some(v) => {
-                let lhs = use_gpr(ctx, inst, 0)?;
-                asm.test_ri(*size, GprRm::Reg(lhs), v)?;
-                Ok(())
-            }
-            None => {
-                let lhs = use_gpr(ctx, inst, 0)?;
-                let rhs = use_gpr(ctx, inst, 1)?;
-                asm.test_rr(*size, lhs, rhs)?;
-                Ok(())
-            }
+            Some(v) => { asm.test_ri(*size, GprRm::Reg(use_gpr(ctx, inst, 0)?), v)?; Ok(()) }
+            None => { asm.test_rr(*size, use_gpr(ctx, inst, 0)?, use_gpr(ctx, inst, 1)?)?; Ok(()) }
+        },
+        MKind::Bt { size, imm } => match *imm {
+            Some(b) => { asm.bt_ri(*size, GprRm::Reg(use_gpr(ctx, inst, 0)?), b)?; Ok(()) }
+            None => { asm.bt_rr(*size, GprRm::Reg(use_gpr(ctx, inst, 0)?), use_gpr(ctx, inst, 1)?)?; Ok(()) }
         },
         MKind::Ucomi { double } => {
             let (lhs, _) = use_vec(ctx, inst, 0)?;

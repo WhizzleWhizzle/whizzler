@@ -277,7 +277,7 @@ pub(crate) fn emit_function_detailed(
                 let i1 = Inst(blk.start + 1);
                 let is_pure_cmp = matches!(
                     vcode.insts[i0.index()].kind,
-                    MKind::Cmp { .. } | MKind::Test { .. }
+                    MKind::Cmp { .. } | MKind::Test { .. } | MKind::Bt { .. }
                 );
                 let eff_jcc = match vcode.insts[i1.index()].kind {
                     MKind::Jcc {

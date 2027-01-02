@@ -161,3 +161,91 @@ pub(super) fn pointer_branch_weight(f: &Function, cond_raw: u32) -> Option<(u32,
         _ => None,
     }
 }
+
+/// Infers branch weights when an unweighted branch condition is a `Phi` (or `ICmp(Eq|Ne, Phi, C)`)
+/// that receives at least one cold incoming edge and every non-cold incoming edge evaluates to
+/// the same constant boolean outcome (e.g. `Mutex::unlock`'s `guard.panicking` fast path).
+pub(super) fn phi_cold_branch_weight(
+    f: &Function,
+    ir_cold: &[bool],
+    cond_raw: u32,
+) -> Option<(u32, u32)> {
+    let const_u128 = |v: ValueId| -> Option<u128> {
+        let m = f.value_meta(v)?;
+        if m.flags.contains(ValueFlags::IS_PARAM) {
+            return None;
+        }
+        let d = f.insts.get(m.def as usize)?;
+        match d.op {
+            Opcode::ConstZero => Some(0),
+            Opcode::ConstInt => match f.aux_consts.get(d.ops_start as usize) {
+                Some(&ConstData::Int(c)) => Some(c),
+                _ => None,
+            },
+            _ => None,
+        }
+    };
+    let def_inst = |v: ValueId| {
+        let m = f.value_meta(v)?;
+        (!m.flags.contains(ValueFlags::IS_PARAM)).then(|| f.insts.get(m.def as usize).copied())?
+    };
+
+    let cond = ValueId::new(cond_raw);
+    let cinst = def_inst(cond)?;
+    let (phi_inst, cmp_const): (wz_ir::Inst, Option<(ICmpPred, u128, u8)>) = match cinst.op {
+        Opcode::Phi if f.value_type(cond) == Some(TypeId::I1) => (cinst, None),
+        Opcode::ICmp => {
+            let pred = ICmpPred::from_u16(cinst.aux)?;
+            if !matches!(pred, ICmpPred::Eq | ICmpPred::Ne) {
+                return None;
+            }
+            let &[lhs, rhs] = f.inst_raw_operands(&cinst) else {
+                return None;
+            };
+            let (lv, rv) = (ValueId::new(lhs), ValueId::new(rhs));
+            let bits = f.value_type(lv)?.int_bits()?;
+            if let Some(k) = const_u128(rv)
+                && let Some(p) = def_inst(lv)
+                && p.op == Opcode::Phi
+            {
+                (p, Some((pred, k, bits)))
+            } else if let Some(k) = const_u128(lv)
+                && let Some(p) = def_inst(rv)
+                && p.op == Opcode::Phi
+            {
+                (p, Some((pred, k, bits)))
+            } else {
+                return None;
+            }
+        }
+        _ => return None,
+    };
+
+    let mut has_cold = false;
+    let mut hot_outcome: Option<bool> = None;
+    for (pred_bb, val) in f.phi_incomings(&phi_inst) {
+        let is_cold = ir_cold.get(pred_bb.index()).copied().unwrap_or(false);
+        if is_cold {
+            has_cold = true;
+            continue;
+        }
+        let c = const_u128(val)?;
+        let out = match cmp_const {
+            None => (c & 1) != 0,
+            Some((pred, k, bits)) => {
+                let mask = if bits >= 128 { u128::MAX } else { (1u128 << bits) - 1 };
+                let eq = (c & mask) == (k & mask);
+                if pred == ICmpPred::Eq { eq } else { !eq }
+            }
+        };
+        match hot_outcome {
+            None => hot_outcome = Some(out),
+            Some(prev) if prev == out => {}
+            Some(_) => return None,
+        }
+    }
+    if !has_cold {
+        return None;
+    }
+    Some(if hot_outcome? { (64, 1) } else { (1, 64) })
+}

@@ -273,7 +273,7 @@ fn lower_vec_insert_lane(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), Codeg
     let direct_xmm_fp = width == VecWidth::V128
         && !ctx.features.supports_avx512()
         && (lane == LaneType::F64
-            || (lane == LaneType::F32 && index == 0 && !ctx.features.supports_avx()));
+            || (lane == LaneType::F32 && (ctx.features.supports_avx() || index == 0)));
     if !ctx.features.sse41 && lane != LaneType::I16 && !direct_xmm_fp {
         // Baseline SSE2 insert fallbacks use GPR shift/mask/rotate ops that clobber EFLAGS.
         ctx.flush_carry_before_clobber();

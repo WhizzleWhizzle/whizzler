@@ -1829,6 +1829,12 @@ pub(super) fn try_emit_vec_insert_lane_fp_v128(
             }
             Ok(true)
         }
+        LaneType::F32 if f.supports_avx() && index < 4 => {
+            let (s, _) = vec_op(alloc, inst_id, 1)?;
+            if s.enc() >= 16 { return Ok(false); }
+            if index == 0 { asm.vmovss_rr(dst, vec_in, s)?; } else { asm.vinsertps(dst, vec_in, VecRm::Reg(s), index << 4)?; }
+            Ok(true)
+        }
         LaneType::F32 if index == 0 && !f.supports_avx() => {
             let (s, _) = vec_op(alloc, inst_id, 1)?;
             if s.enc() >= 16 {

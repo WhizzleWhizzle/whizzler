@@ -666,6 +666,64 @@ pub(super) fn try_fold_trunc_pack(
                 return Some(simplify_trunc_target(func, b, res_ty, dst_w));
             }
         }
+        Opcode::LShr => {
+            // `Trunc(LShr(pack, sh), T_dst)` where `pack` is an `Or`/`Xor`/`And` tree containing
+            // `Shl(v, sh)` and all sibling terms are known-zero (or known-ones for `And`) across
+            // `[sh .. sh + dst_w)`: extract `v` directly (e.g. `((sid | (b0 << 32)) | (b1 << 40)) >> 32` -> `b0`).
+            if let Some((sh_c, src_bits)) = const_int_of(func, b)
+                && let Ok(sh) = u32::try_from(sh_c)
+                && sh > 0
+                && sh + u32::from(dst_w) <= u32::from(src_bits)
+            {
+                let ext_mask = dst_mask << sh;
+                let mut cur = a;
+                for _ in 0..4 {
+                    let Some(cdef) = defining_inst(func, cur) else {
+                        break;
+                    };
+                    let cops = func.inst_raw_operands(&cdef);
+                    if cops.len() < 2 {
+                        break;
+                    }
+                    let (cl, cr) = (ValueId::new(cops[0]), ValueId::new(cops[1]));
+                    match cdef.op {
+                        Opcode::Shl => {
+                            if const_int_of(func, cr).is_some_and(|(k, _)| k == u128::from(sh)) {
+                                return Some(simplify_trunc_target(func, cl, res_ty, dst_w));
+                            }
+                            break;
+                        }
+                        Opcode::Or | Opcode::Xor => {
+                            let (rz, _) = kb.get(func, cr, ext_mask);
+                            if (rz & ext_mask) == ext_mask {
+                                cur = cl;
+                                continue;
+                            }
+                            let (lz, _) = kb.get(func, cl, ext_mask);
+                            if (lz & ext_mask) == ext_mask {
+                                cur = cr;
+                                continue;
+                            }
+                            break;
+                        }
+                        Opcode::And => {
+                            let (_, ro) = kb.get(func, cr, ext_mask);
+                            if (ro & ext_mask) == ext_mask {
+                                cur = cl;
+                                continue;
+                            }
+                            let (_, lo) = kb.get(func, cl, ext_mask);
+                            if (lo & ext_mask) == ext_mask {
+                                cur = cr;
+                                continue;
+                            }
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
+            }
+        }
         _ => {}
     }
     None

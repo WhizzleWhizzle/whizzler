@@ -229,7 +229,7 @@ pub(crate) fn try_lower_loop_byte_or_chain_two_step(
             continue;
         }
         emit_loop_byte_switch_two_step(
-            func, bb, last, scrut, max_v, bitmask, target_bb, default_bb, dirty_bw,
+            func, bb, last, scrut, 0, max_v, bitmask, target_bb, default_bb, dirty_bw,
         );
         changed = true;
     }
@@ -295,16 +295,31 @@ pub(crate) fn emit_loop_byte_switch_two_step(
     bb: BlockId,
     last: InstId,
     scrut: ValueId,
+    shift_base: u64,
     max_v: u64,
     bitmask: u64,
     target_bb: BlockId,
     default_bb: BlockId,
     dirty_bw: &mut FxHashSet<BlockId>,
 ) {
-    let k_max = insert_const_int_before(func, last, TypeId::I8, u128::from(max_v));
+    let (cmp_lhs, cmp_max) = if shift_base == 0 {
+        (scrut, max_v)
+    } else {
+        let k_base = insert_const_int_before(func, last, TypeId::I8, u128::from(shift_base));
+        let sub_est = func.insts.len() as u32;
+        let sub_v = func.alloc_value(sub_est, TypeId::I8, ValueFlags::NONE);
+        let (os, ol) = func.push_operands(&[scrut.raw(), k_base.raw()]);
+        let sub_iid = func.insert_inst_before(
+            last,
+            Inst { op: Opcode::Sub, flags: InstFlags::NONE, result: sub_v, ops_start: os, ops_len: ol, aux: 0 },
+        );
+        func.values[sub_v.index()].def = sub_iid.raw();
+        (sub_v, max_v - shift_base)
+    };
+    let k_max = insert_const_int_before(func, last, TypeId::I8, u128::from(cmp_max));
     let in_rng_est = func.insts.len() as u32;
     let in_rng = func.alloc_value(in_rng_est, TypeId::I1, ValueFlags::NONE);
-    let (c_os, c_ol) = func.push_operands(&[scrut.raw(), k_max.raw()]);
+    let (c_os, c_ol) = func.push_operands(&[cmp_lhs.raw(), k_max.raw()]);
     let in_rng_iid = func.insert_inst_before(
         last,
         Inst {
@@ -335,7 +350,7 @@ pub(crate) fn emit_loop_byte_switch_two_step(
     // Populate `test_bb`: zext, lshr, and 1, icmp ne 0, br.
     let x64_est = func.insts.len() as u32;
     let x64 = func.alloc_value(x64_est, TypeId::I64, ValueFlags::NONE);
-    let (z_os, z_ol) = func.push_operands(&[scrut.raw()]);
+    let (z_os, z_ol) = func.push_operands(&[cmp_lhs.raw()]);
     let x64_iid = func.append_inst(
         test_bb,
         Inst {
