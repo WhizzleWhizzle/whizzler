@@ -105,7 +105,8 @@ impl<'tcx> WzCodegenCx<'tcx> {
         (bytes, relocs, align)
     }
 
-    /// Interns an immutable read-only byte + relocation blob via BLAKE3 content hash.
+    /// Interns an immutable read-only byte + relocation blob via fast 64-bit FxHash
+    /// verified by exact byte and relocation equality.
     pub fn intern_rodata_bytes(
         &self,
         bytes: &[u8],
@@ -113,45 +114,40 @@ impl<'tcx> WzCodegenCx<'tcx> {
         relocs: &[DataReloc],
         kind: Option<&str>,
     ) -> DataId {
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(b"wz-rodata-v1\0");
-        hasher.update(&align.to_le_bytes());
-        hasher.update(&(bytes.len() as u64).to_le_bytes());
-        hasher.update(bytes);
-        hasher.update(&(relocs.len() as u64).to_le_bytes());
-        for r in relocs {
-            hasher.update(&r.offset.to_le_bytes());
-            match r.target {
-                GlobalRef::Data(did) => {
-                    hasher.update(&[0u8]);
-                    hasher.update(&did.raw().to_le_bytes());
-                }
-                GlobalRef::Func(fid) => {
-                    hasher.update(&[1u8]);
-                    hasher.update(&fid.raw().to_le_bytes());
-                }
-            }
-            hasher.update(&r.addend.to_le_bytes());
-            hasher.update(&[r.kind as u8]);
-        }
-        let digest = *hasher.finalize().as_bytes();
+        use std::hash::{Hash, Hasher};
+        let mut hasher = rustc_hash::FxHasher::default();
+        bytes.hash(&mut hasher);
+        relocs.hash(&mut hasher);
+        let digest = hasher.finish();
 
         let mut st = self.state.borrow_mut();
         if let Some(&existing) = st.rodata_dedup.get(&digest) {
-            // Upgrade alignment if a later consumer requires stricter alignment.
             let obj = &mut st.module.data_objects[existing.index()];
-            if align > obj.align {
-                obj.align = align;
+            if obj.bytes == bytes && obj.relocs == relocs {
+                // Upgrade alignment if a later consumer requires stricter alignment.
+                if align > obj.align {
+                    obj.align = align;
+                }
+                return existing;
             }
-            return existing;
         }
-        let name = match kind {
-            Some("str" | "vtable" | "typeid" | "rodata") => st.next_anon_name(kind.unwrap()),
-            Some(other) => st.next_anon_name(&format!("rodata_{other}")),
-            None => st.next_anon_name("rodata"),
+        let name = if self.emit_opt_meta {
+            match kind {
+                Some("str" | "vtable" | "typeid" | "rodata") => st.next_anon_name(kind.unwrap()),
+                Some(other) => st.next_anon_name(&format!("rodata_{other}")),
+                None => st.next_anon_name("rodata"),
+            }
+        } else {
+            let n = st.anon_counter;
+            st.anon_counter += 1;
+            match kind {
+                Some("str" | "vtable" | "typeid" | "rodata") => format!("__wz_{}_{n}", kind.unwrap()),
+                Some(other) => format!("__wz_rodata_{other}_{n}"),
+                None => format!("__wz_rodata_{n}"),
+            }
         };
         let did = st.module.add_data_object(
-            name.clone(),
+            name,
             align.max(1),
             DataSection::Rodata,
             bytes.to_vec(),
@@ -163,7 +159,6 @@ impl<'tcx> WzCodegenCx<'tcx> {
             obj.writable = false;
             obj.relocs.extend_from_slice(relocs);
         }
-        st.data_by_name.insert(name, did);
         st.rodata_dedup.insert(digest, did);
         did
     }
@@ -188,7 +183,7 @@ impl<'tcx> WzCodegenCx<'tcx> {
             let name = st.next_anon_name(prefix);
             let did = st
                 .module
-                .add_data_object(name.clone(), align.max(1), section, bytes);
+                .add_data_object(name, align.max(1), section, bytes);
             {
                 let obj = &mut st.module.data_objects[did.index()];
                 obj.linkage = Linkage::Internal;
@@ -196,7 +191,6 @@ impl<'tcx> WzCodegenCx<'tcx> {
                 obj.writable = true;
                 obj.relocs = relocs;
             }
-            st.data_by_name.insert(name, did);
             return did;
         }
         self.intern_rodata_bytes(&bytes, align, &relocs, kind)

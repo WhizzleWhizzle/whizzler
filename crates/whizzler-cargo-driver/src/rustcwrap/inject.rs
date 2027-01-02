@@ -62,7 +62,7 @@ pub const DEV_EARLY_CUTOFF_NO_META_HASH_FLAG: &str = "-Zmetadata-crate-hash=no";
 
 /// Front-end-only variables §3.2.4 strips from plugin units by name: relocation-off,
 /// the host-macro defaults, and driver-only cold-pool/threading/shelving switches.
-const FRONT_END_ONLY: [&str; 9] = [
+const FRONT_END_ONLY: [&str; 13] = [
     names::COLD_DEV_DEPS,
     names::REMAP_OFF,
     names::MACRO_FORCE,
@@ -72,6 +72,10 @@ const FRONT_END_ONLY: [&str; 9] = [
     crate::pool::berth::POOL_WORKERS_ENV,
     "WHIZZLER_ASYNC_SHELVE",
     crate::frontdesk::shelf_worker::SHELF_SOCK_ENV,
+    names::CRITPATH,
+    names::EARLY_START,
+    names::CRITPATH_FILE,
+    names::DEPOT_EMPTY,
 ];
 
 fn explicit_zthreads_override(base: &ConductorEnv) -> Option<u32> {
@@ -442,6 +446,9 @@ pub fn dress_unit(inputs: &DressInputs<'_>, base: &ConductorEnv) -> UnitDress {
             }
             _ => {}
         }
+    }
+    if super::inflight_client::should_inject_cold_leaf_cgu1(line, base, plugin_unit) {
+        push(&mut dress, "-Ccodegen-units=1".to_string(), true);
     }
     // Fail-closed opt-in dev-dylib (`-Cprefer-dynamic`) for eligible `-O0` third-party registry libs.
     if base.text(names::DEV_DYLIB_ACTIVE) == Some("1")

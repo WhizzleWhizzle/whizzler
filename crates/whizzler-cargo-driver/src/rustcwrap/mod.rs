@@ -16,7 +16,7 @@ use crate::envplan::child::ConductorEnv;
 use crate::envplan::names;
 use crate::keys::LLVM_ENGINE;
 use crate::rustcwrap::backend_choice::{host_side, pick_backend, unit_target, UnitPlace};
-use crate::rustcwrap::compile::{run_verbatim, spawn_compiler, CompileLine, CompileVerdict, DiagRelay};
+use crate::rustcwrap::compile::{run_verbatim, spawn_compiler, spawn_compiler_with_priority, CompileLine, CompileVerdict, DiagRelay};
 use crate::rustcwrap::depot_route::{reap_outputs, gather_variant, key_unit, resolve_link_unit_or_pending, restore_hit, seek_hit, shelve_unit, Harvest};
 use crate::rustcwrap::inject::{
     dress_unit, resolve_direct_zthreads, resolve_pool_zthreads, set_injected_zthreads, DressInputs, UnitDress,
@@ -36,6 +36,7 @@ pub mod depinfo;
 pub mod depot_route;
 pub mod fast_deps;
 mod incr_guard;
+mod inflight_client;
 pub mod inject;
 pub mod invocation;
 pub mod macronote;
@@ -384,9 +385,17 @@ struct FrontendSchedule {
     active_units: usize,
     direct: bool,
     wide_threads: Option<u32>,
+    cold_sched: Option<inflight_client::ColdSchedDecision>,
 }
 
-/// Runs one compile: the pool when it takes the unit, else a spawned compiler.
+enum CompileRunOutcome {
+    Done(CompileVerdict, bool, Option<(PathBuf, whizzler_depot::HexKey)>),
+    HandedOff,
+}
+
+/// Runs one compile: the pool when it takes the unit, else a spawned compiler (or
+/// frontdesk in-flight handoff for eligible cold `-O0` libraries).
+#[allow(clippy::too_many_arguments)]
 fn run_compile(
     job: &UnitJob<'_>,
     compile_line: &RustcLine,
@@ -395,11 +404,24 @@ fn run_compile(
     env: &ConductorEnv,
     keep: bool,
     active_units: usize,
-) -> (CompileVerdict, bool, Option<(PathBuf, whizzler_depot::HexKey)>) {
-    let direct = should_skip_pool_for_cold(job.base_env, compile_line, active_units);
+    cold_sched: Option<inflight_client::ColdSchedDecision>,
+    depot: Option<&Depot>,
+    key: Option<&depot_route::UnitKey>,
+    started: SystemTime,
+) -> CompileRunOutcome {
+    let direct = cold_sched.map_or_else(
+        || should_skip_pool_for_cold(job.base_env, compile_line, active_units),
+        |s| s.bypass_pool,
+    );
     let mut wide = if direct { None } else { cold::wide_frontend(job) };
-    let schedule = FrontendSchedule { active_units, direct, wide_threads: wide.as_ref().map(|(_, n)| *n) };
+    let schedule = FrontendSchedule {
+        active_units,
+        direct,
+        wide_threads: wide.as_ref().map(|(_, n)| *n),
+        cold_sched,
+    };
     let mut published_rmeta: Option<(PathBuf, whizzler_depot::HexKey)> = None;
+    let mut handed_off_rmeta: Option<Option<(PathBuf, whizzler_depot::HexKey)>> = None;
     // This callback runs before Cargo receives the artifact. A dependent can
     // start a wide frontend while its producer is still emitting object code.
     let mut publish = |line: &[u8]| {
@@ -409,8 +431,8 @@ fn run_compile(
     };
     let mut relay = DiagRelay::new(keep);
     relay.on_line = Some(&mut publish);
-    let attempt = |line: &RustcLine, args: &[OsString], relay: &mut DiagRelay<'_>| {
-        run_attempt(job, line, args, route, env, relay, schedule)
+    let mut attempt = |line: &RustcLine, args: &[OsString], relay: &mut DiagRelay<'_>| {
+        run_attempt(job, line, args, route, env, relay, schedule, depot, key, started, &mut handed_off_rmeta)
     };
     let (outcome, pooled) = if compile_line.incremental() {
         incr_guard::run(job, words, &mut relay, attempt)
@@ -418,9 +440,14 @@ fn run_compile(
         attempt(compile_line, words, &mut relay)
     };
     drop(relay);
-    (outcome, pooled, published_rmeta)
+    if handed_off_rmeta.is_some() {
+        CompileRunOutcome::HandedOff
+    } else {
+        CompileRunOutcome::Done(outcome, pooled, published_rmeta)
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_attempt(
     job: &UnitJob<'_>,
     compile_line: &RustcLine,
@@ -429,8 +456,12 @@ fn run_attempt(
     env: &ConductorEnv,
     relay: &mut DiagRelay<'_>,
     schedule: FrontendSchedule,
+    depot: Option<&Depot>,
+    key: Option<&depot_route::UnitKey>,
+    started: SystemTime,
+    handed_off_rmeta: &mut Option<Option<(PathBuf, whizzler_depot::HexKey)>>,
 ) -> (CompileVerdict, bool) {
-    let FrontendSchedule { active_units, direct, wide_threads } = schedule;
+    let FrontendSchedule { active_units, direct, wide_threads, cold_sched } = schedule;
     let skip_pool_for_cold = (direct || wide_threads.is_some())
         && !crate::hotedit::rlib_has_valid_delta_baseline(compile_line, &job.cwd);
     if job.dress.tags.contains(&cold::STOCK_METADATA)
@@ -452,7 +483,8 @@ fn run_attempt(
     if poolable && let Some(plugin) = job.handoff.plugin.as_deref() {
         let mut pool_flags = job.dress.flags.clone();
         if let Some(pool_z) = resolve_pool_zthreads(job.handoff, compile_line, job.base_env, job.plugin_unit) {
-            set_injected_zthreads(&mut pool_flags, pool_z);
+            let effective_z = cold_sched.and_then(|s| s.zthreads).map_or(pool_z, |cz| cz.min(pool_z));
+            set_injected_zthreads(&mut pool_flags, effective_z);
         }
         let args: Vec<String> = compile_line.words.iter().cloned().chain(pool_flags.iter().cloned()).collect();
         let delta_rlib = (route == UnitRoute::Direct).then(|| compile_line.rlib_target()).flatten().filter(|p| p.exists());
@@ -503,66 +535,22 @@ fn run_attempt(
         active_units,
         host_logical_cpus(),
     ) {
-        set_injected_zthreads(&mut direct_flags, wide_threads.map_or(direct_z, |w| w.max(direct_z)));
+        let steered = cold_sched
+            .and_then(|s| s.zthreads)
+            .filter(|_| {
+                job.base_env.text(inject::RUSTC_THREADS_ENV).is_none()
+                    && job.base_env.text(names::CPU_FRONTEND).is_none()
+            })
+            .unwrap_or(direct_z);
+        set_injected_zthreads(&mut direct_flags, wide_threads.map_or(steered, |w| w.max(steered)));
     }
-    if job.plugin_unit
-        && job.programs.len() == 1
-        && let Some(plugin) = job.handoff.plugin.as_deref()
-    {
-        let args: Vec<String> = compile_line.words.iter().cloned().chain(direct_flags.iter().cloned()).collect();
-        let delta_rlib = (route == UnitRoute::Direct).then(|| compile_line.rlib_target()).flatten().filter(|p| p.exists());
-        let ask = CompileAsk {
-            rustc: &job.programs[0],
-            args: &args,
-            cwd: &job.cwd,
-            env,
-            engine_id: &job.handoff.engine_id,
-            plugin,
-            affinity: &job.krate,
-            delta_rlib: delta_rlib.as_deref(),
-            changed_files: &[],
-            prune_untouched: !job.handoff.prune_off,
-        };
-        let mut shaped = crate::hotedit::shape_request(&ask);
-        if let Some(artifact) = shaped.delta_rlib.as_deref() {
-            // Set right before spawning direct `rustc` (after `dress_unit` and `key_unit`),
-            // so `kept_from_plugin` never strips it and depot keys stay untouched.
-            shaped.env.set(names::DELTA_BASELINE, artifact);
-        } else {
-            shaped.env.remove(names::DELTA_BASELINE);
-        }
-        let extra_appended: Vec<String>;
-        let replaced_words: Vec<OsString>;
-        let (spawn_words, spawn_extra): (&[OsString], &[String]) = if shaped.args == args {
-            (words, &direct_flags)
-        } else if shaped.args.len() > args.len() && shaped.args[..args.len()] == args[..] {
-            extra_appended = direct_flags
-                .iter()
-                .chain(&shaped.args[args.len()..])
-                .cloned()
-                .collect();
-            (words, &extra_appended)
-        } else {
-            replaced_words = shaped.args.iter().map(OsString::from).collect();
-            (&replaced_words, &[])
-        };
-        let direct_started = SystemTime::now();
-        let line = CompileLine {
-            programs: job.programs,
-            words: spawn_words,
-            extra: spawn_extra,
-            extra_os: &job.dress.os_flags,
-            cwd: None,
-        };
-        let outcome = spawn_compiler(&line, &shaped.env, relay, None);
-        if outcome.succeeded() && shaped.delta_rlib.is_some() {
-            crate::pool::note_direct_served(shaped.delta_rlib, outcome.exit, direct_started);
-        }
-        return (outcome, false);
+    let lower_offpath = cold_sched.is_some_and(|s| s.lower_priority);
+    if let Some(res) = inflight_client::run_direct_plugin_compile(job, compile_line, words, &direct_flags, route, env, relay, cold_sched, depot, key, started, handed_off_rmeta) {
+        return res;
     }
     let record = crate::hotedit::analysis::prepare(job, &mut direct_flags);
     let line = CompileLine { programs: job.programs, words, extra: &direct_flags, extra_os: &job.dress.os_flags, cwd: None };
-    let outcome = spawn_compiler(&line, env, relay, None);
+    let outcome = spawn_compiler_with_priority(&line, env, relay, None, lower_offpath);
     if outcome.succeeded() && let Some(path) = record {
         crate::hotedit::analysis::record_unit(job, &direct_flags, &path);
     }
@@ -669,9 +657,21 @@ fn drive_unit(split: &ProgramWords, line: &RustcLine, handoff: &Handoff, env: &C
     // and for non-linking dev-cutoff units only flush when a sibling `.wz-iface`
     // sidecar actually exists (so cold registry crates without `.wz-iface` never
     // stall downstream libraries behind the whole `ShelfWorker` queue).
-    let links_depot_unit = route == UnitRoute::Depot && job.line.links_artifact() && !job.dress.redirected;
+    // Non-Whizzler linking units with `.rlib` externs wait for in-flight `.rlib`s before spawning.
+    if !job.plugin_unit
+        && job.line.links_artifact()
+        && let Err(err) = inflight_client::wait_extern_rlibs_if_needed(env, line)
+    {
+        voice.error(&err, None);
+        return 101;
+    }
+    let depot_empty_at_start = env.get(names::DEPOT_EMPTY).is_some();
+    let extern_rlib_pending =
+        job.plugin_unit && job.line.links_artifact() && inflight_client::any_extern_rlib_pending(env, line, &job.cwd);
+    let links_depot_unit = route == UnitRoute::Depot && job.line.links_artifact() && !job.dress.redirected && !extern_rlib_pending;
     let needs_dev_cutoff_wzids = depot_route::dev_cutoff_keying_eligible(&job);
     if depot.is_some()
+        && !depot_empty_at_start
         && (links_depot_unit || needs_dev_cutoff_wzids)
         && let Some(sock) = env.present_value(crate::frontdesk::shelf_worker::SHELF_SOCK_ENV)
         && line.externs.iter().any(|(_, path)| {
@@ -731,7 +731,12 @@ fn drive_unit(split: &ProgramWords, line: &RustcLine, handoff: &Handoff, env: &C
     };
     let isolated_impure = impure_note.as_deref().and_then(macronote::read_impure_note);
 
+    let defer_key_until_post_link = (extern_rlib_pending || (depot_empty_at_start && job.line.links_artifact()))
+        && route == UnitRoute::Depot
+        && depot.is_some()
+        && !job.dress.redirected;
     let key = match (route, depot.as_ref()) {
+        (UnitRoute::Depot, Some(_)) if defer_key_until_post_link => None,
         (UnitRoute::Depot, Some(_)) if isolated_impure.is_some() => {
             if let Some(note) = &isolated_impure {
                 say_explain(
@@ -750,7 +755,9 @@ fn drive_unit(split: &ProgramWords, line: &RustcLine, handoff: &Handoff, env: &C
         },
         _ => None,
     };
-    if let (Some(depot), Some(key)) = (depot.as_ref(), key.as_ref()) {
+    if !depot_empty_at_start
+        && let (Some(depot), Some(key)) = (depot.as_ref(), key.as_ref())
+    {
         let restoring = Instant::now();
         if let Some(found) = seek_hit(depot, key, &job) {
             match restore_hit(depot, &found, &job) {
@@ -811,11 +818,28 @@ fn drive_unit(split: &ProgramWords, line: &RustcLine, handoff: &Handoff, env: &C
     let standalone_key = keep_direct_delta.then(|| key.clone()).flatten();
     let key = key.filter(|_| !keep_direct_delta);
 
+    // Acquire priority-ordered compute seat BEFORE registering active unit or taking a
+    // SeatBoard slot so Spine crates jump ahead of queued Leaves without FIFO inversion.
+    let unit_rank = inflight_client::lookup_unit_rank(env, line, &job.krate);
+    let priority_seat = inflight_client::acquire_priority_seat(env, line, unit_rank);
     let coord_dir = resolve_coord_dir(env);
     let active_guard = coord_dir.as_deref().and_then(crate::budget::register_active_unit);
     let active_units = coord_dir.as_deref().map(crate::budget::active_unit_count).unwrap_or(1);
-    let seat = crate::budget::take_seat(env, SEAT_WAIT_LIMIT);
+    let seat_wait = if priority_seat.is_some()
+        && (unit_rank.is_some_and(|r| r.tier == crate::budget::critpath::CritPathTier::Spine)
+            || line.yields_exe()
+            || line.makes_macro_lib())
+    {
+        Duration::ZERO
+    } else {
+        SEAT_WAIT_LIMIT
+    };
+    let seat = crate::budget::take_seat(env, seat_wait);
+    let cold_sched = inflight_client::resolve_cold_sched(env, line, unit_rank, host_logical_cpus(), active_units);
     let mut child_env = job.dress.env.clone();
+    if let Some(tag) = cold_sched.and_then(inflight_client::ColdSchedDecision::spine_unit_tag) {
+        child_env.set(names::SPINE_UNIT, tag);
+    }
     if let Some(seat) = &seat {
         seat.pass_to_child(&mut child_env);
     }
@@ -839,11 +863,19 @@ fn drive_unit(split: &ProgramWords, line: &RustcLine, handoff: &Handoff, env: &C
     let compile_line = stripped_line.as_ref().unwrap_or(job.line);
     let stripped_rest = strip_inc.then(|| strip_incremental_args(&split.rest));
     let compile_args = stripped_rest.as_deref().unwrap_or(&split.rest);
-    let (outcome, pooled, published_rmeta) = run_compile(
-        &job, compile_line, compile_args, compile_route, &child_env, capture_diag, active_units,
-    );
+    let (outcome, pooled, published_rmeta) = match run_compile(&job, compile_line, compile_args, compile_route, &child_env, capture_diag, active_units, cold_sched, depot.as_ref(), key.as_ref(), started) {
+        CompileRunOutcome::HandedOff => {
+            drop(seat);
+            drop(active_guard);
+            drop(priority_seat);
+            inflight_client::finish_handed_off_unit(&job, line, start_us, compile_route.label(), &tag);
+            return 0;
+        }
+        CompileRunOutcome::Done(o, p, r) => (o, p, r),
+    };
     drop(seat);
     drop(active_guard);
+    drop(priority_seat);
     say_explain(&job, lines::explain_route(&job.krate, backend, compile_route.label(), if pooled { " (pool)" } else { "" }));
     if let Some(err) = &outcome.spawn_error {
         voice.say_error(&lines::rustc_spawn_failed(&split.programs[0], err));
@@ -857,6 +889,22 @@ fn drive_unit(split: &ProgramWords, line: &RustcLine, handoff: &Handoff, env: &C
     if macro_retry && let Some(note) = macro_note.as_deref() && macronote::drop_macro_note(note) {
         journal(&JournalEntry::HostMacro { what: "clear", krate: &job.krate });
     }
+    let key = if defer_key_until_post_link {
+        let needs_wzid_flush = line.externs.iter().any(|(_, path)| {
+            path.as_deref().is_some_and(|p| {
+                p.extension().is_some_and(|e| e.eq_ignore_ascii_case("rlib"))
+                    && wzid::read_wzid(&job.cwd.join(p)).is_none_or(|id| id.pending.is_some())
+            })
+        });
+        if needs_wzid_flush
+            && let Some(sock) = env.present_value(crate::frontdesk::shelf_worker::SHELF_SOCK_ENV)
+        {
+            crate::frontdesk::shelf_worker::flush_pending(Path::new(sock));
+        }
+        key_unit(&job).ok()
+    } else {
+        key
+    };
 
     let depinfo_path = line.depinfo_path();
     let depinfo_text = depinfo_path.as_deref().and_then(|p| std::fs::read_to_string(p).ok());

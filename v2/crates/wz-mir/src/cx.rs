@@ -205,7 +205,7 @@ pub struct ModuleState {
     pub dllimport_data: FxHashSet<DataId>,
     pub dllexport_funcs: FxHashSet<FuncId>,
     pub dllexport_data: FxHashSet<DataId>,
-    pub rodata_dedup: FxHashMap<[u8; 32], DataId>,
+    pub rodata_dedup: FxHashMap<u64, DataId>,
     pub anon_counter: u64,
 
     pub data_link_sections: FxHashMap<DataId, String>,
@@ -734,51 +734,34 @@ impl ModuleState {
         Self::materialize_hoisted_const_in(f, fb, ptr_int_ty, key)
     }
 
-    /// Finalizes every defined function (ensuring every block is non-empty and ends
-    /// with a valid terminator and recomputing CFG edges) and constructs the [`WzModule`].
-    pub fn into_wz_module(mut self) -> WzModule {
-        // 1. Ensure every defined function has at least `bb0`, every block ends with a
-        //    valid terminator, and unreachable / orphaned EH pad blocks (`CleanupPad`,
-        //    `CatchSwitch`, `CatchPad`, `LandingPad` with 0 incoming unwind edges) are
-        //    pruned cleanly before verification and optimization.
+    /// Finalizes every defined function and constructs the [`WzModule`].
+    pub fn into_wz_module(self) -> WzModule {
+        self.into_wz_module_with_cfg(true)
+    }
+
+    pub(crate) fn into_wz_module_with_cfg(mut self, need_cfg: bool) -> WzModule {
         for func in &mut self.module.functions {
+            let unreach = Inst {
+                op: Opcode::Unreachable, flags: InstFlags::NONE,
+                result: ValueId::INVALID, ops_start: 0, ops_len: 0, aux: 0,
+            };
             if func.blocks.is_empty() {
                 let bb0 = func.create_block();
-                func.append_inst(
-                    bb0,
-                    Inst {
-                        op: Opcode::Unreachable,
-                        flags: InstFlags::NONE,
-                        result: ValueId::INVALID,
-                        ops_start: 0,
-                        ops_len: 0,
-                        aux: 0,
-                    },
-                );
+                func.append_inst(bb0, unreach);
             } else {
-                let num_blocks = func.blocks.len();
-                for bb_idx in 0..num_blocks {
-                    let bb = BlockId::from_usize(bb_idx);
+                for bb_idx in 0..func.blocks.len() {
                     let needs_term = match func.blocks[bb_idx].last_inst {
                         id if id.is_invalid() => true,
                         id => !func.insts[id.index()].op.is_terminator(),
                     };
                     if needs_term {
-                        func.append_inst(
-                            bb,
-                            Inst {
-                                op: Opcode::Unreachable,
-                                flags: InstFlags::NONE,
-                                result: ValueId::INVALID,
-                                ops_start: 0,
-                                ops_len: 0,
-                                aux: 0,
-                            },
-                        );
+                        func.append_inst(BlockId::from_usize(bb_idx), unreach);
                     }
                 }
             }
-            if let Some(remap) = crate::cfg_prune::prune_dead_blocks_and_eh_pads(func) {
+            if let Some(remap) =
+                crate::cfg_prune::prune_dead_blocks_and_eh_pads_with_cfg(func, need_cfg)
+            {
                 if !self.debug.var_bindings.is_empty() {
                     let fid = func.id;
                     self.debug.var_bindings.retain_mut(|b| {
@@ -794,7 +777,7 @@ impl ModuleState {
                         }
                     });
                 }
-            } else {
+            } else if need_cfg {
                 func.recompute_cfg();
             }
         }
@@ -862,11 +845,8 @@ impl ModuleState {
             }
         }
 
-        // 3. Collapse trivial 2-block straight-line `bb0 -> Jump(bb1)` functions into a
-        //    single entry block `bb0` so `-O0` builds hit `wz-regalloc`'s zero-heap 1-block
-        //    fast path directly and avoid an unnecessary block jump.
         for func in &mut self.module.functions {
-            crate::cfg_prune::collapse_trivial_two_block_func(func, &mut self.debug);
+            crate::cfg_prune::collapse_trivial_two_block_func_with_cfg(func, &mut self.debug, need_cfg);
         }
 
         WzModule {
@@ -919,6 +899,11 @@ pub struct WzCodegenCx<'tcx> {
     /// lexical scopes, vtable debug names, and flat `inst_locs`). Mapped cleanly with
     /// [`Self::set_debug_line_tables_only`] / [`Self::debug_line_tables_only`].
     pub record_var_dbg: Cell<bool>,
+    /// True when optimizer-only IR metadata (`value_ranges`, `NON_NULL`, cold-block hints)
+    /// should be emitted (any `opt-level != 0`, LTO, or IR/bitcode dump).
+    pub emit_opt_meta: bool,
+    /// True when `LifetimeStart`/`LifetimeEnd` markers should be emitted.
+    pub emit_lifetimes: bool,
 }
 
 impl<'tcx> WzCodegenCx<'tcx> {
@@ -943,6 +928,13 @@ impl<'tcx> WzCodegenCx<'tcx> {
         let target = target_spec_from_sess(tcx.sess);
         let mut state = ModuleState::new(cgu_name, target);
         state.debug.line_tables_only = !record_var_dbg;
+        let emit_opt_meta = tcx.sess.opts.optimize != rustc_session::config::OptLevel::No
+            || tcx.sess.lto() != rustc_session::config::Lto::No
+            || tcx.sess.opts.cg.save_temps
+            || tcx.sess.opts.output_types.contains_key(&rustc_session::config::OutputType::LlvmAssembly)
+            || tcx.sess.opts.output_types.contains_key(&rustc_session::config::OutputType::Bitcode)
+            || std::env::var_os("WZ_MIR_DUMP_IR_DIR").is_some();
+        let emit_lifetimes = emit_opt_meta || state.zero_init_slots;
         Self {
             tcx,
             target,
@@ -956,6 +948,8 @@ impl<'tcx> WzCodegenCx<'tcx> {
             alloc_id_cache: RefCell::new(RustcFxHashMap::default()),
             record_ir_dbg_anchors,
             record_var_dbg: Cell::new(record_var_dbg),
+            emit_opt_meta,
+            emit_lifetimes,
         }
     }
 
@@ -988,7 +982,11 @@ impl<'tcx> WzCodegenCx<'tcx> {
     }
 
     pub fn finalize(self) -> WzModule {
-        self.state.into_inner().into_wz_module()
+        let need_cfg = self.tcx.sess.opts.optimize != rustc_session::config::OptLevel::No
+            || cfg!(debug_assertions)
+            || std::env::var_os("WHIZZLER_VERIFY_IR").is_some()
+            || std::env::var_os("WHIZZLER_V2_EMITTER").is_some();
+        self.state.into_inner().into_wz_module_with_cfg(need_cfg)
     }
 
     /// Appends a module-level `global_asm!` template string to the IR module.

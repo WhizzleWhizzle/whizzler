@@ -86,6 +86,11 @@ impl PathTemplates {
         Some(out)
     }
 
+    /// Returns raw `(spelling, token)` pairs in longest-first replacement order.
+    pub fn raw_pairs(&self) -> Vec<(String, String)> {
+        self.pairs.clone()
+    }
+
     fn rebuild_first_byte_index(&mut self) {
         self.first_bytes = [0u64; 4];
         self.unique_first = [0u8; 3];

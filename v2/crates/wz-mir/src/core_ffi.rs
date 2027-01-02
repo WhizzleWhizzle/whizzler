@@ -30,6 +30,7 @@ use crate::repr::{WzDebugLoc, WzDebugScope, WzDebugVar};
 pub const EXPECTED_CORE_ABI_VERSION: u32 = 1;
 const WZ_CORE_FEAT_WZIR_UNHASHED: u64 = 1 << 0;
 const WZ_CORE_FEAT_WZCM_COMPACT_DEBUG: u64 = 1 << 1;
+const WZ_CORE_FEAT_WZIR_FAST_BULK: u64 = 1 << 3;
 /// Environment variable overriding the path to `libwhizzler_core`.
 pub const CORE_LIB_ENV: &str = "WHIZZLER_CORE_LIB";
 
@@ -516,10 +517,15 @@ impl CoreLib {
         self.features & WZ_CORE_FEAT_WZCM_COMPACT_DEBUG != 0
     }
 
+    pub fn supports_fast_bulk_wzir(&self) -> bool {
+        self.features & WZ_CORE_FEAT_WZIR_FAST_BULK != 0
+    }
+
     pub(crate) fn encode_for_emit(&self, m: &WzModule, native_only: bool) -> Result<Vec<u8>, String> {
         encode_wz_module_wire_with_opts(
             m,
             native_only && self.supports_unhashed_wzir(),
+            native_only && self.supports_fast_bulk_wzir(),
             self.supports_compact_debug(),
         )
     }
@@ -937,12 +943,13 @@ const WZCM_FLAG_DLL_STORAGE: u16 = 1 << 3;
 
 /// Encodes a [`WzModule`] into compact binary `WZCM` v1 bytes for `libwhizzler_core`.
 pub fn encode_wz_module_wire(m: &WzModule) -> Result<Vec<u8>, String> {
-    encode_wz_module_wire_with_opts(m, false, false)
+    encode_wz_module_wire_with_opts(m, false, false, false)
 }
 
 pub fn encode_wz_module_wire_with_opts(
     m: &WzModule,
     unhashed_ir: bool,
+    fast_bulk_ir: bool,
     compact_debug: bool,
 ) -> Result<Vec<u8>, String> {
     let is_deferred_lazy = m.ir.global_asm.is_empty()
@@ -968,6 +975,7 @@ pub fn encode_wz_module_wire_with_opts(
             &m.dllexport_data,
         ),
         unhashed_ir,
+        fast_bulk_ir,
         compact_debug,
     )
 }
@@ -1003,6 +1011,7 @@ pub fn encode_wz_module_parts_wire(
         (&empty_funcs, &empty_data, &empty_funcs, &empty_data),
         false,
         false,
+        false,
     )
 }
 
@@ -1026,6 +1035,7 @@ fn encode_wz_module_parts_wire_with_dll(
         &FxHashSet<DataId>,
     ),
     unhashed_ir: bool,
+    fast_bulk_ir: bool,
     compact_debug: bool,
 ) -> Result<Vec<u8>, String> {
     let (dllimport_funcs, dllimport_data, dllexport_funcs, dllexport_data) = dll;
@@ -1058,7 +1068,9 @@ fn encode_wz_module_parts_wire_with_dll(
     let len_pos = out.len();
     put_u32(&mut out, 0);
     let ir_start = out.len();
-    if unhashed_ir {
+    if fast_bulk_ir {
+        wz_ir::codec::encode_module_fast_inproc_into(ir, &mut out);
+    } else if unhashed_ir {
         wz_ir::codec::encode_module_unhashed_into(ir, &mut out);
     } else {
         encode_module_into(ir, &mut out);

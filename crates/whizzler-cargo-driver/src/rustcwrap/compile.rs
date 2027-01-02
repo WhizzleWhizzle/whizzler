@@ -34,7 +34,7 @@ impl CompileVerdict {
 
 /// Match rustc's JSON artifact event, including the reason-based form. The
 /// caller computes the destination from rustc's argv, never from a diagnostic.
-pub(super) fn metadata_ready(line: &[u8], cwd: &Path, expected: &Path) -> bool {
+pub(crate) fn metadata_ready(line: &[u8], cwd: &Path, expected: &Path) -> bool {
     let Ok(event) = serde_json::from_slice::<serde_json::Value>(line) else { return false };
     if event["$message_type"] != "artifact" && event["reason"] != "emit-artifact" {
         return false;
@@ -310,8 +310,23 @@ fn exit_of(status: std::process::ExitStatus) -> (i32, bool) {
 
 /// Spawns the compiler and relays its output; `stdin` feeds a probe's standard input.
 pub fn spawn_compiler(line: &CompileLine<'_>, env: &ConductorEnv, relay: &mut DiagRelay<'_>, stdin: Option<&[u8]>) -> CompileVerdict {
+    spawn_compiler_with_priority(line, env, relay, stdin, false)
+}
+
+/// Like [`spawn_compiler`], optionally lowering child scheduling priority (`nice +10`) for
+/// off-path cold leaf crates without throttling idle P-cores.
+pub fn spawn_compiler_with_priority(
+    line: &CompileLine<'_>,
+    env: &ConductorEnv,
+    relay: &mut DiagRelay<'_>,
+    stdin: Option<&[u8]>,
+    lower_offpath: bool,
+) -> CompileVerdict {
     let started = Instant::now();
     let (mut cmd, _rsp_guard) = line.command_with_rsp(env);
+    if lower_offpath {
+        crate::budget::critpath::lower_offpath_child_priority(&mut cmd);
+    }
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     cmd.stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::inherit() });
     let mut child = match cmd.spawn() {

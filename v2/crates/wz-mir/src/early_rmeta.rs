@@ -74,9 +74,18 @@ const EARLY_RMETA_TRACE_ENV: &str = "WHIZZLER_EARLY_RMETA_TRACE";
 /// heavyweight libraries where body-check deferral unblocks deep downstream subgraphs.
 pub const DEFAULT_MIN_DEFERRABLE_FNS: usize = 500;
 
+/// Minimum deferrable function count for critical-path spine libraries (`__WHIZZLER_SPINE_UNIT=1`)
+/// so tiny or generic-only spine crates retain `share_generics` while heavyweight tail spine
+/// libraries publish `.rmeta` early.
+pub const SPINE_MIN_DEFERRABLE_FNS: usize = 80;
+
 /// Minimum share denominator for threshold-gated early `.rmeta` activation:
 /// `deferrable_fns * MIN_DEFERRABLE_SHARE_DENOM >= total_body_owners` (`>= 25%`).
 pub const MIN_DEFERRABLE_SHARE_DENOM: usize = 4;
+
+/// Internal driver tag marking critical-path spine libraries (`"1"`) vs off-spine
+/// libraries (`"off_spine"`).
+const SPINE_UNIT_ENV: &str = "__WHIZZLER_SPINE_UNIT";
 
 /// Parsed configuration from [`EARLY_RMETA_ENV`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -207,8 +216,9 @@ mod imp {
     use rustc_data_structures::sync::{par_fns, par_for_each_in, par_join};
     use rustc_hash::FxHashSet;
     use rustc_hir::def::DefKind;
-    use rustc_hir::def_id::{LOCAL_CRATE, LocalDefId, LocalDefIdSet};
+    use rustc_hir::def_id::{LOCAL_CRATE, LocalDefId, LocalDefIdSet, LocalModId};
     use rustc_interface::passes::emit_delayed_lints;
+    use rustc_lint_defs::Level;
     use rustc_metadata::creader::CStore;
     use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
     use rustc_middle::middle::exported_symbols::{ExportedSymbol, SymbolExportInfo};
@@ -218,7 +228,7 @@ mod imp {
     use rustc_middle::util::Providers;
     use super::{rustc_hir_analysis, rustc_lint, rustc_passes};
     use rustc_passes::{abi_test, layout_test};
-    use rustc_session::config::{InliningThreshold, Lto, OptLevel, OutputType};
+    use rustc_session::config::{InliningThreshold, JsonUnusedExterns, Lto, OptLevel, OutputType};
     use rustc_span::{ErrorGuaranteed, sym};
     use rustc_structures::CrateType;
     use rustc_target::spec::PanicStrategy;
@@ -240,6 +250,7 @@ mod imp {
         &'tcx rustc_data_structures::fx::FxIndexMap<LocalDefId, ty::DefinitionSiteHiddenType<'tcx>>,
         ErrorGuaranteed,
     >;
+    type LintModProvider = for<'tcx> fn(TyCtxt<'tcx>, LocalModId);
 
     static STOCK_ANALYSIS: RwLock<Option<AnalysisProvider>> = RwLock::new(None);
     static STOCK_REQUIRED_PANIC: RwLock<Option<RequiredPanicStrategyProvider>> = RwLock::new(None);
@@ -248,6 +259,38 @@ mod imp {
         RwLock::new(None);
     static STOCK_TYPECK_ROOT: RwLock<Option<TypeckRootProvider>> = RwLock::new(None);
     static STOCK_MIR_BORROWCK: RwLock<Option<MirBorrowckProvider>> = RwLock::new(None);
+    static STOCK_LINT_MOD: RwLock<Option<LintModProvider>> = RwLock::new(None);
+
+    /// True when `--cap-lints allow` suppresses every lint (no `--force-warn`, no
+    /// unused-externs JSON report, `-O0`, non-test, non-rustdoc) so pure-lint queries
+    /// (`lint_mod`, `check_mod_deathness`, `emit_delayed_lints`) are guaranteed no-ops
+    /// with zero effect on errors, warnings, or generated code.
+    fn lints_fully_capped_to_allow(tcx: TyCtxt<'_>) -> bool {
+        let sess = tcx.sess;
+        sess.opts.optimize == OptLevel::No
+            && sess.opts.lint_cap == Some(Level::Allow)
+            && !sess.opts.lint_opts.iter().any(|(name, lvl)| {
+                *lvl == Level::ForceWarn
+                    && !(matches!(sess.opts.json_unused_externs, JsonUnusedExterns::Silent)
+                        && name.replace('-', "_") == "unused_crate_dependencies")
+            })
+            && matches!(sess.opts.json_unused_externs, JsonUnusedExterns::Silent)
+            && !sess.opts.test
+            && !sess.opts.actually_rustdoc
+            && sess.dcx().has_errors_or_delayed_bugs().is_none()
+    }
+
+    fn capped_allow_lint_mod<'tcx>(tcx: TyCtxt<'tcx>, mod_id: LocalModId) {
+        if lints_fully_capped_to_allow(tcx) {
+            return;
+        }
+        let stock = STOCK_LINT_MOD
+            .read()
+            .ok()
+            .and_then(|g| *g)
+            .expect("wz-mir early_rmeta: stock lint_mod provider missing");
+        stock(tcx, mod_id);
+    }
 
     #[derive(Default)]
     struct SessionState {
@@ -349,6 +392,15 @@ mod imp {
             *slot = Some(cur_cci);
         }
 
+        let cur_lint = providers.queries.lint_mod;
+        if !std::ptr::fn_addr_eq(cur_lint, capped_allow_lint_mod as LintModProvider)
+            && let Ok(mut slot) = STOCK_LINT_MOD.write()
+        {
+            *slot = Some(cur_lint);
+        }
+        providers.queries.lint_mod = capped_allow_lint_mod;
+        providers.queries.cross_crate_inlinable = early_cross_crate_inlinable;
+
         if matches!(current_policy(), EarlyRmetaPolicy::Disabled) {
             return;
         }
@@ -356,7 +408,6 @@ mod imp {
         providers.queries.analysis = early_analysis;
         providers.queries.required_panic_strategy = early_required_panic_strategy;
         providers.queries.exported_generic_symbols = early_exported_generic_symbols;
-        providers.queries.cross_crate_inlinable = early_cross_crate_inlinable;
 
         if trace_enabled() {
             let cur_tck = providers.queries.typeck_root;
@@ -456,8 +507,23 @@ mod imp {
             && !attrs.flags.contains(CodegenFnAttrFlags::TRACK_CALLER)
     }
 
+    fn session_allows_inline_hint_suppression(tcx: TyCtxt<'_>) -> bool {
+        let opts = &tcx.sess.opts;
+        opts.optimize == OptLevel::No
+            && !opts.test
+            && opts.incremental.is_none()
+            && opts.output_types.should_codegen()
+            && !opts.unstable_opts.no_codegen
+            && tcx.sess.lto() == Lto::No
+            && !opts.cg.linker_plugin_lto.enabled()
+            && !opts.actually_rustdoc
+            && tcx.crate_types() == [CrateType::Rlib]
+    }
+
     fn early_cross_crate_inlinable(tcx: TyCtxt<'_>, def_id: LocalDefId) -> bool {
-        if is_active(tcx) && is_suppressible_inline_hint(tcx, def_id) {
+        if (is_active(tcx) || session_allows_inline_hint_suppression(tcx))
+            && is_suppressible_inline_hint(tcx, def_id)
+        {
             return false;
         }
         call_stock_cross_crate_inlinable(tcx, def_id)
@@ -746,13 +812,33 @@ mod imp {
         }
 
         let krate = tcx.crate_name(LOCAL_CRATE);
+        let spine_tag = std::env::var(super::SPINE_UNIT_ENV).ok();
+        let is_spine = spine_tag.as_deref() == Some("1");
+        let is_off_spine = matches!(spine_tag.as_deref(), Some("off_spine" | "spine_hub" | "hub"));
         let matched = match &policy {
             EarlyRmetaPolicy::Disabled => false,
             EarlyRmetaPolicy::AllowList(_) => policy.matches_crate(krate.as_str(), 0, 0),
             EarlyRmetaPolicy::Threshold { min_deferrable_fns: 0 } => true,
-            EarlyRmetaPolicy::Threshold { .. } => {
-                let (deferrable, total) = count_deferrable_fns(tcx);
-                policy.matches_crate(krate.as_str(), deferrable, total)
+            EarlyRmetaPolicy::Threshold { min_deferrable_fns } => {
+                // On critical-path spine libraries (`__WHIZZLER_SPINE_UNIT=1`), use a
+                // lowered deferrable-function floor (still requiring >= 25% deferrable
+                // share) so tiny/generic-heavy crates retain `share_generics` while
+                // heavyweight spine libraries unblock downstream crates at check latency.
+                if *min_deferrable_fns == super::DEFAULT_MIN_DEFERRABLE_FNS {
+                    if is_spine {
+                        let (deferrable, total) = count_deferrable_fns(tcx);
+                        deferrable >= super::SPINE_MIN_DEFERRABLE_FNS
+                            && deferrable.saturating_mul(super::MIN_DEFERRABLE_SHARE_DENOM) >= total
+                    } else if is_off_spine {
+                        false
+                    } else {
+                        let (deferrable, total) = count_deferrable_fns(tcx);
+                        policy.matches_crate(krate.as_str(), deferrable, total)
+                    }
+                } else {
+                    let (deferrable, total) = count_deferrable_fns(tcx);
+                    policy.matches_crate(krate.as_str(), deferrable, total)
+                }
             }
         };
         if !matched {
@@ -916,13 +1002,16 @@ mod imp {
             guar.raise_fatal();
         }
 
+        let skip_capped_lints = lints_fully_capped_to_allow(tcx);
         sess.time("misc_checking_3", || {
             par_fns(&mut [
                 &mut || {
-                    CStore::from_tcx(tcx).report_unused_deps(tcx);
-                    sess.time("emit_ast_lowering_delayed_lints", || {
-                        emit_delayed_lints(tcx);
-                    });
+                    if !skip_capped_lints {
+                        CStore::from_tcx(tcx).report_unused_deps(tcx);
+                        sess.time("emit_ast_lowering_delayed_lints", || {
+                            emit_delayed_lints(tcx);
+                        });
+                    }
                     tcx.par_hir_for_each_module(|module| {
                         tcx.ensure_ok().check_mod_attrs(module);
                         tcx.ensure_ok().check_mod_unstable_api_usage(module);
@@ -937,14 +1026,18 @@ mod imp {
                             });
                         },
                         &mut || {
-                            tcx.par_hir_for_each_module(|module| {
-                                tcx.ensure_ok().check_mod_deathness(module)
-                            });
+                            if !skip_capped_lints {
+                                tcx.par_hir_for_each_module(|module| {
+                                    tcx.ensure_ok().check_mod_deathness(module)
+                                });
+                            }
                         },
                         &mut || {
-                            sess.time("lint_checking", || {
-                                rustc_lint::check_crate(tcx);
-                            });
+                            if !skip_capped_lints {
+                                sess.time("lint_checking", || {
+                                    rustc_lint::check_crate(tcx);
+                                });
+                            }
                         },
                         &mut || {
                             tcx.ensure_ok().clashing_extern_declarations(());
@@ -959,7 +1052,9 @@ mod imp {
                     });
                 },
             ]);
-            sess.time("check_lint_expectations", || tcx.ensure_ok().check_expectations(None));
+            if !skip_capped_lints {
+                sess.time("check_lint_expectations", || tcx.ensure_ok().check_expectations(None));
+            }
             let _ = tcx.all_diagnostic_items(());
             let _ = tcx.all_canonical_symbols(());
         });

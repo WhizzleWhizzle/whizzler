@@ -48,6 +48,8 @@ pub const DEV_DYLIB: &str = "WHIZZLER_DEV_DYLIB";
 pub const DEV_EARLY_CUTOFF: &str = "WHIZZLER_DEV_EARLY_CUTOFF";
 pub const FAST_DEPS_SKIP: &str = "WHIZZLER_FAST_DEPS_SKIP";
 pub const SCOPED_TESTS: &str = "WHIZZLER_SCOPED_TESTS";
+pub const CRITPATH: &str = "WHIZZLER_CRITPATH";
+pub const EARLY_START: &str = "WHIZZLER_EARLY_START";
 pub const PGO: &str = "WHIZZLER_PGO";
 pub const PGO_PROFILE: &str = "WHIZZLER_PGO_PROFILE";
 pub const PGO_OUT: &str = "WHIZZLER_PGO_OUT";
@@ -186,6 +188,18 @@ pub const CLOCK_RUN_ID: &str = "__WHIZZLER_TIMINGS_ID";
 pub const CPU_BACKEND_LANES: &str = "__WHIZZLER_BACKEND_THREADS";
 /// Build-start live available host RAM snapshot (MiB) shared between Zygote and pool requests.
 pub const ZYGOTE_AVAIL_MB: &str = "__WHIZZLER_ZYGOTE_AVAIL_MB";
+/// Per-build TSV table of critical-path crate priority tiers (`<crate>\t<tier>\t<weight>`).
+pub const CRITPATH_FILE: &str = "__WHIZZLER_CRITPATH_FILE";
+/// Per-build 64-byte `mmap` coordination page tracking active spine frontends and bg rlibs.
+pub const SCHED_SHM: &str = "__WHIZZLER_SCHED_SHM";
+/// Per-build Unix domain socket path for `frontdesk::inflight` background `.rlib` coordination.
+pub const INFLIGHT_SOCK: &str = "__WHIZZLER_INFLIGHT_SOCK";
+/// Requests atomic temp-file + `rename` `.rlib` emission in `wz-mir` for handed-off libraries.
+pub const EARLY_RLIB_ATOMIC: &str = "__WHIZZLER_EARLY_RLIB_ATOMIC";
+/// Marks a critical-path spine library for lowered `early_rmeta` activation thresholds.
+pub const SPINE_UNIT: &str = "__WHIZZLER_SPINE_UNIT";
+/// Marks a cold build whose depot had zero units at build start (skips futile hit probes).
+pub const DEPOT_EMPTY: &str = "__WHIZZLER_DEPOT_EMPTY";
 
 // ---- build path: contract knobs the front end derives (§3.2.1) -------------------
 pub const LTO: &str = "WHIZZLER_LTO";

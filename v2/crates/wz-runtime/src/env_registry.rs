@@ -220,6 +220,8 @@ const WHIZZLER_VARS: &[CanonicalWhizzlerSpec] = &[
     CanonicalWhizzlerSpec { name: "WHIZZLER_DEV_LAZY", kind: CanonicalKind::Codegen, readers: Readers::DRIVER.union(Readers::COMPILER), lto_cache_safe: false, description: "Enable lazy dev-mode codegen on demand" },
     CanonicalWhizzlerSpec { name: "WHIZZLER_DEV_EARLY_CUTOFF", kind: CanonicalKind::Codegen, readers: Readers::DRIVER.union(Readers::COMPILER), lto_cache_safe: false, description: "Dev/test-only -O0 Cargo rmeta early cutoff and downstream depot reuse (default on; 0 disables)" },
     CanonicalWhizzlerSpec { name: "WHIZZLER_SCOPED_TESTS", kind: CanonicalKind::DriverOnly, readers: Readers::DRIVER, lto_cache_safe: true, description: "Default-on compiler call-graph test scoping for warm whizzler test runs (0 disables)" },
+    CanonicalWhizzlerSpec { name: "WHIZZLER_CRITPATH", kind: CanonicalKind::DriverOnly, readers: Readers::DRIVER, lto_cache_safe: true, description: "Default-on cold debug critical-path thread and priority steering (0 disables)" },
+    CanonicalWhizzlerSpec { name: "WHIZZLER_EARLY_START", kind: CanonicalKind::DriverOnly, readers: Readers::DRIVER, lto_cache_safe: true, description: "Default-on cold debug early binary and proc-macro start via background rlib handoff (0 disables)" },
     CanonicalWhizzlerSpec { name: "WHIZZLER_LAZY_LIBS", kind: CanonicalKind::Codegen, readers: Readers::DRIVER.union(Readers::COMPILER), lto_cache_safe: false, description: "Enable lazy rlib materialization for dev builds" },
     CanonicalWhizzlerSpec { name: "WHIZZLER_DEBUGINFO", kind: CanonicalKind::Codegen, readers: Readers::COMPILER, lto_cache_safe: false, description: "Whizzler v2 debug information emission override" },
     CanonicalWhizzlerSpec { name: "WHIZZLER_FALLBACK", kind: CanonicalKind::DriverOnly, readers: Readers::DRIVER.union(Readers::COMPILER), lto_cache_safe: true, description: "Fallback policy for unsupported backend constructs: off, llvm (or 1), or forbid" },
@@ -494,6 +496,42 @@ const STANDARD_VARS: &[EnvSpec] = &[
         class: NEUTRAL,
         disables_lto_object_cache: false,
         description: "Build-start live available host RAM snapshot in MiB for consistent Zygote sizing",
+    },
+    EnvSpec {
+        name: "__WHIZZLER_CRITPATH_FILE",
+        class: NEUTRAL,
+        disables_lto_object_cache: false,
+        description: "Per-build TSV table of critical-path crate priority tiers and bottom-level weights",
+    },
+    EnvSpec {
+        name: "__WHIZZLER_SCHED_SHM",
+        class: NEUTRAL,
+        disables_lto_object_cache: false,
+        description: "Per-build 64-byte shared-memory coordination page for active spine frontend counters",
+    },
+    EnvSpec {
+        name: "__WHIZZLER_INFLIGHT_SOCK",
+        class: NEUTRAL,
+        disables_lto_object_cache: false,
+        description: "Per-build Unix domain socket path for frontdesk background rlib handoff and link barriers",
+    },
+    EnvSpec {
+        name: "__WHIZZLER_EARLY_RLIB_ATOMIC",
+        class: NEUTRAL,
+        disables_lto_object_cache: false,
+        description: "Requests atomic temporary-file plus rename rlib archive writing for backgrounded libraries",
+    },
+    EnvSpec {
+        name: "__WHIZZLER_SPINE_UNIT",
+        class: NEUTRAL,
+        disables_lto_object_cache: false,
+        description: "Marks a critical-path spine library eligible for lowered early-rmeta thresholds",
+    },
+    EnvSpec {
+        name: "__WHIZZLER_DEPOT_EMPTY",
+        class: NEUTRAL,
+        disables_lto_object_cache: false,
+        description: "Marks a cold build whose depot had zero units at start so empty-depot lookups can be skipped",
     },
 ];
 

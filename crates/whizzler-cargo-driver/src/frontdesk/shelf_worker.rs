@@ -100,7 +100,7 @@ mod imp {
     const AUTH_TOKEN_HEX_LEN: usize = 64;
     #[cfg(windows)]
     const MAX_ENDPOINT_FILE_BYTES: u64 = 1024;
-    const QUEUE_CAPACITY: usize = 64;
+    const QUEUE_CAPACITY: usize = 512;
     #[cfg(unix)]
     const CC_QUEUE_CAPACITY: usize = 512;
     const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(5);

@@ -330,6 +330,7 @@ fn finish_abi_with_params<'tcx>(
         ir_ret_attrs,
     } = parts;
     let ptr_bytes = cx.target.pointer_bytes() as u32;
+    let check_noalias = cx.tcx.sess.opts.optimize != rustc_session::config::OptLevel::No;
     let mut fixed_ir_params = ir_params.len();
 
     for (arg_i, arg) in fn_abi.args.iter().enumerate() {
@@ -338,10 +339,13 @@ fn finish_abi_with_params<'tcx>(
             PassMode::Ignore => {}
             PassMode::Direct(attrs) => {
                 let wz_ty = cx.immediate_backend_type(arg.layout);
-                let block_noalias = ty_contains_unfreeze_pointee(cx, arg.layout.ty, 0);
                 let start = ir_params.len();
                 match wz_ty {
                     WzType::Ir(ir_ty) => {
+                        let block_noalias = !check_noalias
+                            || ir_ty != TypeId::PTR
+                            || !attrs.contains(ArgAttribute::NoAlias)
+                            || ty_contains_unfreeze_pointee(cx, arg.layout.ty, 0);
                         ir_params.push(ir_ty);
                         ir_param_attrs.push(direct_param_attrs(ir_ty, attrs));
                         logical_params.push((start, 1, wz_ty));
@@ -350,6 +354,11 @@ fn finish_abi_with_params<'tcx>(
                     other => {
                         // SoftVec passed directly: decompose into lane IR params or pass packed int.
                         let (elems, _offsets) = cx.flatten_soft_vec_params(other);
+                        let has_ptr_noalias = check_noalias
+                            && attrs.contains(ArgAttribute::NoAlias)
+                            && elems.contains(&TypeId::PTR);
+                        let block_noalias =
+                            !has_ptr_noalias || ty_contains_unfreeze_pointee(cx, arg.layout.ty, 0);
                         let count = elems.len();
                         for &et in &elems {
                             ir_params.push(et);
@@ -365,7 +374,13 @@ fn finish_abi_with_params<'tcx>(
                 let tb = cx.scalar_pair_element_backend_type(arg.layout, 1, true);
                 let ir_a = ta.as_ir().expect("pair element 0 must be IR scalar");
                 let ir_b = tb.as_ir().expect("pair element 1 must be IR scalar");
-                let (block_a, block_b) = pair_noalias_blocked(cx, arg.layout.ty);
+                let need_a = check_noalias && ir_a == TypeId::PTR && a_attrs.contains(ArgAttribute::NoAlias);
+                let need_b = check_noalias && ir_b == TypeId::PTR && b_attrs.contains(ArgAttribute::NoAlias);
+                let (block_a, block_b) = if need_a || need_b {
+                    pair_noalias_blocked(cx, arg.layout.ty)
+                } else {
+                    (true, true)
+                };
 
                 let s0 = ir_params.len();
                 ir_params.push(ir_a);
@@ -746,6 +761,9 @@ pub fn compute_param_deref<'tcx>(
     fn_abi: &FnAbi<'tcx, Ty<'tcx>>,
     sig_def: &WzFnSigDef,
 ) -> Vec<(u32, u32, u32)> {
+    if cx.tcx.sess.opts.optimize == rustc_session::config::OptLevel::No {
+        return Vec::new();
+    }
     let mut ir_idx: usize = match &fn_abi.ret.mode {
         PassMode::Ignore | PassMode::Pair(_, _) => 0,
         #[cfg(wz_rustc_1_101_plus)]
@@ -853,6 +871,9 @@ pub fn compute_param_ranges<'tcx>(
     fn_abi: &FnAbi<'tcx, Ty<'tcx>>,
     sig_def: &WzFnSigDef,
 ) -> Vec<(u32, wz_ir::ValueRange)> {
+    if cx.tcx.sess.opts.optimize == rustc_session::config::OptLevel::No {
+        return Vec::new();
+    }
     let mut ir_idx: usize = match &fn_abi.ret.mode {
         PassMode::Ignore | PassMode::Pair(_, _) => 0,
         #[cfg(wz_rustc_1_101_plus)]
@@ -960,6 +981,9 @@ pub fn compute_noalias_blocked_params<'tcx>(
     fn_abi: &FnAbi<'tcx, Ty<'tcx>>,
     sig_def: &WzFnSigDef,
 ) -> Vec<bool> {
+    if cx.tcx.sess.opts.optimize == rustc_session::config::OptLevel::No {
+        return Vec::new();
+    }
     let mut blocked = vec![false; sig_def.ir_sig.params.len()];
     let mut ir_idx: usize = match &fn_abi.ret.mode {
         PassMode::Ignore | PassMode::Pair(_, _) => 0,

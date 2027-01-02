@@ -25,13 +25,14 @@
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
+use std::sync::{OnceLock, RwLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rustc_attr_ir::InlineAttr;
 use rustc_data_structures::fingerprint::Fingerprint;
-use rustc_data_structures::stable_hash::{StableHash, StableHasher};
+use rustc_data_structures::stable_hash::{StableHash, StableHashCtxt, StableHasher};
 use rustc_data_structures::svh::Svh;
+use rustc_data_structures::sync::par_for_each_in;
 use rustc_hash::FxHashSet;
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{CRATE_DEF_ID, LOCAL_CRATE, LocalDefId};
@@ -304,62 +305,78 @@ fn svh_from_blake3(digest: &[u8; 32]) -> (Svh, String) {
     (svh, format!("{lo:016x}{hi:016x}"))
 }
 
-fn update_tagged_str(hasher: &mut blake3::Hasher, tag: &[u8], val: &str) {
-    hasher.update(tag);
-    hasher.update(&(val.len() as u64).to_le_bytes());
-    hasher.update(val.as_bytes());
+trait ByteSink {
+    fn put(&mut self, bytes: &[u8]);
 }
 
-fn hash_stable_tagged<T: StableHash>(
-    hasher: &mut blake3::Hasher,
+impl ByteSink for blake3::Hasher {
+    #[inline]
+    fn put(&mut self, bytes: &[u8]) {
+        self.update(bytes);
+    }
+}
+
+impl ByteSink for Vec<u8> {
+    #[inline]
+    fn put(&mut self, bytes: &[u8]) {
+        self.extend_from_slice(bytes);
+    }
+}
+
+#[inline]
+fn update_tagged_str<S: ByteSink>(sink: &mut S, tag: &[u8], val: &str) {
+    sink.put(tag);
+    sink.put(&(val.len() as u64).to_le_bytes());
+    sink.put(val.as_bytes());
+}
+
+#[inline]
+fn hash_fp_tagged<S: ByteSink>(sink: &mut S, tag: &[u8], fp: Fingerprint) {
+    let (lo, hi) = fp.split();
+    sink.put(tag);
+    sink.put(&lo.as_u64().to_le_bytes());
+    sink.put(&hi.as_u64().to_le_bytes());
+}
+
+#[inline]
+fn hash_stable_with_hcx<S: ByteSink, Hcx: StableHashCtxt, T: StableHash>(
+    sink: &mut S,
     tag: &[u8],
-    tcx: TyCtxt<'_>,
+    hcx: &mut Hcx,
     value: &T,
 ) {
-    let fp: Fingerprint = tcx.with_stable_hashing_context(|mut hcx| {
-        let mut sh = StableHasher::new();
-        hcx.while_hashing_spans(false, |hcx| {
-            value.stable_hash(hcx, &mut sh);
-        });
-        sh.finish()
-    });
-    let (lo, hi) = fp.split();
-    hasher.update(tag);
-    hasher.update(&lo.as_u64().to_le_bytes());
-    hasher.update(&hi.as_u64().to_le_bytes());
+    let mut sh = StableHasher::new();
+    value.stable_hash(hcx, &mut sh);
+    hash_fp_tagged(sink, tag, sh.finish());
 }
 
-fn hash_hir_body_tagged(hasher: &mut blake3::Hasher, tag: &[u8], tcx: TyCtxt<'_>, body: &rustc_hir::Body<'_>) {
-    let fp: Fingerprint = tcx.with_stable_hashing_context(|mut hcx| {
-        let mut sh = StableHasher::new();
-        hcx.while_hashing_spans(false, |hcx| {
-            body.stable_hash(hcx, &mut sh);
-        });
-        sh.finish()
-    });
-    let (lo, hi) = fp.split();
-    hasher.update(tag);
-    hasher.update(&lo.as_u64().to_le_bytes());
-    hasher.update(&hi.as_u64().to_le_bytes());
-}
-
-fn hash_hir_attrs_tagged(
-    hasher: &mut blake3::Hasher,
+#[inline]
+fn hash_hir_body_with_hcx<S: ByteSink, Hcx: StableHashCtxt>(
+    sink: &mut S,
     tag: &[u8],
-    tcx: TyCtxt<'_>,
+    hcx: &mut Hcx,
+    body: &rustc_hir::Body<'_>,
+) {
+    let mut sh = StableHasher::new();
+    body.stable_hash(hcx, &mut sh);
+    hash_fp_tagged(sink, tag, sh.finish());
+}
+
+#[inline]
+fn hash_hir_attrs_with_hcx<S: ByteSink, Hcx: StableHashCtxt>(
+    sink: &mut S,
+    tag: &[u8],
+    hcx: &mut Hcx,
+    empty_attrs_fp: Fingerprint,
     attrs: &[rustc_attr_ir::Attribute],
 ) {
-    let fp: Fingerprint = tcx.with_stable_hashing_context(|mut hcx| {
-        let mut sh = StableHasher::new();
-        hcx.while_hashing_spans(false, |hcx| {
-            attrs.stable_hash(hcx, &mut sh);
-        });
-        sh.finish()
-    });
-    let (lo, hi) = fp.split();
-    hasher.update(tag);
-    hasher.update(&lo.as_u64().to_le_bytes());
-    hasher.update(&hi.as_u64().to_le_bytes());
+    if attrs.is_empty() {
+        hash_fp_tagged(sink, tag, empty_attrs_fp);
+        return;
+    }
+    let mut sh = StableHasher::new();
+    attrs.stable_hash(hcx, &mut sh);
+    hash_fp_tagged(sink, tag, sh.finish());
 }
 
 fn is_inline_exposed(inline: InlineAttr) -> bool {
@@ -369,9 +386,10 @@ fn is_inline_exposed(inline: InlineAttr) -> bool {
     )
 }
 
-fn hash_generics_and_clauses<'tcx>(
-    hasher: &mut blake3::Hasher,
+fn hash_generics_and_clauses<'tcx, S: ByteSink, Hcx: StableHashCtxt>(
+    sink: &mut S,
     tcx: TyCtxt<'tcx>,
+    hcx: &mut Hcx,
     local_def_id: LocalDefId,
     fmt_buf: &mut String,
 ) {
@@ -390,28 +408,28 @@ fn hash_generics_and_clauses<'tcx>(
         let _ = write!(fmt_buf, "({:?}, {:?})", p.name.as_str(), format_args!("{:?}", p.kind));
     }
     let _ = write!(fmt_buf, "];req_mono={}", generics.requires_monomorphization(tcx));
-    update_tagged_str(hasher, b"GEN:", fmt_buf);
+    update_tagged_str(sink, b"GEN:", fmt_buf);
     for p in &generics.own_params {
         match p.kind {
             rustc_middle::ty::GenericParamDefKind::Type { has_default: true, .. } => {
                 let def_ty = tcx.type_of(p.def_id).skip_binder();
-                hash_stable_tagged(hasher, b"TYDEF:", tcx, &def_ty);
+                hash_stable_with_hcx(sink, b"TYDEF:", hcx, &def_ty);
             }
             rustc_middle::ty::GenericParamDefKind::Const { has_default, .. } => {
                 let cty = tcx.type_of(p.def_id).skip_binder();
-                hash_stable_tagged(hasher, b"CPTY:", tcx, &cty);
+                hash_stable_with_hcx(sink, b"CPTY:", hcx, &cty);
                 if has_default {
                     let cdef = tcx.const_param_default(p.def_id).skip_binder();
-                    hash_stable_tagged(hasher, b"CPDEF:", tcx, &cdef);
+                    hash_stable_with_hcx(sink, b"CPDEF:", hcx, &cdef);
                 }
             }
             _ => {}
         }
     }
     let clauses = tcx.clauses_of(local_def_id);
-    hasher.update(&(clauses.clauses.len() as u64).to_le_bytes());
+    sink.put(&(clauses.clauses.len() as u64).to_le_bytes());
     for (clause, _span) in clauses.clauses {
-        hash_stable_tagged(hasher, b"CL:", tcx, clause);
+        hash_stable_with_hcx(sink, b"CL:", hcx, clause);
     }
 }
 
@@ -542,12 +560,25 @@ fn compute_interface_svh<'tcx>(tcx: TyCtxt<'tcx>) -> Option<(String, Svh, String
     fmt_buf.clear();
     let _ = write!(fmt_buf, "{:?}", tcx.crate_types());
     update_tagged_str(&mut h, b"CTYPES:", &fmt_buf);
-    hash_hir_attrs_tagged(
-        &mut h,
-        b"CRATEATTRS:",
-        tcx,
-        tcx.hir_attrs(tcx.local_def_id_to_hir_id(CRATE_DEF_ID)),
-    );
+    let empty_attrs_fp: Fingerprint = tcx.with_stable_hashing_context(|mut hcx| {
+        let mut sh = StableHasher::new();
+        hcx.while_hashing_spans(false, |hcx| {
+            let empty: &[rustc_attr_ir::Attribute] = &[];
+            empty.stable_hash(hcx, &mut sh);
+        });
+        sh.finish()
+    });
+    tcx.with_stable_hashing_context(|mut hcx| {
+        hcx.while_hashing_spans(false, |hcx| {
+            hash_hir_attrs_with_hcx(
+                &mut h,
+                b"CRATEATTRS:",
+                hcx,
+                empty_attrs_fp,
+                tcx.hir_attrs(tcx.local_def_id_to_hir_id(CRATE_DEF_ID)),
+            );
+        });
+    });
 
     // 2. Every upstream dependency `(StableCrateId, crate_hash)` in canonical sorted order.
     let mut upstreams: Vec<String> = tcx
@@ -603,296 +634,343 @@ fn compute_interface_svh<'tcx>(tcx: TyCtxt<'tcx>) -> Option<(String, Svh, String
     // 4. Deterministic pass in `DefIndex` order over all interface-relevant items.
     //    Folding `DefIndex` + `DefPathHash` ensures adding a closure/`const {}` in a
     //    private concrete body that shifts any exported `DefIndex` invalidates the SVH.
+    //    For large crates (>= 128 defs), hash chunks in parallel across Rayon threads
+    //    while reusing one `StableHashingContext` per chunk, then feed chunk bytes in
+    //    strict `DefIndex` order into BLAKE3 for bit-identical SVH output.
     let eff_vis = tcx.effective_visibilities(());
-    for &local_def_id in &all_defs {
-        let def_id = local_def_id.to_def_id();
-        let def_kind = tcx.def_kind(local_def_id);
-
-        // Skip body-local closures / inline consts inside non-exposed concrete functions;
-        // any `DefIndex` shift they cause on later items is caught by those items' own
-        // `DefIndex` hashes.
-        if matches!(
-            def_kind,
-            DefKind::Closure | DefKind::SyntheticCoroutineBody
-        ) && is_inside_any_fn(tcx, local_def_id)
-            && !has_exposed_ancestor(tcx, local_def_id, &exposed_fns)
-        {
-            continue;
-        }
-
-        let (dph_lo, dph_hi) = tcx.def_path_hash(def_id).0.split();
-        h.update(b"DEF:");
-        h.update(&def_id.index.as_u32().to_le_bytes());
-        h.update(&dph_lo.as_u64().to_le_bytes());
-        h.update(&dph_hi.as_u64().to_le_bytes());
-        fmt_buf.clear();
-        let _ = write!(fmt_buf, "{def_kind:?}");
-        update_tagged_str(&mut h, b"K:", &fmt_buf);
-        h.update(&[
-            u8::from(tcx.is_foreign_item(def_id)),
-            u8::from(eff_vis.is_exported(local_def_id)),
-        ]);
-        if has_direct_hir_attrs(def_kind) {
-            hash_stable_tagged(&mut h, b"VIS:", tcx, &tcx.visibility(def_id));
-            hash_hir_attrs_tagged(
-                &mut h,
-                b"ATTRS:",
-                tcx,
-                tcx.hir_attrs(tcx.local_def_id_to_hir_id(local_def_id)),
-            );
-        }
-
-        match def_kind {
-            DefKind::Struct | DefKind::Enum | DefKind::Union => {
-                hash_generics_and_clauses(&mut h, tcx, local_def_id, &mut fmt_buf);
-                let adt = tcx.adt_def(def_id);
-                fmt_buf.clear();
-                let _ = write!(fmt_buf, "{:?}", adt.repr());
-                update_tagged_str(&mut h, b"REPR:", &fmt_buf);
-                for (vidx, variant) in adt.variants().iter_enumerated() {
-                    fmt_buf.clear();
-                    let _ = write!(
-                        fmt_buf,
-                        "{}:{}:{:?}:ne={}",
-                        vidx.as_u32(),
-                        variant.name,
-                        variant.ctor_kind(),
-                        variant.is_field_list_non_exhaustive()
-                    );
-                    update_tagged_str(&mut h, b"VAR:", &fmt_buf);
-                    if let Some(v_local) = variant.def_id.as_local() {
-                        hash_hir_attrs_tagged(
-                            &mut h,
-                            b"VATTRS:",
-                            tcx,
-                            tcx.hir_attrs(tcx.local_def_id_to_hir_id(v_local)),
-                        );
-                    }
-                    hash_stable_tagged(&mut h, b"DISCR:", tcx, &variant.discr);
-                    for field in &variant.fields {
-                        update_tagged_str(&mut h, b"FLDN:", field.name.as_str());
-                        hash_stable_tagged(&mut h, b"FLDV:", tcx, &tcx.visibility(field.did));
-                        if let Some(f_local) = field.did.as_local() {
-                            hash_hir_attrs_tagged(
-                                &mut h,
-                                b"FATTRS:",
-                                tcx,
-                                tcx.hir_attrs(tcx.local_def_id_to_hir_id(f_local)),
-                            );
-                        }
-                        let fty = tcx.type_of(field.did).skip_binder();
-                        hash_stable_tagged(&mut h, b"FLDT:", tcx, &fty);
-                    }
-                }
-            }
-            DefKind::TyAlias => {
-                hash_generics_and_clauses(&mut h, tcx, local_def_id, &mut fmt_buf);
-                let ty = tcx.type_of(def_id).skip_binder();
-                hash_stable_tagged(&mut h, b"TY:", tcx, &ty);
-            }
-            DefKind::AssocTy => {
-                hash_generics_and_clauses(&mut h, tcx, local_def_id, &mut fmt_buf);
-                let assoc_item = tcx.associated_item(def_id);
-                fmt_buf.clear();
-                let _ = write!(fmt_buf, "{:?}", assoc_item.container);
-                update_tagged_str(&mut h, b"ACTR:", &fmt_buf);
-                if matches!(
-                    assoc_item.container,
-                    rustc_middle::ty::AssocContainer::Trait
-                        | rustc_middle::ty::AssocContainer::TraitImpl(_)
-                ) {
-                    fmt_buf.clear();
-                    let _ = write!(fmt_buf, "{:?}", assoc_item.defaultness(tcx));
-                    update_tagged_str(&mut h, b"ADEF:", &fmt_buf);
-                }
-                let is_rpitit = matches!(
-                    assoc_item.kind,
-                    rustc_middle::ty::AssocKind::Type {
-                        data: rustc_middle::ty::AssocTypeData::Rpitit(_)
-                    }
+    if all_defs.len() >= 128 {
+        const CHUNK_SIZE: usize = 64;
+        let chunks: Vec<&[LocalDefId]> = all_defs.chunks(CHUNK_SIZE).collect();
+        let slots: Vec<OnceLock<Option<Vec<u8>>>> =
+            (0..chunks.len()).map(|_| OnceLock::new()).collect();
+        let indices: Vec<usize> = (0..chunks.len()).collect();
+        par_for_each_in(indices.as_slice(), |&ci| {
+            let res = rustc_middle::ty::print::with_no_trimmed_paths!({
+                let mut buf = Vec::with_capacity(chunks[ci].len() * 192);
+                let mut local_fmt = String::with_capacity(256);
+                let ok = hash_defs_slice(
+                    &mut buf,
+                    tcx,
+                    eff_vis,
+                    &exposed_fns,
+                    empty_attrs_fp,
+                    chunks[ci],
+                    &mut local_fmt,
                 );
-                if matches!(assoc_item.container, rustc_middle::ty::AssocContainer::Trait) {
-                    let ibounds = tcx.explicit_item_bounds(def_id).skip_binder();
-                    h.update(&(ibounds.len() as u64).to_le_bytes());
-                    for (clause, _span) in ibounds {
-                        hash_stable_tagged(&mut h, b"ATIB:", tcx, clause);
-                    }
-                    let self_bounds = tcx.explicit_item_self_bounds(def_id).skip_binder();
-                    h.update(&(self_bounds.len() as u64).to_le_bytes());
-                    for (clause, _span) in self_bounds {
-                        hash_stable_tagged(&mut h, b"ATSB:", tcx, clause);
-                    }
-                }
-                let has_val = match assoc_item.container {
-                    rustc_middle::ty::AssocContainer::InherentImpl
-                    | rustc_middle::ty::AssocContainer::TraitImpl(_) => !is_rpitit,
-                    rustc_middle::ty::AssocContainer::Trait => {
-                        !is_rpitit && assoc_item.defaultness(tcx).has_value()
-                    }
-                };
-                if has_val {
-                    let ty = tcx.type_of(def_id).skip_binder();
-                    hash_stable_tagged(&mut h, b"ATY:", tcx, &ty);
-                }
-            }
-            DefKind::OpaqueTy => {
-                // Fn-owned RPIT/RPITIT/async opaque: avoid `type_of` (can cycle with
-                // borrowck), but always hash explicit item bounds (`impl Trait + ...`).
-                hash_generics_and_clauses(&mut h, tcx, local_def_id, &mut fmt_buf);
-                let ibounds = tcx.explicit_item_bounds(def_id).skip_binder();
-                h.update(&(ibounds.len() as u64).to_le_bytes());
-                for (clause, _span) in ibounds {
-                    hash_stable_tagged(&mut h, b"OTIB:", tcx, clause);
-                }
-            }
-            DefKind::ForeignTy | DefKind::ForeignMod => {
-                update_tagged_str(&mut h, b"FTY:", &tcx.def_path_str(local_def_id));
-            }
-            DefKind::Trait | DefKind::TraitAlias => {
-                hash_generics_and_clauses(&mut h, tcx, local_def_id, &mut fmt_buf);
-                if def_kind == DefKind::Trait {
-                    let tdef = tcx.trait_def(def_id);
-                    fmt_buf.clear();
-                    let _ = write!(fmt_buf, "{:?}:{:?}", tdef.safety, tdef.has_auto_impl);
-                    update_tagged_str(&mut h, b"TR:", &fmt_buf);
-                    for &assoc_did in tcx.associated_item_def_ids(def_id) {
-                        update_tagged_str(&mut h, b"TA:", &tcx.def_path_str(assoc_did));
-                    }
-                }
-            }
-            DefKind::Impl { of_trait } => {
-                hash_generics_and_clauses(&mut h, tcx, local_def_id, &mut fmt_buf);
-                h.update(&[u8::from(of_trait)]);
-                let self_ty = tcx.type_of(def_id).skip_binder();
-                hash_stable_tagged(&mut h, b"IMP:", tcx, &self_ty);
-                if of_trait {
-                    fmt_buf.clear();
-                    let _ = write!(fmt_buf, "{:?}", tcx.defaultness(def_id));
-                    update_tagged_str(&mut h, b"IDEF:", &fmt_buf);
-                    fmt_buf.clear();
-                    let _ = write!(fmt_buf, "{:?}", tcx.impl_polarity(def_id));
-                    update_tagged_str(&mut h, b"IPOL:", &fmt_buf);
-                    let tref = tcx.impl_trait_ref(def_id).skip_binder();
-                    hash_stable_tagged(&mut h, b"ITR:", tcx, &tref);
-                }
-                for &assoc_did in tcx.associated_item_def_ids(def_id) {
-                    update_tagged_str(&mut h, b"IA:", &tcx.def_path_str(assoc_did));
-                }
-            }
-            DefKind::Fn | DefKind::AssocFn => {
-                hash_generics_and_clauses(&mut h, tcx, local_def_id, &mut fmt_buf);
-                let sig = tcx.anonymize_bound_vars(tcx.fn_sig(def_id).skip_binder());
-                hash_stable_tagged(&mut h, b"SIG:", tcx, &sig);
-                hash_stable_tagged(&mut h, b"CFA:", tcx, tcx.codegen_fn_attrs(local_def_id));
-                h.update(&[
-                    u8::from(tcx.is_const_fn(def_id)),
-                    u8::from(tcx.asyncness(def_id).is_async()),
-                    u8::from(tcx.coroutine_kind(def_id).is_some()),
-                ]);
-                if !tcx.is_foreign_item(def_id)
-                    && (exposed_fns.contains(&local_def_id)
-                        || has_exposed_ancestor(tcx, local_def_id, &exposed_fns))
-                    && let Some(hir_body) = tcx.hir_maybe_body_owned_by(local_def_id)
-                {
-                    hash_hir_body_tagged(&mut h, b"BODY:", tcx, hir_body);
-                }
-            }
-            DefKind::Static { .. } => {
-                let ty = tcx.type_of(def_id).skip_binder();
-                hash_stable_tagged(&mut h, b"STY:", tcx, &ty);
-                hash_stable_tagged(&mut h, b"SCFA:", tcx, tcx.codegen_fn_attrs(local_def_id));
-                h.update(&[u8::from(tcx.is_mutable_static(def_id))]);
-                if !tcx.is_foreign_item(def_id)
-                    && let Some(hir_body) = tcx.hir_maybe_body_owned_by(local_def_id)
-                {
-                    hash_hir_body_tagged(&mut h, b"SBODY:", tcx, hir_body);
-                }
-            }
-            DefKind::Const { .. } | DefKind::AssocConst { .. } => {
-                hash_generics_and_clauses(&mut h, tcx, local_def_id, &mut fmt_buf);
-                let ty = tcx.type_of(def_id).skip_binder();
-                hash_stable_tagged(&mut h, b"CTY:", tcx, &ty);
-                if !tcx.is_foreign_item(def_id)
-                    && let Some(hir_body) = tcx.hir_maybe_body_owned_by(local_def_id)
-                {
-                    hash_hir_body_tagged(&mut h, b"CBODY:", tcx, hir_body);
-                }
-            }
-            DefKind::AnonConst => {
-                if let Some(hir_body) = tcx.hir_maybe_body_owned_by(local_def_id) {
-                    hash_hir_body_tagged(&mut h, b"ACBODY:", tcx, hir_body);
-                }
-            }
-            DefKind::Closure | DefKind::SyntheticCoroutineBody => {
-                if let Some(hir_body) = tcx.hir_maybe_body_owned_by(local_def_id) {
-                    hash_hir_body_tagged(&mut h, b"CLBODY:", tcx, hir_body);
-                }
-            }
-            DefKind::GlobalAsm => {
-                if let rustc_hir::Node::Item(item) = tcx.hir_node_by_def_id(local_def_id) {
-                    hash_stable_tagged(&mut h, b"GASM:", tcx, item);
-                } else {
-                    return None;
-                }
-            }
-            DefKind::Macro(_) => {
-                if let rustc_hir::Node::Item(item) = tcx.hir_node_by_def_id(local_def_id) {
-                    hash_stable_tagged(&mut h, b"MAC:", tcx, item);
-                } else {
-                    return None;
-                }
-            }
-            DefKind::Use => {
-                #[cfg(wz_rustc_1_100_plus)]
-                if let rustc_hir::Node::Item(item) = tcx.hir_node_by_def_id(local_def_id)
-                    && let rustc_hir::ItemKind::Use(tree) = item.kind
-                {
-                    let fp: Fingerprint = tcx.with_stable_hashing_context(|mut hcx| {
-                        let mut sh = StableHasher::new();
-                        hcx.while_hashing_spans(false, |hcx| {
-                            tree.stable_hash(hcx, &mut sh);
-                        });
-                        sh.finish()
-                    });
-                    let (lo, hi) = fp.split();
-                    h.update(b"UTREE:");
-                    h.update(&lo.as_u64().to_le_bytes());
-                    h.update(&hi.as_u64().to_le_bytes());
-                }
-                #[cfg(not(wz_rustc_1_100_plus))]
-                if let rustc_hir::Node::Item(item) = tcx.hir_node_by_def_id(local_def_id)
-                    && let rustc_hir::ItemKind::Use(path, kind) = item.kind
-                {
-                    let fp: Fingerprint = tcx.with_stable_hashing_context(|mut hcx| {
-                        let mut sh = StableHasher::new();
-                        hcx.while_hashing_spans(false, |hcx| {
-                            path.stable_hash(hcx, &mut sh);
-                            kind.stable_hash(hcx, &mut sh);
-                        });
-                        sh.finish()
-                    });
-                    let (lo, hi) = fp.split();
-                    h.update(b"UTREE:");
-                    h.update(&lo.as_u64().to_le_bytes());
-                    h.update(&hi.as_u64().to_le_bytes());
-                }
-            }
-            DefKind::ExternCrate => {
-                if let rustc_hir::Node::Item(item) = tcx.hir_node_by_def_id(local_def_id)
-                    && let rustc_hir::ItemKind::ExternCrate(orig, ident) = item.kind
-                {
-                    let orig_s = orig.map(|s| s.to_ident_string()).unwrap_or_default();
-                    update_tagged_str(&mut h, b"EC:", &format!("{orig_s}:{}", ident.as_str()));
-                }
-            }
-            _ => {}
+                ok.then_some(buf)
+            });
+            let _ = slots[ci].set(res);
+        });
+        for slot in slots {
+            let bytes = slot.into_inner().flatten()?;
+            h.update(&bytes);
         }
+    } else if !hash_defs_slice(
+        &mut h,
+        tcx,
+        eff_vis,
+        &exposed_fns,
+        empty_attrs_fp,
+        &all_defs,
+        &mut fmt_buf,
+    ) {
+        return None;
     }
 
     let digest = h.finalize();
     let iface_hex = digest.to_hex().to_string();
     let (svh, svh_hex) = svh_from_blake3(digest.as_bytes());
     Some((iface_hex, svh, svh_hex))
+}
+
+fn hash_defs_slice<'tcx, S: ByteSink>(
+    h: &mut S,
+    tcx: TyCtxt<'tcx>,
+    eff_vis: &rustc_middle::middle::privacy::EffectiveVisibilities<LocalDefId>,
+    exposed_fns: &FxHashSet<LocalDefId>,
+    empty_attrs_fp: Fingerprint,
+    defs: &[LocalDefId],
+    fmt_buf: &mut String,
+) -> bool {
+    let mut ok = true;
+    tcx.with_stable_hashing_context(|mut hcx| {
+        hcx.while_hashing_spans(false, |hcx| {
+            for &local_def_id in defs {
+                let def_id = local_def_id.to_def_id();
+                let def_kind = tcx.def_kind(local_def_id);
+
+                // Skip body-local closures / inline consts inside non-exposed concrete functions;
+                // any `DefIndex` shift they cause on later items is caught by those items' own
+                // `DefIndex` hashes.
+                if matches!(
+                    def_kind,
+                    DefKind::Closure | DefKind::SyntheticCoroutineBody
+                ) && is_inside_any_fn(tcx, local_def_id)
+                    && !has_exposed_ancestor(tcx, local_def_id, exposed_fns)
+                {
+                    continue;
+                }
+
+                let (dph_lo, dph_hi) = tcx.def_path_hash(def_id).0.split();
+                h.put(b"DEF:");
+                h.put(&def_id.index.as_u32().to_le_bytes());
+                h.put(&dph_lo.as_u64().to_le_bytes());
+                h.put(&dph_hi.as_u64().to_le_bytes());
+                fmt_buf.clear();
+                let _ = write!(fmt_buf, "{def_kind:?}");
+                update_tagged_str(h, b"K:", fmt_buf);
+                h.put(&[
+                    u8::from(tcx.is_foreign_item(def_id)),
+                    u8::from(eff_vis.is_exported(local_def_id)),
+                ]);
+                if has_direct_hir_attrs(def_kind) {
+                    hash_stable_with_hcx(h, b"VIS:", hcx, &tcx.visibility(def_id));
+                    hash_hir_attrs_with_hcx(
+                        h,
+                        b"ATTRS:",
+                        hcx,
+                        empty_attrs_fp,
+                        tcx.hir_attrs(tcx.local_def_id_to_hir_id(local_def_id)),
+                    );
+                }
+
+                match def_kind {
+                    DefKind::Struct | DefKind::Enum | DefKind::Union => {
+                        hash_generics_and_clauses(h, tcx, hcx, local_def_id, fmt_buf);
+                        let adt = tcx.adt_def(def_id);
+                        fmt_buf.clear();
+                        let _ = write!(fmt_buf, "{:?}", adt.repr());
+                        update_tagged_str(h, b"REPR:", fmt_buf);
+                        for (vidx, variant) in adt.variants().iter_enumerated() {
+                            fmt_buf.clear();
+                            let _ = write!(
+                                fmt_buf,
+                                "{}:{}:{:?}:ne={}",
+                                vidx.as_u32(),
+                                variant.name,
+                                variant.ctor_kind(),
+                                variant.is_field_list_non_exhaustive()
+                            );
+                            update_tagged_str(h, b"VAR:", fmt_buf);
+                            if let Some(v_local) = variant.def_id.as_local() {
+                                hash_hir_attrs_with_hcx(
+                                    h,
+                                    b"VATTRS:",
+                                    hcx,
+                                    empty_attrs_fp,
+                                    tcx.hir_attrs(tcx.local_def_id_to_hir_id(v_local)),
+                                );
+                            }
+                            hash_stable_with_hcx(h, b"DISCR:", hcx, &variant.discr);
+                            for field in &variant.fields {
+                                update_tagged_str(h, b"FLDN:", field.name.as_str());
+                                hash_stable_with_hcx(h, b"FLDV:", hcx, &tcx.visibility(field.did));
+                                if let Some(f_local) = field.did.as_local() {
+                                    hash_hir_attrs_with_hcx(
+                                        h,
+                                        b"FATTRS:",
+                                        hcx,
+                                        empty_attrs_fp,
+                                        tcx.hir_attrs(tcx.local_def_id_to_hir_id(f_local)),
+                                    );
+                                }
+                                let fty = tcx.type_of(field.did).skip_binder();
+                                hash_stable_with_hcx(h, b"FLDT:", hcx, &fty);
+                            }
+                        }
+                    }
+                    DefKind::TyAlias => {
+                        hash_generics_and_clauses(h, tcx, hcx, local_def_id, fmt_buf);
+                        let ty = tcx.type_of(def_id).skip_binder();
+                        hash_stable_with_hcx(h, b"TY:", hcx, &ty);
+                    }
+                    DefKind::AssocTy => {
+                        hash_generics_and_clauses(h, tcx, hcx, local_def_id, fmt_buf);
+                        let assoc_item = tcx.associated_item(def_id);
+                        fmt_buf.clear();
+                        let _ = write!(fmt_buf, "{:?}", assoc_item.container);
+                        update_tagged_str(h, b"ACTR:", fmt_buf);
+                        if matches!(
+                            assoc_item.container,
+                            rustc_middle::ty::AssocContainer::Trait
+                                | rustc_middle::ty::AssocContainer::TraitImpl(_)
+                        ) {
+                            fmt_buf.clear();
+                            let _ = write!(fmt_buf, "{:?}", assoc_item.defaultness(tcx));
+                            update_tagged_str(h, b"ADEF:", fmt_buf);
+                        }
+                        let is_rpitit = matches!(
+                            assoc_item.kind,
+                            rustc_middle::ty::AssocKind::Type {
+                                data: rustc_middle::ty::AssocTypeData::Rpitit(_)
+                            }
+                        );
+                        if matches!(assoc_item.container, rustc_middle::ty::AssocContainer::Trait) {
+                            let ibounds = tcx.explicit_item_bounds(def_id).skip_binder();
+                            h.put(&(ibounds.len() as u64).to_le_bytes());
+                            for (clause, _span) in ibounds {
+                                hash_stable_with_hcx(h, b"ATIB:", hcx, clause);
+                            }
+                            let self_bounds = tcx.explicit_item_self_bounds(def_id).skip_binder();
+                            h.put(&(self_bounds.len() as u64).to_le_bytes());
+                            for (clause, _span) in self_bounds {
+                                hash_stable_with_hcx(h, b"ATSB:", hcx, clause);
+                            }
+                        }
+                        let has_val = match assoc_item.container {
+                            rustc_middle::ty::AssocContainer::InherentImpl
+                            | rustc_middle::ty::AssocContainer::TraitImpl(_) => !is_rpitit,
+                            rustc_middle::ty::AssocContainer::Trait => {
+                                !is_rpitit && assoc_item.defaultness(tcx).has_value()
+                            }
+                        };
+                        if has_val {
+                            let ty = tcx.type_of(def_id).skip_binder();
+                            hash_stable_with_hcx(h, b"ATY:", hcx, &ty);
+                        }
+                    }
+                    DefKind::OpaqueTy => {
+                        // Fn-owned RPIT/RPITIT/async opaque: avoid `type_of` (can cycle with
+                        // borrowck), but always hash explicit item bounds (`impl Trait + ...`).
+                        hash_generics_and_clauses(h, tcx, hcx, local_def_id, fmt_buf);
+                        let ibounds = tcx.explicit_item_bounds(def_id).skip_binder();
+                        h.put(&(ibounds.len() as u64).to_le_bytes());
+                        for (clause, _span) in ibounds {
+                            hash_stable_with_hcx(h, b"OTIB:", hcx, clause);
+                        }
+                    }
+                    DefKind::ForeignTy | DefKind::ForeignMod => {
+                        update_tagged_str(h, b"FTY:", &tcx.def_path_str(local_def_id));
+                    }
+                    DefKind::Trait | DefKind::TraitAlias => {
+                        hash_generics_and_clauses(h, tcx, hcx, local_def_id, fmt_buf);
+                        if def_kind == DefKind::Trait {
+                            let tdef = tcx.trait_def(def_id);
+                            fmt_buf.clear();
+                            let _ = write!(fmt_buf, "{:?}:{:?}", tdef.safety, tdef.has_auto_impl);
+                            update_tagged_str(h, b"TR:", fmt_buf);
+                            for &assoc_did in tcx.associated_item_def_ids(def_id) {
+                                update_tagged_str(h, b"TA:", &tcx.def_path_str(assoc_did));
+                            }
+                        }
+                    }
+                    DefKind::Impl { of_trait } => {
+                        hash_generics_and_clauses(h, tcx, hcx, local_def_id, fmt_buf);
+                        h.put(&[u8::from(of_trait)]);
+                        let self_ty = tcx.type_of(def_id).skip_binder();
+                        hash_stable_with_hcx(h, b"IMP:", hcx, &self_ty);
+                        if of_trait {
+                            fmt_buf.clear();
+                            let _ = write!(fmt_buf, "{:?}", tcx.defaultness(def_id));
+                            update_tagged_str(h, b"IDEF:", fmt_buf);
+                            fmt_buf.clear();
+                            let _ = write!(fmt_buf, "{:?}", tcx.impl_polarity(def_id));
+                            update_tagged_str(h, b"IPOL:", fmt_buf);
+                            let tref = tcx.impl_trait_ref(def_id).skip_binder();
+                            hash_stable_with_hcx(h, b"ITR:", hcx, &tref);
+                        }
+                        for &assoc_did in tcx.associated_item_def_ids(def_id) {
+                            update_tagged_str(h, b"IA:", &tcx.def_path_str(assoc_did));
+                        }
+                    }
+                    DefKind::Fn | DefKind::AssocFn => {
+                        hash_generics_and_clauses(h, tcx, hcx, local_def_id, fmt_buf);
+                        let sig = tcx.anonymize_bound_vars(tcx.fn_sig(def_id).skip_binder());
+                        hash_stable_with_hcx(h, b"SIG:", hcx, &sig);
+                        hash_stable_with_hcx(h, b"CFA:", hcx, tcx.codegen_fn_attrs(local_def_id));
+                        h.put(&[
+                            u8::from(tcx.is_const_fn(def_id)),
+                            u8::from(tcx.asyncness(def_id).is_async()),
+                            u8::from(tcx.coroutine_kind(def_id).is_some()),
+                        ]);
+                        if !tcx.is_foreign_item(def_id)
+                            && (exposed_fns.contains(&local_def_id)
+                                || has_exposed_ancestor(tcx, local_def_id, exposed_fns))
+                            && let Some(hir_body) = tcx.hir_maybe_body_owned_by(local_def_id)
+                        {
+                            hash_hir_body_with_hcx(h, b"BODY:", hcx, hir_body);
+                        }
+                    }
+                    DefKind::Static { .. } => {
+                        let ty = tcx.type_of(def_id).skip_binder();
+                        hash_stable_with_hcx(h, b"STY:", hcx, &ty);
+                        hash_stable_with_hcx(h, b"SCFA:", hcx, tcx.codegen_fn_attrs(local_def_id));
+                        h.put(&[u8::from(tcx.is_mutable_static(def_id))]);
+                        if !tcx.is_foreign_item(def_id)
+                            && let Some(hir_body) = tcx.hir_maybe_body_owned_by(local_def_id)
+                        {
+                            hash_hir_body_with_hcx(h, b"SBODY:", hcx, hir_body);
+                        }
+                    }
+                    DefKind::Const { .. } | DefKind::AssocConst { .. } => {
+                        hash_generics_and_clauses(h, tcx, hcx, local_def_id, fmt_buf);
+                        let ty = tcx.type_of(def_id).skip_binder();
+                        hash_stable_with_hcx(h, b"CTY:", hcx, &ty);
+                        if !tcx.is_foreign_item(def_id)
+                            && let Some(hir_body) = tcx.hir_maybe_body_owned_by(local_def_id)
+                        {
+                            hash_hir_body_with_hcx(h, b"CBODY:", hcx, hir_body);
+                        }
+                    }
+                    DefKind::AnonConst => {
+                        if let Some(hir_body) = tcx.hir_maybe_body_owned_by(local_def_id) {
+                            hash_hir_body_with_hcx(h, b"ACBODY:", hcx, hir_body);
+                        }
+                    }
+                    DefKind::Closure | DefKind::SyntheticCoroutineBody => {
+                        if let Some(hir_body) = tcx.hir_maybe_body_owned_by(local_def_id) {
+                            hash_hir_body_with_hcx(h, b"CLBODY:", hcx, hir_body);
+                        }
+                    }
+                    DefKind::GlobalAsm => {
+                        if let rustc_hir::Node::Item(item) = tcx.hir_node_by_def_id(local_def_id) {
+                            hash_stable_with_hcx(h, b"GASM:", hcx, item);
+                        } else {
+                            ok = false;
+                            return;
+                        }
+                    }
+                    DefKind::Macro(_) => {
+                        if let rustc_hir::Node::Item(item) = tcx.hir_node_by_def_id(local_def_id) {
+                            hash_stable_with_hcx(h, b"MAC:", hcx, item);
+                        } else {
+                            ok = false;
+                            return;
+                        }
+                    }
+                    DefKind::Use => {
+                        #[cfg(wz_rustc_1_100_plus)]
+                        if let rustc_hir::Node::Item(item) = tcx.hir_node_by_def_id(local_def_id)
+                            && let rustc_hir::ItemKind::Use(tree) = item.kind
+                        {
+                            let mut sh = StableHasher::new();
+                            tree.stable_hash(hcx, &mut sh);
+                            hash_fp_tagged(h, b"UTREE:", sh.finish());
+                        }
+                        #[cfg(not(wz_rustc_1_100_plus))]
+                        if let rustc_hir::Node::Item(item) = tcx.hir_node_by_def_id(local_def_id)
+                            && let rustc_hir::ItemKind::Use(path, kind) = item.kind
+                        {
+                            let mut sh = StableHasher::new();
+                            path.stable_hash(hcx, &mut sh);
+                            kind.stable_hash(hcx, &mut sh);
+                            hash_fp_tagged(h, b"UTREE:", sh.finish());
+                        }
+                    }
+                    DefKind::ExternCrate => {
+                        if let rustc_hir::Node::Item(item) = tcx.hir_node_by_def_id(local_def_id)
+                            && let rustc_hir::ItemKind::ExternCrate(orig, ident) = item.kind
+                        {
+                            let orig_s = orig.map(|s| s.to_ident_string()).unwrap_or_default();
+                            update_tagged_str(h, b"EC:", &format!("{orig_s}:{}", ident.as_str()));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        })
+    });
+    ok
 }
 
 #[cfg(test)]

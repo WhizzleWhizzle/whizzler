@@ -9,23 +9,85 @@ use wz_ir::{Block, BlockId, EhAux, Function, Inst, InstFlags, InstId, Opcode, Va
 /// compacts `func.blocks`, scrubs stale personality if EH-free, and returns `Some(remap)`
 /// when at least one block was removed.
 pub fn prune_dead_blocks_and_eh_pads(func: &mut Function) -> Option<Vec<BlockId>> {
+    prune_dead_blocks_and_eh_pads_with_cfg(func, true)
+}
+
+/// Same as [`prune_dead_blocks_and_eh_pads`], but lets `-O0` callers skip `recompute_cfg`
+/// when downstream emission (`wz-core` `needs_cfg = false`) never reads `preds`/`succs`.
+pub fn prune_dead_blocks_and_eh_pads_with_cfg(
+    func: &mut Function,
+    recompute_cfg: bool,
+) -> Option<Vec<BlockId>> {
     let n = func.blocks.len();
     if n == 0 {
         return None;
     }
+    if n == 1 {
+        clear_stale_personality_if_eh_free(func);
+        return None;
+    }
+    if n == 2 && func.aux_eh.is_empty() && func.meta.personality.is_none() {
+        let l0 = func.blocks[0].last_inst;
+        let l1 = func.blocks[1].last_inst;
+        if l0.is_valid()
+            && l1.is_valid()
+            && func.insts[l0.index()].op == Opcode::Jump
+            && func.inst_raw_operands(&func.insts[l0.index()]).first().copied() == Some(1)
+            && matches!(
+                func.insts[l1.index()].op,
+                Opcode::Return | Opcode::Unreachable | Opcode::Trap | Opcode::TailCall
+            )
+        {
+            return None;
+        }
+    }
 
-    let mut keep = vec![true; n];
-    let mut reachable = vec![false; n];
-    let mut stack: Vec<BlockId> = Vec::with_capacity(n);
+    let mut stack_keep = [true; 64];
+    let mut heap_keep = Vec::new();
+    let keep: &mut [bool] = if n <= stack_keep.len() {
+        &mut stack_keep[..n]
+    } else {
+        heap_keep.resize(n, true);
+        &mut heap_keep[..]
+    };
+
+    let mut stack_reach = [false; 64];
+    let mut heap_reach = Vec::new();
+    let reachable: &mut [bool] = if n <= stack_reach.len() {
+        &mut stack_reach[..n]
+    } else {
+        heap_reach.resize(n, false);
+        &mut heap_reach[..]
+    };
+
+    let mut inline_dfs = [BlockId::INVALID; 64];
+    let mut heap_dfs: Vec<BlockId> = Vec::new();
 
     loop {
         reachable.fill(false);
-        stack.clear();
+        let mut dfs_len = 0usize;
+        heap_dfs.clear();
         if keep[0] {
             reachable[0] = true;
-            stack.push(BlockId::new(0));
+            if n <= inline_dfs.len() {
+                inline_dfs[0] = BlockId::new(0);
+                dfs_len = 1;
+            } else {
+                heap_dfs.push(BlockId::new(0));
+            }
         }
-        while let Some(bb) = stack.pop() {
+        loop {
+            let bb = if n <= inline_dfs.len() {
+                if dfs_len == 0 {
+                    break;
+                }
+                dfs_len -= 1;
+                inline_dfs[dfs_len]
+            } else if let Some(b) = heap_dfs.pop() {
+                b
+            } else {
+                break;
+            };
             let last = func.blocks[bb.index()].last_inst;
             if last.is_invalid() || last.index() >= func.insts.len() {
                 continue;
@@ -38,7 +100,12 @@ pub fn prune_dead_blocks_and_eh_pads(func: &mut Function) -> Option<Vec<BlockId>
                     && !reachable[target.index()]
                 {
                     reachable[target.index()] = true;
-                    stack.push(target);
+                    if n <= inline_dfs.len() {
+                        inline_dfs[dfs_len] = target;
+                        dfs_len += 1;
+                    } else {
+                        heap_dfs.push(target);
+                    }
                 }
             });
         }
@@ -49,16 +116,17 @@ pub fn prune_dead_blocks_and_eh_pads(func: &mut Function) -> Option<Vec<BlockId>
         }
         keep[0] = true;
 
-        let has_kept_eh_pad = (1..n).any(|bi| {
-            if !keep[bi] {
-                return false;
-            }
-            let mut cur = func.blocks[bi].first_inst;
-            while cur.is_valid() && func.insts[cur.index()].op == Opcode::Phi {
-                cur = func.inst_links[cur.index()].next;
-            }
-            cur.is_valid() && func.insts[cur.index()].op.is_eh_pad()
-        });
+        let has_kept_eh_pad = (!func.aux_eh.is_empty() || func.meta.personality.is_some())
+            && (1..n).any(|bi| {
+                if !keep[bi] {
+                    return false;
+                }
+                let mut cur = func.blocks[bi].first_inst;
+                while cur.is_valid() && func.insts[cur.index()].op == Opcode::Phi {
+                    cur = func.inst_links[cur.index()].next;
+                }
+                cur.is_valid() && func.insts[cur.index()].op.is_eh_pad()
+            });
         if !has_kept_eh_pad {
             break;
         }
@@ -165,7 +233,7 @@ pub fn prune_dead_blocks_and_eh_pads(func: &mut Function) -> Option<Vec<BlockId>
         return None;
     }
 
-    let remap = compact_blocks(func, &keep);
+    let remap = compact_blocks(func, keep, recompute_cfg);
     clear_stale_personality_if_eh_free(func);
     Some(remap)
 }
@@ -187,7 +255,7 @@ fn clear_stale_personality_if_eh_free(func: &mut Function) {
     }
 }
 
-fn compact_blocks(func: &mut Function, keep: &[bool]) -> Vec<BlockId> {
+fn compact_blocks(func: &mut Function, keep: &[bool], recompute_cfg: bool) -> Vec<BlockId> {
     let old_n = func.blocks.len();
     let mut remap: Vec<BlockId> = vec![BlockId::INVALID; old_n];
     let mut new_count = 0usize;
@@ -321,7 +389,9 @@ fn compact_blocks(func: &mut Function, keep: &[bool]) -> Vec<BlockId> {
     }
     func.branch_weights = new_bw;
 
-    func.recompute_cfg();
+    if recompute_cfg {
+        func.recompute_cfg();
+    }
     remap
 }
 
@@ -430,9 +500,10 @@ fn remap_terminator_targets(
 /// Collapses a trivial 2-block straight-line `bb0 -> Jump(bb1)` function into a
 /// single entry block `bb0` so `-O0` builds hit `wz-regalloc`'s zero-heap 1-block
 /// fast path directly and avoid an unnecessary block jump.
-pub(crate) fn collapse_trivial_two_block_func(
+pub(crate) fn collapse_trivial_two_block_func_with_cfg(
     func: &mut Function,
     debug: &mut crate::debuginfo::DebugUnitInfo,
+    recompute_cfg: bool,
 ) {
     if func.blocks.len() != 2 || !func.regions.is_empty() || !func.branch_weights.is_empty() {
         return;
@@ -496,7 +567,9 @@ pub(crate) fn collapse_trivial_two_block_func(
         func.blocks[0].last_inst = last1;
     }
     func.blocks.pop();
-    func.recompute_cfg();
+    if recompute_cfg {
+        func.recompute_cfg();
+    }
     if !debug.var_bindings.is_empty() {
         let fid = func.id;
         for b in &mut debug.var_bindings {

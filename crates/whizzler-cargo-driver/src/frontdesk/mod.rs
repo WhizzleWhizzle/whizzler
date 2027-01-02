@@ -8,6 +8,7 @@ mod cast_helpers;
 mod check_fast;
 mod cold;
 pub mod config_layers;
+pub mod inflight;
 pub mod install_fast;
 mod json_tee;
 mod mtime_guard;
@@ -1576,7 +1577,7 @@ impl BuildErrand<'_> {
         if let Some(board) = &board {
             board.export(&mut plan.env);
         }
-        let zygote_boot = crate::pool::zygote::maybe_start_cold_zygote(ctx, &plan, &self.pick, cold, release, &cpu);
+        let zygote_boot = crate::pool::zygote::maybe_start_cold_zygote(ctx, &plan, &self.pick, cold && !inflight::cold_bypasses_pool(&plan.env, release, lto_active), release, &cpu);
         let user_words = plan.cargo_words.clone();
         if !jobs_given(&sub, &words) && plan.env.present_value(names::CARGO_BUILD_JOBS).is_none() {
             plan.cargo_words = with_jobs(&sub, &plan.cargo_words, cpu.jobs);
@@ -1777,6 +1778,7 @@ impl BuildErrand<'_> {
         if let Some(worker) = &shelf_worker {
             plan.env.set(shelf_worker::SHELF_SOCK_ENV, worker.sock_path());
         }
+        let cold_assist = inflight::ColdRunAssist::start(rundir.as_ref().map(|d| d.layout.dir.as_path()), cold, release, lto_active, tree_top.as_deref(), cargo_home.as_deref(), &ctx.home, plan.depot.as_ref().map(Depot::root), &sub, &user_words, cpu.jobs, explicit_jobs, &mut plan.cargo_words, &mut plan.env);
         let mut ledger = RetryLedger::default();
         let mut warned: Vec<String> = Vec::new();
         let capture_listing = (fast_edit_eligible || cast.is_some())
@@ -1870,8 +1872,8 @@ impl BuildErrand<'_> {
             }
         };
 
-        // Drain the persistent async shelf worker right after child Cargo finishes and
-        // strictly BEFORE cast replay recording and `drop(rundir)`.
+        // Drain in-flight background compiles then async shelf worker before cast/rundir drop.
+        cold_assist.finish(&ctx.home, &mut code, &mut plan.cargo_words, &mut plan.env, &records);
         if let Some(worker) = shelf_worker.take() {
             worker.drain();
         }

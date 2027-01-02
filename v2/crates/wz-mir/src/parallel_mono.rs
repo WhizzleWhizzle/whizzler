@@ -83,6 +83,10 @@ pub(crate) struct ParallelMonoEligibility {
     pub dep_graph_enabled: bool,
     pub query_dep_graph: bool,
     pub has_errors: bool,
+    /// `-O0` pure `rlib` crates without an entry function already expose many top-level
+    /// roots that stock `collect_crate_mono_items` parallelizes directly; pre-warming
+    /// them double-walks the mono graph and adds kernel futex overhead across wide builds.
+    pub cold_rlib: bool,
 }
 
 impl ParallelMonoEligibility {
@@ -95,10 +99,18 @@ impl ParallelMonoEligibility {
             && !self.dep_graph_enabled
             && !self.query_dep_graph
             && !self.has_errors
+            && !self.cold_rlib
     }
 
     fn from_tcx(tcx: TyCtxt<'_>) -> Self {
         let sess = tcx.sess;
+        let is_spine = std::env::var_os("__WHIZZLER_SPINE_UNIT")
+            .is_some_and(|v| v == "1" || v == "spine_hub");
+        let cold_rlib = sess.opts.optimize == rustc_session::config::OptLevel::No
+            && !sess.opts.test
+            && !is_spine
+            && tcx.entry_fn(()).is_none()
+            && crate::rustc_compat::non_rlib_crate_types(tcx.crate_types()).is_empty();
         Self {
             dyn_thread_safe: is_dyn_thread_safe(),
             disabled_by_env: parse_parallel_mono_disabled(
@@ -109,6 +121,7 @@ impl ParallelMonoEligibility {
             dep_graph_enabled: tcx.dep_graph.is_fully_enabled(),
             query_dep_graph: sess.opts.unstable_opts.query_dep_graph,
             has_errors: tcx.dcx().has_errors().is_some(),
+            cold_rlib,
         }
     }
 }
@@ -667,6 +680,7 @@ mod tests {
             dep_graph_enabled: false,
             query_dep_graph: false,
             has_errors: false,
+            cold_rlib: false,
         }
     }
 
@@ -698,6 +712,7 @@ mod tests {
             ("dep_graph_enabled", |e| e.dep_graph_enabled = true),
             ("query_dep_graph", |e| e.query_dep_graph = true),
             ("has_errors", |e| e.has_errors = true),
+            ("cold_rlib", |e| e.cold_rlib = true),
         ];
 
         for (name, mutate) in cases {

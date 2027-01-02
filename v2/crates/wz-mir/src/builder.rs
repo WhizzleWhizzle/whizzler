@@ -112,6 +112,7 @@ pub struct WzBuilder<'a, 'tcx> {
     pub block: BlockId,
     pub cur_span: Span,
     pub cur_dbg_loc: Option<WzDebugLoc>,
+    pub(crate) last_line_loc: (u32, WzDebugLoc),
 }
 
 impl<'a, 'tcx> Deref for WzBuilder<'a, 'tcx> {
@@ -1643,58 +1644,49 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
         }
 
         // 3. Emit `TailCall`, `Invoke`, `Call`, or `IndirectCall` in a single `borrow_mut()`.
-        let callee_is_cold_attr = callee_instance.is_some_and(|inst| {
+        let emit_meta = self.cx.emit_opt_meta;
+        let callee_is_cold_attr = emit_meta && callee_instance.is_some_and(|inst| {
             self.tcx().def_kind(inst.def_id()).has_codegen_attrs()
-                && self
-                    .tcx()
-                    .codegen_instance_attrs(inst.def)
-                    .flags
-                    .contains(CodegenFnAttrFlags::COLD)
+                && self.tcx().codegen_instance_attrs(inst.def).flags.contains(CodegenFnAttrFlags::COLD)
         });
 
         let mut st = self.cx.state.borrow_mut();
 
-        // Mark the synthetic sret scratch slot live right before the call/invoke (after
-        // any early `llvm.*` intrinsic interception) so `StackColoringPass` can pack it.
-        if !is_tail
+        // Mark synthetic sret scratch slot live for `StackColoringPass` when lifetimes are enabled.
+        if self.cx.emit_lifetimes && !is_tail
             && let Some((WzValue::SlotAddr { slot, .. }, _)) = synthetic_sret_buf
         {
             self.emit_void_in(&mut st, Opcode::LifetimeStart, InstFlags::NONE, &[slot.raw()], 0);
         }
 
-        // Propagate `#[cold]` from rustc's `CodegenFnAttrFlags::COLD` to the callee's
-        // `FunctionMeta::cold` (when defined in this module) and mark non-entry blocks
-        // calling cold/noreturn/panic functions (and invoke unwind targets) as `cold`
-        // so downstream inlining and CFG layout keep hot paths tight.
-        if callee_is_cold_attr
-            && let Some(callee_fid) = use_direct
-            && let Some(df) = st.module.defined_func_mut(callee_fid)
-        {
-            df.meta.cold = true;
-        }
-        if self.block.index() > 0 {
-            let already_cold = st
-                .module
-                .defined_func(self.func)
-                .is_some_and(|cur_f| cur_f.blocks[self.block.index()].cold);
-            if !already_cold {
-                let is_cold_callee = callee_is_cold_attr
-                    || use_direct.is_some_and(|callee_fid| {
-                        st.module
-                            .defined_func(callee_fid)
-                            .is_some_and(|df| df.meta.cold)
-                            || st.is_cold_or_panic_func(callee_fid)
-                    });
-                if is_cold_callee && let Some(cur_f) = st.module.defined_func_mut(self.func) {
-                    cur_f.blocks[self.block.index()].cold = true;
+        // Propagate `#[cold]` hints only when optimizer/LTO metadata is enabled.
+        if emit_meta {
+            if callee_is_cold_attr
+                && let Some(callee_fid) = use_direct
+                && let Some(df) = st.module.defined_func_mut(callee_fid)
+            {
+                df.meta.cold = true;
+            }
+            if self.block.index() > 0 {
+                let already_cold = st.module.defined_func(self.func)
+                    .is_some_and(|cur_f| cur_f.blocks[self.block.index()].cold);
+                if !already_cold {
+                    let is_cold_callee = callee_is_cold_attr
+                        || use_direct.is_some_and(|callee_fid| {
+                            st.module.defined_func(callee_fid).is_some_and(|df| df.meta.cold)
+                                || st.is_cold_or_panic_func(callee_fid)
+                        });
+                    if is_cold_callee && let Some(cur_f) = st.module.defined_func_mut(self.func) {
+                        cur_f.blocks[self.block.index()].cold = true;
+                    }
                 }
             }
-        }
-        if let Some((_, catch_bb)) = invoke_targets
-            && catch_bb.block.index() > 0
-            && let Some(cur_f) = st.module.defined_func_mut(self.func)
-        {
-            cur_f.blocks[catch_bb.block.index()].cold = true;
+            if let Some((_, catch_bb)) = invoke_targets
+                && catch_bb.block.index() > 0
+                && let Some(cur_f) = st.module.defined_func_mut(self.func)
+            {
+                cur_f.blocks[catch_bb.block.index()].cold = true;
+            }
         }
 
         let indirect_callee_vid = if use_direct.is_none() {
@@ -1806,14 +1798,14 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
                 let saved = self.block;
                 self.block = then_bb.block;
                 let loaded = self.load(logical_ret_ty, buf, al);
-                if let WzValue::SlotAddr { slot, .. } = buf {
+                if self.cx.emit_lifetimes && let WzValue::SlotAddr { slot, .. } = buf {
                     self.emit_void(Opcode::LifetimeEnd, InstFlags::NONE, &[slot.raw()], 0);
                 }
                 self.block = saved;
                 return loaded;
             }
             let loaded = self.load(logical_ret_ty, buf, al);
-            if let WzValue::SlotAddr { slot, .. } = buf {
+            if self.cx.emit_lifetimes && let WzValue::SlotAddr { slot, .. } = buf {
                 self.emit_void(Opcode::LifetimeEnd, InstFlags::NONE, &[slot.raw()], 0);
             }
             return loaded;
@@ -1919,6 +1911,7 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
             block: llbb.block,
             cur_span: rustc_span::DUMMY_SP,
             cur_dbg_loc: None,
+            last_line_loc: (0, WzDebugLoc::default()),
         }
     }
 
@@ -3765,6 +3758,7 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
     fn set_invariant_load(&mut self, _load: Self::Value) {}
 
     fn lifetime_start(&mut self, ptr: Self::Value, size: Size) {
+        if !self.cx.emit_lifetimes { return; }
         if let WzValue::SlotAddr { slot, align, .. } = ptr {
             self.emit_void(Opcode::LifetimeStart, InstFlags::NONE, &[slot.raw()], 0);
             let sz = size.bytes();
@@ -3783,6 +3777,7 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
     }
 
     fn lifetime_end(&mut self, ptr: Self::Value, _size: Size) {
+        if !self.cx.emit_lifetimes { return; }
         if let WzValue::SlotAddr { slot, .. } = ptr {
             self.emit_void(Opcode::LifetimeEnd, InstFlags::NONE, &[slot.raw()], 0);
         }

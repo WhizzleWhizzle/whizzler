@@ -50,10 +50,14 @@ pub const WZ_CORE_ABI_VERSION: u32 = 1;
 pub const WZ_CORE_FEAT_WZIR_UNHASHED: u64 = 1 << 0;
 pub const WZ_CORE_FEAT_WZCM_COMPACT_DEBUG: u64 = 1 << 1;
 pub const WZ_CORE_FEAT_FUSED_OPT: u64 = 1 << 2;
+pub const WZ_CORE_FEAT_WZIR_FAST_BULK: u64 = 1 << 3;
 
 #[unsafe(no_mangle)]
 pub extern "C" fn wz_core_features() -> u64 {
-    WZ_CORE_FEAT_WZIR_UNHASHED | WZ_CORE_FEAT_WZCM_COMPACT_DEBUG | WZ_CORE_FEAT_FUSED_OPT
+    WZ_CORE_FEAT_WZIR_UNHASHED
+        | WZ_CORE_FEAT_WZCM_COMPACT_DEBUG
+        | WZ_CORE_FEAT_FUSED_OPT
+        | WZ_CORE_FEAT_WZIR_FAST_BULK
 }
 
 /// C ABI status codes.

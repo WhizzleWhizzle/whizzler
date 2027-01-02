@@ -16,9 +16,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOr
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use rustc_ast::expand::allocator::AllocatorMethod;
-use rustc_codegen_ssa::back::link::{ensure_removed, link_binary};
+use rustc_codegen_ssa::back::link::ensure_removed;
 use rustc_codegen_ssa::back::lto::{SerializedModule, ThinModule, ThinShared};
-use rustc_codegen_ssa::back::metadata::DefaultMetadataLoader;
 use rustc_codegen_ssa::back::write::{
     CodegenContext, EmitObj, FatLtoInput, ModuleConfig, OngoingCodegen, SharedEmitter,
     TargetMachineFactoryConfig, TargetMachineFactoryFn, ThinLtoInput,
@@ -68,7 +67,7 @@ use crate::lto::WzThinData;
 use crate::pgo::CorePgoMode;
 use crate::pre_lto::WzModuleBuffer;
 use crate::pruning_loader::clear_prune_cache;
-use crate::rmeta_loader::{CachingMetadataLoader, clear_global_rmeta_cache};
+use crate::rmeta_loader::clear_global_rmeta_cache;
 use crate::rustc_compat::{
     BackendInitSession, CrateType, make_compiled_module, non_rlib_crate_types,
     opt_level_from_rustc, target_spec_from_cgcx, target_spec_from_rustc, target_spec_from_sess,
@@ -1519,6 +1518,7 @@ impl WzCodegenBackend {
         };
         *self.emitter.0.write().unwrap_or_else(|e| e.into_inner()) = chosen;
         *self.env.0.write().unwrap_or_else(|e| e.into_inner()) = env;
+        crate::early_rlib::on_init_session();
     }
 }
 
@@ -1553,7 +1553,7 @@ impl CodegenBackend for WzCodegenBackend {
     }
 
     fn metadata_loader(&self) -> Box<MetadataLoaderDyn> {
-        if DAEMON_MODE.load(AtomicOrdering::Relaxed) { Box::new(CachingMetadataLoader::global()) } else { Box::new(DefaultMetadataLoader) }
+        crate::early_rlib::make_metadata_loader(DAEMON_MODE.load(AtomicOrdering::Relaxed))
     }
 
     fn provide(&self, providers: &mut Providers) {
@@ -1571,6 +1571,10 @@ impl CodegenBackend for WzCodegenBackend {
     }
 
     fn codegen_crate<'tcx>(&self, tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
+        crate::early_rlib::maybe_lower_post_rmeta_priority_for_rlib(
+            tcx.sess,
+            !tcx.sess.opts.test && non_rlib_crate_types(tcx.crate_types()).is_empty(),
+        );
         crate::early_rmeta::finish(tcx);
         BACKEND_START_US.store(crate::timings::epoch_micros(), AtomicOrdering::Relaxed);
         *PENDING_DIRECT_DRIVER_BASELINE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
@@ -1667,6 +1671,8 @@ impl CodegenBackend for WzCodegenBackend {
             }
         }
         let krate = crate_info.local_crate_name.as_str().to_owned();
+        crate::early_rlib::release_own_spine_slot();
+        crate::early_rlib::wait_for_inflight_rlibs_before_link(sess, &crate_info, outputs);
         let lto_start_us = crate::timings::epoch_micros();
         let is_pure_rlib = !sess.opts.test && non_rlib_crate_types(&crate_info.crate_types).is_empty();
         let mixed_rlib = crate::lto::mixed_rlib_needs_isolation(&crate_info.crate_types, sess.opts.test);
@@ -1751,15 +1757,7 @@ impl CodegenBackend for WzCodegenBackend {
         if link_start_us > lto_start_us && !is_pure_rlib {
             crate::timings::record_phase(&krate, "lto", lto_start_us, link_start_us);
         }
-        link_binary(
-            sess,
-            &rustc_codegen_ssa::back::archive::ArArchiveBuilderBuilder,
-            compiled_modules,
-            crate_info,
-            metadata,
-            outputs,
-            self.name(),
-        );
+        crate::early_rlib::link_binary_with_early_rlib(sess, compiled_modules, crate_info, metadata, outputs, self.name());
         if let Some(pending) = pending_direct_baseline {
             if outputs.outputs.should_link() && sess.dcx().has_errors().is_none() {
                 let _ = pending.persist();

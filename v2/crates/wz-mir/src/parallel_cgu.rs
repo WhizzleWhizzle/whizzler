@@ -322,6 +322,9 @@ struct SharedPool {
     lowering_done: AtomicBool,
     in_flight: AtomicUsize,
     pool: Arc<WorkerTokenPool>,
+    /// True for cold `-O0` pure `rlib` crates whose `.rmeta` is already published so
+    /// background codegen workers gently yield priority when a spine frontend is active.
+    yield_to_spine: bool,
 }
 
 impl SharedPool {
@@ -344,6 +347,7 @@ impl SharedPool {
             lowering_done: AtomicBool::new(false),
             in_flight: AtomicUsize::new(0),
             pool,
+            yield_to_spine: false,
         }
     }
 
@@ -407,15 +411,28 @@ impl Drop for ParallelFusedCodegen {
 }
 
 impl ParallelFusedCodegen {
+    #[cfg(test)]
     fn start(
         outputs: Arc<OutputFilenames>,
         cgu_count: usize,
         pool: Arc<WorkerTokenPool>,
         stack_size: usize,
     ) -> std::io::Result<Self> {
+        Self::start_with_yield(outputs, cgu_count, pool, stack_size, false)
+    }
+
+    fn start_with_yield(
+        outputs: Arc<OutputFilenames>,
+        cgu_count: usize,
+        pool: Arc<WorkerTokenPool>,
+        stack_size: usize,
+        yield_to_spine: bool,
+    ) -> std::io::Result<Self> {
         // A single regular CGU must follow its allocator on the same worker.
         let max_bg_workers = cgu_count.min(pool.max_threads()).max(1);
-        let shared = Arc::new(SharedPool::new(outputs, cgu_count, pool));
+        let mut shared = SharedPool::new(outputs, cgu_count, pool);
+        shared.yield_to_spine = yield_to_spine;
+        let shared = Arc::new(shared);
         let stack_size = effective_worker_stack_size(stack_size);
         let primary = spawn_worker(0, stack_size, Arc::clone(&shared), None)?;
         Ok(Self {
@@ -635,6 +652,9 @@ fn spawn_worker(
         .name(format!("wz-cg-{idx}"))
         .stack_size(stack_size)
         .spawn(move || {
+            if shared.yield_to_spine && crate::early_rlib::spine_frontend_active() {
+                crate::early_rlib::lower_current_thread_priority_gently();
+            }
             shared.run_worker(|| worker_loop(&shared, idx == 0, token));
         })
 }
@@ -903,11 +923,16 @@ pub(crate) fn start_parallel_fused_codegen(
     ));
     // Construct the RAII handle before lowering. The primary starts parked
     // without borrowing any Cargo tokens from Rayon or downstream crates.
-    let mut ongoing = ParallelFusedCodegen::start(
+    let yield_to_spine = opt_level_from_rustc(tcx.sess.opts.optimize) == OptLevel::None
+        && !tcx.sess.opts.test
+        && is_rlib_only(tcx.crate_types())
+        && std::env::var_os("__WHIZZLER_EARLY_RLIB_ATOMIC").as_deref() != Some(std::ffi::OsStr::new("1"));
+    let mut ongoing = ParallelFusedCodegen::start_with_yield(
         Arc::clone(tcx.output_filenames(())),
         cgu_count,
         pool,
         recommended_stack_size(tcx.sess),
+        yield_to_spine,
     )
     .unwrap_or_else(|e| {
         tcx.sess

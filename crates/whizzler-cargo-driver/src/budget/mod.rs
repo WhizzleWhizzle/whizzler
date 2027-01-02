@@ -3,6 +3,7 @@
 //! The policy (`plan_cpu`) is pure; the machine facts come from `read_host_load` with
 //! bounded probes. The scheduler seats live in `seats`.
 
+pub mod critpath;
 pub mod seats;
 
 use std::path::Path;

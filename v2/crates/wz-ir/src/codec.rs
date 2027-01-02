@@ -384,7 +384,7 @@ impl<'a> Reader<'a> {
 mod codec_target;
 use codec_target::*;
 
-fn encode_function<'a>(w: &mut Writer, func: &'a Function, interner: &mut StringInterner<'a>) {
+fn encode_function<'a>(w: &mut Writer, func: &'a Function, interner: &mut StringInterner<'a>, fast_bulk: bool) {
     w.uleb(func.id.raw() as u64);
     let name_id = interner.intern(&func.name);
     w.uleb(name_id as u64);
@@ -468,42 +468,7 @@ fn encode_function<'a>(w: &mut Writer, func: &'a Function, interner: &mut String
         }
     }
 
-    // Blocks
-    w.uleb(func.blocks.len() as u64);
-    for blk in &func.blocks {
-        w.uleb(blk.first_inst.raw() as u64);
-        w.uleb(blk.last_inst.raw() as u64);
-        w.uleb(blk.region.raw() as u64);
-        w.bool(blk.cold);
-    }
-
-    // Values
-    w.uleb(func.values.len() as u64);
-    for v in &func.values {
-        w.uleb(v.def as u64);
-        w.u16_le(v.ty.raw());
-        w.u16_le(v.flags.raw());
-    }
-
-    // Instructions + links
-    w.uleb(func.insts.len() as u64);
-    for (inst, link) in func.insts.iter().zip(func.inst_links.iter()) {
-        w.u16_le(inst.op as u16);
-        w.u16_le(inst.flags.raw());
-        w.uleb(inst.result.raw() as u64);
-        w.uleb(inst.ops_start as u64);
-        w.uleb(inst.ops_len as u64);
-        w.u16_le(inst.aux);
-        w.uleb(link.prev.raw() as u64);
-        w.uleb(link.next.raw() as u64);
-        w.uleb(link.block.raw() as u64);
-    }
-
-    // Operand pool
-    w.uleb(func.operand_pool.len() as u64);
-    for &word in &func.operand_pool {
-        w.uleb(word as u64);
-    }
+    codec_fast::encode_func_bulk_arrays(w, func, fast_bulk);
 
     // Aux consts
     w.uleb(func.aux_consts.len() as u64);
@@ -661,7 +626,8 @@ fn encode_function<'a>(w: &mut Writer, func: &'a Function, interner: &mut String
 mod codec_fast;
 use codec_fast::DecodeMode;
 pub use codec_fast::{
-    WZIR_FLAG_UNHASHED, decode_module_inproc_trusted, encode_module_unhashed_into, wzir_is_unhashed,
+    WZIR_FLAG_FAST_BULK, WZIR_FLAG_UNHASHED, decode_module_inproc_trusted,
+    encode_module_fast_inproc_into, encode_module_unhashed_into, wzir_is_unhashed,
 };
 mod codec_v3;
 mod header;
@@ -670,6 +636,7 @@ fn decode_function(
     r: &mut Reader<'_>,
     strings: &[&str],
     mode: DecodeMode,
+    fast_bulk: bool,
     num_funcs: usize,
     num_data: usize,
     keep_body: &mut dyn FnMut(&str, Linkage) -> bool,
@@ -739,75 +706,8 @@ fn decode_function(
         });
     }
 
-    // Blocks
-    let block_count = r.read_count("func.blocks", MAX_BLOCKS, 4)?;
-    let mut blocks = Vec::with_capacity(block_count);
-    for _ in 0..block_count {
-        let first_inst = InstId::new(r.uleb_u32()?);
-        let last_inst = InstId::new(r.uleb_u32()?);
-        let region = RegionId::new(r.uleb_u32()?);
-        let cold = r.bool()?;
-        blocks.push(Block {
-            first_inst,
-            last_inst,
-            pred_start: 0,
-            pred_len: 0,
-            succ_len: 0,
-            succ_start: 0,
-            region,
-            cold,
-        });
-    }
-
-    // Values
-    let val_count = r.read_count("func.values", MAX_VALUES, 5)?;
-    let mut values = Vec::with_capacity(val_count);
-    for _ in 0..val_count {
-        let def = r.uleb_u32()?;
-        let ty_raw = r.u16_le()?;
-        let ty = TypeId::from_raw(ty_raw).ok_or(CodecError::InvalidTag {
-            what: "TypeId",
-            raw: ty_raw as u32,
-        })?;
-        let flags = ValueFlags(r.u16_le()?);
-        values.push(ValueMeta { def, ty, flags });
-    }
-
-    // Insts + InstLinks
-    let inst_count = r.read_count("func.insts", MAX_INSTS, 12)?;
-    let mut insts = Vec::with_capacity(inst_count);
-    let mut inst_links = Vec::with_capacity(inst_count);
-    for _ in 0..inst_count {
-        let op_raw = r.u16_le()?;
-        let op = Opcode::from_u16(op_raw).ok_or(CodecError::InvalidTag {
-            what: "Opcode",
-            raw: op_raw as u32,
-        })?;
-        let flags = InstFlags(r.u16_le()?);
-        let result = ValueId::new(r.uleb_u32()?);
-        let ops_start = r.uleb_u32()?;
-        let ops_len = r.uleb_u16()?;
-        let aux = r.u16_le()?;
-        let prev = InstId::new(r.uleb_u32()?);
-        let next = InstId::new(r.uleb_u32()?);
-        let block = BlockId::new(r.uleb_u32()?);
-        insts.push(Inst {
-            op,
-            flags,
-            result,
-            ops_start,
-            ops_len,
-            aux,
-        });
-        inst_links.push(InstLink { prev, next, block });
-    }
-
-    // Operand pool
-    let op_count = r.read_count("func.operand_pool", MAX_OPERANDS, 1)?;
-    let mut operand_pool = Vec::with_capacity(op_count);
-    for _ in 0..op_count {
-        operand_pool.push(r.uleb_u32()?);
-    }
+    let (blocks, values, insts, inst_links, operand_pool) =
+        codec_fast::decode_func_bulk_arrays(r, fast_bulk)?;
 
     // Aux consts
     let const_count = r.read_count("func.aux_consts", MAX_AUX, 2)?;
@@ -1893,9 +1793,10 @@ fn encode_module_inner(module: &Module, out: &mut Vec<u8>, flags: u32) {
     let mut sec_func_bodies = Writer::new();
     let mut sec_func_index = Writer::new();
     sec_func_index.uleb(module.functions.len() as u64);
+    let fast_bulk = (flags & WZIR_FLAG_FAST_BULK) != 0;
     for func in &module.functions {
         let start = sec_func_bodies.buf.len() as u64;
-        encode_function(&mut sec_func_bodies, func, &mut interner);
+        encode_function(&mut sec_func_bodies, func, &mut interner, fast_bulk);
         let len = (sec_func_bodies.buf.len() as u64) - start;
         sec_func_index.u64_le(start);
         sec_func_index.u64_le(len);
@@ -2327,10 +2228,11 @@ fn decode_module_inner(
     }
 
     // 6. Decode FunctionBodies & validate all per-function ID ranges
+    let fast_bulk = (flags & WZIR_FLAG_FAST_BULK) != 0;
     let mut functions = Vec::with_capacity(fn_count);
     for (off, end) in fn_ranges {
         let mut fr = Reader::new(&func_bodies_sec[off as usize..end as usize]);
-        functions.push(decode_function(&mut fr, &strings, mode, num_funcs, num_data, keep_body)?);
+        functions.push(decode_function(&mut fr, &strings, mode, fast_bulk, num_funcs, num_data, keep_body)?);
     }
 
     Ok(Module {

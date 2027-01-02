@@ -468,7 +468,11 @@ impl<'a, 'tcx> DebugInfoBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
         }
         if self.cx.debug_line_tables_only() {
             let pos = span.lo();
+            if self.last_line_loc.1.0 != 0 && self.last_line_loc.0 == pos.0 {
+                return self.last_line_loc.1;
+            }
             if let Some(&cached) = self.cx.state.borrow().debug.line_loc_cache.get(&pos.0) {
+                self.last_line_loc = (pos.0, cached);
                 return cached;
             }
             let (file_id, line) = match self.cx.tcx.sess.source_map().lookup_line(pos) {
@@ -485,6 +489,7 @@ impl<'a, 'tcx> DebugInfoBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
                 discriminator: 0,
             });
             st.debug.line_loc_cache.insert(pos.0, id);
+            self.last_line_loc = (pos.0, id);
             return id;
         }
         let key = (scope, inlined_at, span.lo().0);

@@ -97,7 +97,7 @@ impl super::WzBuilder<'_, '_> {
 
     /// Attaches a non-wrapping, strictly-narrower Rust ABI `WrappingRange` to an integer SSA value.
     pub(super) fn apply_int_range(&mut self, val: WzValue, range: rustc_abi::WrappingRange) {
-        if range.start > range.end {
+        if !self.cx.emit_opt_meta || range.start > range.end {
             return;
         }
         if let WzValue::Ssa { func, val: vid, .. } = val {
@@ -128,7 +128,7 @@ impl super::WzBuilder<'_, '_> {
     /// Marks a loaded pointer scalar with `ValueFlags::NON_NULL` or an integer scalar with
     /// `func.value_ranges` when its rustc ABI `valid_range` is strictly narrower than full width.
     pub(super) fn apply_scalar_nonnull(&mut self, loaded: WzValue, scalar: rustc_abi::Scalar) {
-        if scalar.is_always_valid(self.cx) {
+        if !self.cx.emit_opt_meta || scalar.is_always_valid(self.cx) {
             return;
         }
         let range = scalar.valid_range(self.cx);
@@ -158,6 +158,9 @@ impl super::WzBuilder<'_, '_> {
         fn_abi: Option<&rustc_target::callconv::FnAbi<'tcx, rustc_middle::ty::Ty<'tcx>>>,
         ret: WzValue,
     ) {
+        if !self.cx.emit_opt_meta {
+            return;
+        }
         let Some(abi) = fn_abi else {
             return;
         };
