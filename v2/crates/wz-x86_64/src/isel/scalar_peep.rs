@@ -11,7 +11,7 @@
 //! - Redundant `Trunc` (`I8`/`I16`/`I32`) -> `Copy` elision (`shr r32, 24; movzx`, `mov r32, r32`).
 //! - Byte-only same-block `SetCc8` analysis and slot-aware EFLAGS preservation checking.
 
-use wz_ir::{Function, ICmpPred, Inst, InstFlags, Opcode, StackSlot, TypeId, ValueFlags, ValueId};
+use wz_ir::{AtomicRmwOp, Function, ICmpPred, Inst, InstFlags, InstId, Opcode, StackSlot, TypeId, ValueFlags, ValueId};
 use wz_regalloc::{Operand, RegClass, VReg};
 
 use crate::CodegenError;
@@ -404,6 +404,327 @@ fn match_ctz_of(ctx: &LowerCtx<'_>, mut cnt: ValueId, x: ValueId) -> bool {
     false
 }
 
+/// Returns `(x, bit_idx, fused_vals)` when `(op, lhs_v, rhs_v)` is a single-bit dynamic
+/// modify pattern on `B32`/`B64`:
+/// - `And(x, Not|Xor(-1)(Shl(1, k)))` -> `btr x, k`
+/// - `Or(x, Shl(1, k))` -> `bts x, k`
+/// - `Xor(x, Shl(1, k))` -> `btc x, k`
+///
+/// All intermediate instructions must reside in the current block so `mark_fused_bitmod_insts`
+/// can safely suppress dead `mov 1; shl cl; not` chains.
+fn match_dynamic_bitmod(
+    ctx: &LowerCtx<'_>,
+    op: Opcode,
+    lhs_v: ValueId,
+    rhs_v: ValueId,
+    size: GprSize,
+) -> Option<(crate::vcode::BitModOp, ValueId, ValueId, [Option<ValueId>; 2])> {
+    let all_ones: u128 = if size == GprSize::B64 { u128::from(u64::MAX) } else { u128::from(u32::MAX) };
+    let match_shl1 = |v: ValueId| -> Option<ValueId> {
+        let def = ctx.same_block_def(v)?;
+        if def.op != Opcode::Shl {
+            return None;
+        }
+        let ops = ctx.func.inst_raw_operands(&def);
+        (ops.len() >= 2 && ctx.const_int_val(ValueId::new(ops[0])) == Some(1))
+            .then(|| ValueId::new(ops[1]))
+    };
+    let match_not_shl1 = |v: ValueId| -> Option<(ValueId, ValueId)> {
+        let ndef = ctx.same_block_def(v)?;
+        let nops = ctx.func.inst_raw_operands(&ndef);
+        let inner = match ndef.op {
+            Opcode::Not if !nops.is_empty() => ValueId::new(nops[0]),
+            Opcode::Xor if nops.len() >= 2 => {
+                let (a, b) = (ValueId::new(nops[0]), ValueId::new(nops[1]));
+                if ctx.const_int_val(b).map(|c| c & all_ones) == Some(all_ones) {
+                    a
+                } else if ctx.const_int_val(a).map(|c| c & all_ones) == Some(all_ones) {
+                    b
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        };
+        let k = match_shl1(inner)?;
+        Some((k, inner))
+    };
+    match op {
+        Opcode::And => {
+            if let Some((k, shl_v)) = match_not_shl1(rhs_v) {
+                return Some((crate::vcode::BitModOp::Btr, lhs_v, k, [Some(rhs_v), Some(shl_v)]));
+            }
+            if let Some((k, shl_v)) = match_not_shl1(lhs_v) {
+                return Some((crate::vcode::BitModOp::Btr, rhs_v, k, [Some(lhs_v), Some(shl_v)]));
+            }
+            None
+        }
+        Opcode::Or | Opcode::Xor => {
+            let bm = if op == Opcode::Or { crate::vcode::BitModOp::Bts } else { crate::vcode::BitModOp::Btc };
+            if let Some(k) = match_shl1(rhs_v) {
+                return Some((bm, lhs_v, k, [Some(rhs_v), None]));
+            }
+            if let Some(k) = match_shl1(lhs_v) {
+                return Some((bm, rhs_v, k, [Some(lhs_v), None]));
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Matches `old = AtomicRmw(Add|Sub, ptr, ±1)` compared against a constant in `ICmp`,
+/// returning `(rmw_val, ptr_val, is_inc, cc)` when `lock inc/dec [ptr]; jcc` is bit-exact
+/// for every integer value of `old` (e.g. `Arc::clone` / `Bytes::clone` `old > isize::MAX`
+/// -> `lock inc [ptr]; jle`, and `Arc::drop` `old == 1` -> `lock dec [ptr]; je`).
+fn match_fused_atomic_icmp(
+    ctx: &LowerCtx<'_>,
+    lhs_v: ValueId,
+    rhs_v: ValueId,
+    ty: TypeId,
+    pred: ICmpPred,
+) -> Option<(ValueId, ValueId, bool, Cc)> {
+    if !matches!(ty, TypeId::I32 | TypeId::I64) {
+        return None;
+    }
+    let mask: u128 = if ty == TypeId::I64 { u128::from(u64::MAX) } else { u128::from(u32::MAX) };
+    let smax = mask >> 1;
+    let smin = smax + 1;
+    let check = |rmw_v: ValueId, const_v: ValueId, p: ICmpPred| -> Option<(ValueId, ValueId, bool, Cc)> {
+        let c_raw = ctx.const_int_val(const_v)?;
+        if ctx.total_uses.get(rmw_v.index()).copied().unwrap_or(2) != 1 {
+            return None;
+        }
+        let def = ctx.same_block_def(rmw_v)?;
+        if def.op != Opcode::AtomicRmw {
+            return None;
+        }
+        let rmw_op = AtomicRmwOp::from_u16(def.aux)?;
+        let dops = ctx.func.inst_raw_operands(&def);
+        if dops.len() < 2 {
+            return None;
+        }
+        let ptr_v = ValueId::new(dops[0]);
+        let delta = ctx.const_int_val(ValueId::new(dops[1]))? & mask;
+        let is_inc = match rmw_op {
+            AtomicRmwOp::Add if delta == 1 => true,
+            AtomicRmwOp::Sub if delta == mask => true,
+            AtomicRmwOp::Sub if delta == 1 => false,
+            AtomicRmwOp::Add if delta == mask => false,
+            _ => return None,
+        };
+        let c = c_raw & mask;
+        let cc = if is_inc {
+            match (p, c) {
+                (ICmpPred::Ugt, x) if x == smax => Cc::Le,
+                (ICmpPred::Uge, x) if x == smin => Cc::Le,
+                (ICmpPred::Slt, 0) => Cc::Le,
+                (ICmpPred::Ule, x) if x == smax => Cc::G,
+                (ICmpPred::Ult, x) if x == smin => Cc::G,
+                (ICmpPred::Sge, 0) => Cc::G,
+                (ICmpPred::Eq, x) if x == mask => Cc::E,
+                (ICmpPred::Ne, x) if x == mask => Cc::Ne,
+                _ => return None,
+            }
+        } else {
+            match (p, c) {
+                (ICmpPred::Eq, 1) => Cc::E,
+                (ICmpPred::Ne, 1) => Cc::Ne,
+                _ => return None,
+            }
+        };
+        Some((rmw_v, ptr_v, is_inc, cc))
+    };
+    let swap_pred = |p: ICmpPred| match p {
+        ICmpPred::Slt => ICmpPred::Sgt,
+        ICmpPred::Sle => ICmpPred::Sge,
+        ICmpPred::Sgt => ICmpPred::Slt,
+        ICmpPred::Sge => ICmpPred::Sle,
+        ICmpPred::Ult => ICmpPred::Ugt,
+        ICmpPred::Ule => ICmpPred::Uge,
+        ICmpPred::Ugt => ICmpPred::Ult,
+        ICmpPred::Uge => ICmpPred::Ule,
+        other => other,
+    };
+    check(lhs_v, rhs_v, pred).or_else(|| check(rhs_v, lhs_v, swap_pred(pred)))
+}
+
+/// Emits `lock inc [addr]` / `lock dec [addr]` directly for an `AtomicRmw` fused into a
+/// branch `ICmp`, returning the exact `Cc` without `mov 1; lock xadd; movabs; cmp`.
+pub(super) fn try_emit_fused_atomic_branch_flags(
+    ctx: &mut LowerCtx<'_>,
+    lhs_v: ValueId,
+    rhs_v: ValueId,
+    ty: TypeId,
+    size: GprSize,
+    pred: ICmpPred,
+) -> Result<Option<Cc>, CodegenError> {
+    let Some((rmw_v, ptr_v, is_inc, cc)) = match_fused_atomic_icmp(ctx, lhs_v, rhs_v, ty, pred) else {
+        return Ok(None);
+    };
+    if !ctx.fused_select_conds.contains(&rmw_v) {
+        return Ok(None);
+    }
+    let (addr, addr_ops) = ctx.lower_addr(ptr_v)?;
+    ctx.vcode.push_inst(
+        MKind::AluMem {
+            op: if is_inc { AluOp::Add } else { AluOp::Sub },
+            size,
+            addr,
+            imm: Some(1),
+            lock: true,
+        },
+        &addr_ops,
+    );
+    Ok(Some(cc))
+}
+
+/// Marks single-use same-block `Shl(1, k)` and `Not|Xor(-1)(Shl(1, k))` chains fused into
+/// `btr`/`bts`/`btc` (or `blsr` for `x & !(1 << ctz(x))`), plus `AtomicRmw(Add|Sub, ptr, ±1)`
+/// fused into a terminal branch `ICmp`, so dead intermediate instructions are skipped.
+pub(in super::super) fn mark_fused_bitmod_insts(
+    ctx: &mut LowerCtx<'_>,
+    inst_ids: &[InstId],
+    fused_branch_cond_pos: Option<usize>,
+    term_idx: usize,
+) {
+    if let Some(cpos) = fused_branch_cond_pos
+        && cpos < term_idx
+    {
+        let c_inst = ctx.func.insts[inst_ids[cpos].index()];
+        let cops = ctx.func.inst_raw_operands(&c_inst);
+        if c_inst.op == Opcode::ICmp
+            && cops.len() >= 2
+            && let Some(raw_pred) = ICmpPred::from_u16(c_inst.aux)
+        {
+            let (lv, rv) = (ValueId::new(cops[0]), ValueId::new(cops[1]));
+            let ty = ctx.val_ty(lv);
+            let pred = super::scalar_i1::canonicalize_icmp_pred(ty, raw_pred);
+            if let Some((rmw_v, _, _, _)) = match_fused_atomic_icmp(ctx, lv, rv, ty, pred)
+                && let Some(rmw_pos) = inst_ids[..cpos]
+                    .iter()
+                    .rposition(|&iid| ctx.func.insts[iid.index()].result == rmw_v)
+            {
+                let clean_tail = inst_ids[rmw_pos + 1..term_idx].iter().enumerate().all(|(off, &iid)| {
+                    rmw_pos + 1 + off == cpos
+                        || matches!(
+                            ctx.func.insts[iid.index()].op,
+                            Opcode::ConstInt
+                                | Opcode::ConstZero
+                                | Opcode::ConstFloat
+                                | Opcode::ConstUndef
+                                | Opcode::ConstPoison
+                                | Opcode::LifetimeStart
+                                | Opcode::LifetimeEnd
+                        )
+                });
+                if clean_tail {
+                    ctx.fused_select_conds.insert(rmw_v);
+                }
+            }
+        }
+    }
+    for &iid in inst_ids {
+        let inst = ctx.func.insts[iid.index()];
+        if !matches!(inst.op, Opcode::And | Opcode::Or | Opcode::Xor)
+            || !inst.result.is_valid()
+            || ctx.fused_select_conds.contains(&inst.result)
+            || ctx.folded_rmw_mems.contains_key(&inst.result)
+        {
+            continue;
+        }
+        let ty = ctx.result_ty(inst);
+        let size = match ty {
+            TypeId::I32 => GprSize::B32,
+            TypeId::I64 => GprSize::B64,
+            _ => continue,
+        };
+        let ops = ctx.func.inst_raw_operands(&inst);
+        if ops.len() < 2 {
+            continue;
+        }
+        let (lhs_v, rhs_v) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+        if lhs_v == rhs_v {
+            continue;
+        }
+        if let Some((_, x, _, fused)) = match_dynamic_bitmod(ctx, inst.op, lhs_v, rhs_v, size)
+            && let Some(outer) = fused[0]
+            && outer != x
+            && ctx.total_uses.get(outer.index()).copied().unwrap_or(2) == 1
+        {
+            ctx.fused_select_conds.insert(outer);
+            if let Some(inner) = fused[1]
+                && inner != x
+                && ctx.total_uses.get(inner.index()).copied().unwrap_or(2) == 1
+            {
+                ctx.fused_select_conds.insert(inner);
+            }
+        }
+    }
+}
+
+/// Lowers single-bit modify idioms on `B32`/`B64`:
+/// 1. `x & !(1 << ctz(x))` -> `blsr` / `lea; and`,
+/// 2. `x & !(1 << k)` -> `btr x, k`, `x | (1 << k)` -> `bts x, k`, `x ^ (1 << k)` -> `btc x, k`,
+/// 3. 64-bit high-bit constants (`bit >= 31`) -> single 5-byte `btr`/`bts`/`btc r64, imm8`
+///    (avoiding 10-byte `movabs` + ALU).
+pub(super) fn try_lower_bitmod(
+    ctx: &mut LowerCtx<'_>,
+    op: Opcode,
+    lhs_v: ValueId,
+    rhs_v: ValueId,
+    size: GprSize,
+    dst: VReg,
+) -> Result<bool, CodegenError> {
+    if !matches!(op, Opcode::And | Opcode::Or | Opcode::Xor)
+        || !matches!(size, GprSize::B32 | GprSize::B64)
+    {
+        return Ok(false);
+    }
+    if op == Opcode::And && try_lower_clear_lsb_ctz(ctx, lhs_v, rhs_v, size, dst)? {
+        return Ok(true);
+    }
+    if let Some((bm, x, k, _)) = match_dynamic_bitmod(ctx, op, lhs_v, rhs_v, size) {
+        let xr = ctx.val_reg(x)?;
+        let kr = ctx.val_reg(k)?;
+        ctx.vcode.push_inst(
+            MKind::BitMod { op: bm, size, imm: None },
+            &[use_any(xr), use_any(kr), def_tied(dst, 0)],
+        );
+        return Ok(true);
+    }
+    if size == GprSize::B64 {
+        let const_pair = if let Some(c) = ctx.const_int_val(rhs_v) {
+            Some((lhs_v, c as u64))
+        } else {
+            ctx.const_int_val(lhs_v).map(|c| (rhs_v, c as u64))
+        };
+        if let Some((x, c)) = const_pair {
+            let hit = match op {
+                Opcode::And if (!c).is_power_of_two() && (!c).trailing_zeros() >= 31 => {
+                    Some((crate::vcode::BitModOp::Btr, (!c).trailing_zeros() as u8))
+                }
+                Opcode::Or if c.is_power_of_two() && c.trailing_zeros() >= 31 => {
+                    Some((crate::vcode::BitModOp::Bts, c.trailing_zeros() as u8))
+                }
+                Opcode::Xor if c.is_power_of_two() && c.trailing_zeros() >= 31 => {
+                    Some((crate::vcode::BitModOp::Btc, c.trailing_zeros() as u8))
+                }
+                _ => None,
+            };
+            if let Some((bm, bit)) = hit {
+                let xr = ctx.val_reg(x)?;
+                ctx.vcode.push_inst(
+                    MKind::BitMod { op: bm, size: GprSize::B64, imm: Some(bit) },
+                    &[use_any(xr), def_tied(dst, 0)],
+                );
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Lowers `x & !(1 << ctz(x))` (exact for all `x`, including `x == 0`) to `blsr dst, x` on BMI1
 /// or `lea tmp, [x - 1]; and dst, tmp` on baseline x86-64, breaking the serial `bsf` dependency.
 pub(super) fn try_lower_clear_lsb_ctz(
@@ -739,7 +1060,10 @@ pub(super) fn can_elide_trunc_to_copy(
                 | Opcode::Rotr
                 | Opcode::Neg
                 | Opcode::Not
-                | Opcode::Bswap => u.result.is_valid() && ctx.val_ty(u.result) == TypeId::I32,
+                | Opcode::Bswap
+                | Opcode::Ctz
+                | Opcode::Clz
+                | Opcode::Popcnt => u.result.is_valid() && ctx.val_ty(u.result) == TypeId::I32,
                 Opcode::ICmp => {
                     uops.len() >= 2 && ctx.val_ty(ValueId::new(uops[0])) == TypeId::I32
                 }

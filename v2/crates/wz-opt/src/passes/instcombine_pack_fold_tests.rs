@@ -913,3 +913,119 @@ fn folds_popcnt_ctz_clz_comparisons_and_clear_lowest_bit_via_ctz() {
         }
     }
 }
+
+#[test]
+fn folds_trunc_lshr_and_redundant_mask_bit_exact() {
+    use wz_ir::BlockId;
+    let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+    let mut mb = ModuleBuilder::new(target);
+    let make = |mb: &mut ModuleBuilder, name: &str, mask: u64, shift: u64| {
+        let fid = mb.declare_function(name, vec![TypeId::I64], vec![TypeId::I32], CallingConv::Rust);
+        let mut fb = mb.build_function(fid);
+        let x = fb.param(0);
+        let bb = fb.create_block();
+        fb.switch_to_block(bb);
+        let m = fb.const_int(TypeId::I64, u128::from(mask));
+        let k = fb.const_int(TypeId::I64, u128::from(shift));
+        let masked = fb.binop(Opcode::And, InstFlags::NONE, x, m);
+        let shifted = fb.binop(Opcode::LShr, InstFlags::NONE, masked, k);
+        let out = fb.cast(Opcode::Trunc, shifted, TypeId::I32);
+        fb.ret(&[out]);
+        fb.finish();
+        fid
+    };
+    let f_onepass = make(&mut mb, "onepass_slots", 0x3FF_FFFF_FFFF, 10);
+    let f_hi32 = make(&mut mb, "hi32_mask", 0xFFFF_FFFF_FFFF, 16);
+    let f_neg = make(&mut mb, "keeps_bit31_clear", 0x1FF_FFFF_FFFF, 10);
+
+    let orig = mb.finish();
+    verify_module(&orig).unwrap();
+    let mut opt = orig.clone();
+    for fid in [f_onepass, f_hi32, f_neg] {
+        run_ic_and_dce(opt.defined_func_mut(fid).unwrap(), target);
+    }
+    verify_module(&opt).unwrap();
+
+    let has_and = |fid| {
+        let f = opt.defined_func(fid).unwrap();
+        f.block_insts(BlockId::new(0)).any(|iid| f.insts[iid.index()].op == Opcode::And)
+    };
+    assert!(!has_and(f_onepass), "redundant 42-bit mask before lshr 10 + trunc i32 must fold");
+    assert!(!has_and(f_hi32), "redundant 48-bit mask before lshr 16 + trunc i32 must fold");
+    assert!(has_and(f_neg), "41-bit mask clears bit 31 after lshr 10 and must be kept");
+
+    for x in [0u64, 1, 0x400, 0x1FF_FFFF_FFFF, 0x3FF_FFFF_FFFF, 0xFFFF_FC00_0000_0000, u64::MAX] {
+        let args = [InterpValue::int(u128::from(x), 64)];
+        for fid in [f_onepass, f_hi32, f_neg] {
+            assert_eq!(
+                Interpreter::new(&orig, InterpConfig::default()).run(fid, &args).unwrap().status,
+                Interpreter::new(&opt, InterpConfig::default()).run(fid, &args).unwrap().status,
+                "parity mismatch on {x:#x}"
+            );
+        }
+    }
+}
+
+#[test]
+fn folds_parallel_phi_ctz_clear_lsb_to_blsr_bit_exact() {
+    use wz_ir::{BlockId, ICmpPred};
+    let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+    let mut mb = ModuleBuilder::new(target);
+    let fid = mb.declare_function("sum_set_bit_indices", vec![TypeId::I32], vec![TypeId::I32], CallingConv::Rust);
+    let loop_bb;
+    {
+        let mut fb = mb.build_function(fid);
+        let x0 = fb.param(0);
+        let entry = fb.create_block();
+        loop_bb = fb.create_block();
+        let exit = fb.create_block();
+
+        fb.switch_to_block(entry);
+        let z0 = fb.const_int(TypeId::I32, 0);
+        let c0 = fb.unop(Opcode::Ctz, InstFlags::NONE, x0);
+        let nz0 = fb.icmp(ICmpPred::Ne, x0, z0);
+        fb.branch(nz0, loop_bb, exit);
+
+        fb.switch_to_block(loop_bb);
+        let (x_phi_id, x_val) = fb.phi(TypeId::I32, &[(entry, x0)]);
+        let (c_phi_id, c_val) = fb.phi(TypeId::I32, &[(entry, c0)]);
+        let (acc_phi_id, acc_val) = fb.phi(TypeId::I32, &[(entry, z0)]);
+        let one = fb.const_int(TypeId::I32, 1);
+        let bit = fb.binop(Opcode::Shl, InstFlags::NONE, one, c_val);
+        let mask = fb.unop(Opcode::Not, InstFlags::NONE, bit);
+        let next_x = fb.binop(Opcode::And, InstFlags::NONE, x_val, mask);
+        let next_c = fb.unop(Opcode::Ctz, InstFlags::NONE, next_x);
+        let next_acc = fb.binop(Opcode::Add, InstFlags::NONE, acc_val, c_val);
+        let nz = fb.icmp(ICmpPred::Ne, next_x, z0);
+        fb.add_phi_incoming(x_phi_id, loop_bb, next_x);
+        fb.add_phi_incoming(c_phi_id, loop_bb, next_c);
+        fb.add_phi_incoming(acc_phi_id, loop_bb, next_acc);
+        fb.branch(nz, loop_bb, exit);
+
+        fb.switch_to_block(exit);
+        let (_, res) = fb.phi(TypeId::I32, &[(entry, z0), (loop_bb, next_acc)]);
+        fb.ret(&[res]);
+        fb.finish();
+    }
+    let orig = mb.finish();
+    verify_module(&orig).unwrap();
+    let mut opt = orig.clone();
+    run_ic_and_dce(opt.defined_func_mut(fid).unwrap(), target);
+    verify_module(&opt).unwrap();
+
+    let f = opt.defined_func(fid).unwrap();
+    let loop_ops: Vec<Opcode> = f.block_insts(loop_bb).map(|iid| f.insts[iid.index()].op).collect();
+    assert!(
+        !loop_ops.contains(&Opcode::Shl) && !loop_ops.contains(&Opcode::Not),
+        "parallel phi ctz clear-lsb must fold to x & (x - 1), got {loop_ops:?}"
+    );
+    assert!(f.block_insts(BlockId::new(0)).count() > 0);
+    for v in [0u32, 1, 2, 3, 0x15, 0x8000_0001, 0x5555_AAAA, u32::MAX] {
+        let args = [InterpValue::int(u128::from(v), 32)];
+        assert_eq!(
+            Interpreter::new(&orig, InterpConfig::default()).run(fid, &args).unwrap().status,
+            Interpreter::new(&opt, InterpConfig::default()).run(fid, &args).unwrap().status,
+            "parity mismatch for {v:#x}"
+        );
+    }
+}

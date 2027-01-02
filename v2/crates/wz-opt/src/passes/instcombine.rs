@@ -2454,7 +2454,7 @@ impl FunctionPass for InstCombinePass {
         if ((has_i8_icmp || any_changed) && pack_fold::widen_subword_range_checks(func))
             | (((has_fp_load && has_int_bc) || any_changed) && pack_fold::fold_float_load_int_bitcasts(func))
             | (!func.slots.is_empty() && (pm & super::instcombine_pred::PM_MEMCPY != 0) && pack_fold::fold_small_slot_memcpy_loads(func))
-            | (((pm & super::instcombine_pred::PM_SUB_AND == super::instcombine_pred::PM_SUB_AND) || (pm & (super::instcombine_pred::PM_CTZ | super::instcombine_pred::PM_OR_AND) == (super::instcombine_pred::PM_CTZ | super::instcombine_pred::PM_OR_AND))) && pack_fold::fold_sub_lowbit_to_blsr(func))
+            | (((pm & super::instcombine_pred::PM_SUB_AND == super::instcombine_pred::PM_SUB_AND) || (pm & (super::instcombine_pred::PM_CTZ | super::instcombine_pred::PM_OR_AND) == (super::instcombine_pred::PM_CTZ | super::instcombine_pred::PM_OR_AND)) || (pm & (super::instcombine_pred::PM_TRUNC | super::instcombine_pred::PM_LSHR | super::instcombine_pred::PM_OR_AND) == (super::instcombine_pred::PM_TRUNC | super::instcombine_pred::PM_LSHR | super::instcombine_pred::PM_OR_AND))) && pack_fold::fold_sub_lowbit_to_blsr(func))
         { any_changed = true; }
         if any_changed {
             Ok(PreservedAnalyses::CFG_ONLY.union(PreservedAnalyses::CALL_GRAPH).union(PreservedAnalyses::EFFECTS))

@@ -442,6 +442,97 @@ pub(crate) fn optimize_rpo_layout_for_func(
         }
     }
 
+    // Identify in-loop call-containing `if`-body detours around a loop-level merge `m`:
+    // when an unweighted two-way branch `u -> {arm, skip}` inside a loop has `arm` reaching
+    // `m = landing(skip)` through a block with a call (while `skip` itself has no call),
+    // lay out `u -> skip -> m` contiguously and sink `arm` after the hot loop body.
+    let mut avoid_call_detour_arm: Vec<Option<usize>> = vec![None; mcount];
+    let mut skip_call_merge = vec![false; mcount];
+    let mut in_call_detour = vec![false; mcount];
+    if has_loops {
+        let mut seen = vec![0u32; mcount];
+        let mut stamp = 0u32;
+        let mut stack: Vec<usize> = Vec::with_capacity(32);
+        let mut region: Vec<usize> = Vec::with_capacity(32);
+        let landing_split = |x: usize| -> usize {
+            if blocks[x].ir.is_none() && blocks[x].succs.len() == 1 {
+                blocks[x].succs[0] as usize
+            } else {
+                x
+            }
+        };
+        for u in 0..mcount {
+            let d = blocks[u].loop_depth;
+            if d == 0 || blocks[u].cold || blocks[u].succs.len() != 2 {
+                continue;
+            }
+            let (a, b) = (blocks[u].succs[0] as usize, blocks[u].succs[1] as usize);
+            if edge_weights.contains_key(&(u as u32, a as u32))
+                || edge_weights.contains_key(&(u as u32, b as u32))
+            {
+                continue;
+            }
+            for (arm, skip) in [(a, b), (b, a)] {
+                let m = landing_split(skip);
+                if arm == m
+                    || blocks[arm].cold
+                    || blocks[skip].cold
+                    || blocks[m].cold
+                    || ir_has_call[skip]
+                    || blocks[m].loop_depth != d
+                    || is_loop_header[m]
+                    || blocks[arm].loop_depth < d
+                    || is_loop_header[arm]
+                {
+                    continue;
+                }
+                stamp += 1;
+                stack.clear();
+                region.clear();
+                seen[arm] = stamp;
+                stack.push(arm);
+                let mut reaches_m = false;
+                let mut saw_call = false;
+                let mut overflow = false;
+                while let Some(x) = stack.pop() {
+                    if region.len() >= 128 {
+                        overflow = true;
+                        break;
+                    }
+                    region.push(x);
+                    if ir_has_call[x] {
+                        saw_call = true;
+                    }
+                    for &nxt_u32 in &blocks[x].succs {
+                        let nxt = nxt_u32 as usize;
+                        if nxt == m {
+                            reaches_m = true;
+                            continue;
+                        }
+                        if nxt == skip || nxt == u || blocks[nxt].cold || blocks[nxt].loop_depth < d {
+                            continue;
+                        }
+                        if is_loop_header[nxt] && blocks[nxt].loop_depth <= d {
+                            continue;
+                        }
+                        if seen[nxt] != stamp {
+                            seen[nxt] = stamp;
+                            stack.push(nxt);
+                        }
+                    }
+                }
+                if !overflow && reaches_m && saw_call {
+                    avoid_call_detour_arm[u] = Some(arm);
+                    skip_call_merge[m] = true;
+                    for &x in &region {
+                        in_call_detour[x] = true;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
     let max_in_weight_of: Vec<u32> = (0..mcount)
         .map(|b| {
             blocks[b]
@@ -537,6 +628,22 @@ pub(crate) fn optimize_rpo_layout_for_func(
                                     && blocks[ai].succs[0] == s as u32
                                     && ir_is_small[ai]
                                     && !has_loop_exit_or_call[ai])))
+                })
+            {
+                return false;
+            }
+            if d > 0
+                && cur_b != s
+                && skip_call_merge[s]
+                && blocks[s].preds.iter().all(|&p| {
+                    let pi = p as usize;
+                    pi == cur_b
+                        || placed[pi]
+                        || blocks[pi].cold
+                        || in_call_detour[pi]
+                        || (blocks[pi].ir.is_none()
+                            && blocks[pi].preds.len() == 1
+                            && in_call_detour[blocks[pi].preds[0] as usize])
                 })
             {
                 return false;
@@ -668,6 +775,7 @@ pub(crate) fn optimize_rpo_layout_for_func(
                     in_loop,
                     !defer_ret,
                     !defer_merge,
+                    avoid_call_detour_arm[cur] != Some(s),
                     !is_leaf_exit(s),
                     !loop_detour,
                     blocks[s].loop_depth,

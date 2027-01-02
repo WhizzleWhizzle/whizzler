@@ -203,7 +203,7 @@ impl FunctionPass for SinkColdDefsPass {
                     any_changed = true;
                 }
                 if opt_cfg.level == OptLevel::Aggressive {
-                    any_changed |= sink_remat::remat_across_calls(func, cfg, dom, loops, opt_cfg) | sink_loads_and_fold_disjoint_or(func, cfg, dom);
+                    any_changed |= sink_remat::remat_across_calls(func, cfg, dom, loops, opt_cfg) | sink_loads_and_fold_disjoint_or(func, cfg, dom) | sink_pressure::sink_shared_input_pure_defs(func, cfg, dom, loops);
                 }
             }
         }
@@ -397,21 +397,10 @@ fn sink_one_round(func: &mut Function, module: Option<&Module>, cfg: &CfgInfo, d
 fn is_sinkable_pure_alu(op: Opcode) -> bool {
     matches!(
         op,
-        Opcode::Add
-            | Opcode::Sub
-            | Opcode::Mul
-            | Opcode::And
-            | Opcode::Or
-            | Opcode::Xor
-            | Opcode::Shl
-            | Opcode::LShr
-            | Opcode::AShr
-            | Opcode::ZExt
-            | Opcode::SExt
-            | Opcode::Trunc
-            | Opcode::Bitcast
-            | Opcode::ICmp
-            | Opcode::Select
+        Opcode::Add | Opcode::Sub | Opcode::Mul | Opcode::And | Opcode::Or | Opcode::Xor
+            | Opcode::Shl | Opcode::LShr | Opcode::AShr | Opcode::Not | Opcode::Neg
+            | Opcode::ZExt | Opcode::SExt | Opcode::Trunc | Opcode::Bitcast
+            | Opcode::ICmp | Opcode::Select | Opcode::PtrOffset
     )
 }
 
@@ -605,7 +594,7 @@ fn sink_conditional_pure_defs(
         // Guard live-range expansion: allow at most 2 distinct external non-candidate live
         // inputs across a direct branch (`hops == 1`), and at most 1 across multi-hop sinks
         // (sibling pure-ALU candidates in `def_bb` sink right behind `iid` in reverse order).
-        if (hops == 1 && ext_ops.len() > 2) || (hops > 1 && ext_ops.len() > 1) {
+        if (hops == 1 && ext_ops.len() > 2) || (hops > 1 && ext_ops.len() > if inst.op == Opcode::PtrOffset { 2 } else { 1 }) {
             continue;
         }
         if !inst_operands_dominate_block(func, dom, &op_buf, lca, Some(insert_before)) {

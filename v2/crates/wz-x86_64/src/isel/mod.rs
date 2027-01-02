@@ -1018,7 +1018,7 @@ impl<'a> LowerCtx<'a> {
                         }
                     }
                 }
-                for (pos, iid) in inst_ids.iter().copied().enumerate() {
+                scalar::scalar_peep::mark_fused_bitmod_insts(self, &inst_ids, fused_branch_cond_pos, term_idx); for (pos, iid) in inst_ids.iter().copied().enumerate() {
                     let inst = self.func.insts[iid.index()];
                     if inst.op == Opcode::Phi {
                         continue;

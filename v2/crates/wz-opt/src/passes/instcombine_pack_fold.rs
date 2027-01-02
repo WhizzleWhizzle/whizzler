@@ -1473,16 +1473,69 @@ pub(super) fn fold_sub_lowbit_to_blsr(func: &mut Function) -> bool {
                     if sops.len() < 2 || const_int_of(func, ValueId::new(sops[0])).map(|(c, _)| c & mask) != Some(1) {
                         return false;
                     }
-                    let mut sh = ValueId::new(sops[1]);
-                    if let Some(ci) = defining_inst(func, sh)
-                        && matches!(ci.op, Opcode::ZExt | Opcode::Trunc)
-                        && let Some(&inner) = func.inst_raw_operands(&ci).first()
-                    {
-                        sh = ValueId::new(inner);
+                    let peel_ctz_cast = |mut v: ValueId| -> ValueId {
+                        let req = u128::from(bits - 1);
+                        for _ in 0..3 {
+                            let Some(ci) = defining_inst(func, v) else { break };
+                            let cops = func.inst_raw_operands(&ci);
+                            match ci.op {
+                                Opcode::ZExt if !cops.is_empty() => v = ValueId::new(cops[0]),
+                                Opcode::Trunc
+                                    if !cops.is_empty()
+                                        && func.value_type(v).and_then(TypeId::int_bits).unwrap_or(0) >= 8 =>
+                                {
+                                    v = ValueId::new(cops[0]);
+                                }
+                                Opcode::And if cops.len() >= 2 => {
+                                    let (u0, u1) = (ValueId::new(cops[0]), ValueId::new(cops[1]));
+                                    if const_int_of(func, u1).is_some_and(|(c, _)| (c & req) == req) {
+                                        v = u0;
+                                    } else if const_int_of(func, u0).is_some_and(|(c, _)| (c & req) == req) {
+                                        v = u1;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                _ => break,
+                            }
+                        }
+                        v
+                    };
+                    let is_direct_ctz = |cand: ValueId, target: ValueId| -> bool {
+                        let c = peel_ctz_cast(cand);
+                        defining_inst(func, c).is_some_and(|ci| {
+                            ci.op == Opcode::Ctz && func.inst_raw_operands(&ci).first().copied() == Some(target.raw())
+                        })
+                    };
+                    let sh = peel_ctz_cast(ValueId::new(sops[1]));
+                    if is_direct_ctz(sh, x) {
+                        return true;
                     }
-                    defining_inst(func, sh).is_some_and(|ci| {
-                        ci.op == Opcode::Ctz && func.inst_raw_operands(&ci).first().copied() == Some(x.raw())
-                    })
+                    // Parallel loop-carried `Phi`s: `x = phi[(p, x_i)]`, `sh = phi[(p, ctz(x_i))]`
+                    // in the same block (e.g. `regex-automata::onepass` `apply_slots` loop).
+                    if let (Some(sh_def), Some(x_def)) = (defining_inst(func, sh), defining_inst(func, x))
+                        && sh_def.op == Opcode::Phi
+                        && x_def.op == Opcode::Phi
+                    {
+                        let sh_iid = InstId::new(func.values[sh.index()].def);
+                        let x_iid = InstId::new(func.values[x.index()].def);
+                        if func.inst_links[sh_iid.index()].block == func.inst_links[x_iid.index()].block {
+                            let sh_inc = func.phi_incomings(&sh_def);
+                            let x_inc = func.phi_incomings(&x_def);
+                            if sh_inc.len() >= 2
+                                && sh_inc.len() == x_inc.len()
+                                && sh_inc.iter().all(|&(pred, sh_in)| {
+                                    x_inc
+                                        .iter()
+                                        .find(|&&(xp, _)| xp == pred)
+                                        .is_some_and(|&(_, x_in)| is_direct_ctz(sh_in, x_in))
+                                })
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                    false
                 };
                 if match_not_shl_ctz(a, b) {
                     hits.push((iid, a, ty, bits));
@@ -1527,9 +1580,7 @@ pub(super) fn fold_sub_lowbit_to_blsr(func: &mut Function) -> bool {
             }
         }
     }
-    if hits.is_empty() {
-        return false;
-    }
+    let mut changed = !hits.is_empty();
     for (sub_iid, x, ty, bits) in hits {
         let neg_one = insert_const_int_before(func, sub_iid, ty, mask_bits(u128::MAX, bits));
         let (a_start, a_len) = func.push_operands(&[x.raw(), neg_one.raw()]);
@@ -1552,6 +1603,108 @@ pub(super) fn fold_sub_lowbit_to_blsr(func: &mut Function) -> bool {
         sub_slot.flags = InstFlags::NONE;
         sub_slot.ops_start = s_start;
         sub_slot.ops_len = s_len;
+    }
+    if fold_trunc_lshr_and_mask(func) {
+        changed = true;
+    }
+    changed
+}
+
+/// Folds `Trunc(LShr(And(x, C), k), DstTy)` -> `Trunc(LShr(x, k), DstTy)` whenever
+/// `((C >> k) & dst_mask) == dst_mask`, eliminating dead high-bit masks (such as
+/// `((trans & 0x3FF_FFFF_FFFF) >> 10) as u32` in `regex-automata::onepass::DFA::search_imp`).
+fn fold_trunc_lshr_and_mask(func: &mut Function) -> bool {
+    let mut hits: Vec<(InstId, ValueId, TypeId, u128)> = Vec::new();
+    for bi in 0..func.blocks.len() {
+        for iid in func.block_insts(BlockId::from_usize(bi)) {
+            let inst = func.insts[iid.index()];
+            if inst.op != Opcode::Trunc || !inst.result.is_valid() {
+                continue;
+            }
+            let Some(dst_ty) = func.value_type(inst.result) else {
+                continue;
+            };
+            let Some(dst_w) = dst_ty.int_bits() else {
+                continue;
+            };
+            let Some(&src_raw) = func.inst_raw_operands(&inst).first() else {
+                continue;
+            };
+            let src = ValueId::new(src_raw);
+            let Some(src_ty) = func.value_type(src) else {
+                continue;
+            };
+            let Some(src_w) = src_ty.int_bits() else {
+                continue;
+            };
+            if src_w <= dst_w {
+                continue;
+            }
+            let Some(sh_inst) = defining_inst(func, src) else {
+                continue;
+            };
+            if sh_inst.op != Opcode::LShr {
+                continue;
+            }
+            let shops = func.inst_raw_operands(&sh_inst);
+            if shops.len() < 2 {
+                continue;
+            }
+            let Some((k, _)) = const_int_of(func, ValueId::new(shops[1])) else {
+                continue;
+            };
+            if k >= u128::from(src_w) {
+                continue;
+            }
+            let and_v = ValueId::new(shops[0]);
+            let Some(and_inst) = defining_inst(func, and_v) else {
+                continue;
+            };
+            if and_inst.op != Opcode::And {
+                continue;
+            }
+            let aops = func.inst_raw_operands(&and_inst);
+            if aops.len() < 2 {
+                continue;
+            }
+            let (a0, a1) = (ValueId::new(aops[0]), ValueId::new(aops[1]));
+            let (x, c_val) = if let Some((c, _)) = const_int_of(func, a1) {
+                (a0, c)
+            } else if let Some((c, _)) = const_int_of(func, a0) {
+                (a1, c)
+            } else {
+                continue;
+            };
+            let src_mask = mask_bits(u128::MAX, src_w);
+            let dst_mask = mask_bits(u128::MAX, dst_w);
+            if (((c_val & src_mask) >> (k as u32)) & dst_mask) == dst_mask {
+                hits.push((iid, x, src_ty, k));
+            }
+        }
+    }
+    if hits.is_empty() {
+        return false;
+    }
+    for (trunc_iid, x, src_ty, k) in hits {
+        let kc = insert_const_int_before(func, trunc_iid, src_ty, k);
+        let (os, ol) = func.push_operands(&[x.raw(), kc.raw()]);
+        let sh_v = func.alloc_value(func.insts.len() as u32, src_ty, ValueFlags::NONE);
+        let sh_iid = func.insert_inst_before(
+            trunc_iid,
+            Inst {
+                op: Opcode::LShr,
+                flags: InstFlags::NONE,
+                result: sh_v,
+                ops_start: os,
+                ops_len: ol,
+                aux: 0,
+            },
+        );
+        func.values[sh_v.index()].def = sh_iid.raw();
+        let (ts, tl) = func.push_operands(&[sh_v.raw()]);
+        let tslot = &mut func.insts[trunc_iid.index()];
+        tslot.ops_start = ts;
+        tslot.ops_len = tl;
     }
     true
 }

@@ -113,22 +113,9 @@ pub(super) fn emit_scalar_inst(
 
         // --- Comparisons, Flags, Conditional Set / Move ---
         MKind::Cmp { size, imm } => match *imm {
-            Some(0) => {
-                let lhs = use_gpr(ctx, inst, 0)?;
-                asm.test_rr(*size, lhs, lhs)?;
-                Ok(())
-            }
-            Some(v) => {
-                let lhs = use_gpr(ctx, inst, 0)?;
-                asm.alu_ri(EncAluOp::Cmp, *size, GprRm::Reg(lhs), v)?;
-                Ok(())
-            }
-            None => {
-                let lhs = use_gpr(ctx, inst, 0)?;
-                let rhs = use_gpr(ctx, inst, 1)?;
-                asm.alu_rr(EncAluOp::Cmp, *size, lhs, rhs)?;
-                Ok(())
-            }
+            Some(0) => { let lhs = use_gpr(ctx, inst, 0)?; asm.test_rr(*size, lhs, lhs)?; Ok(()) }
+            Some(v) => { asm.alu_ri(EncAluOp::Cmp, *size, GprRm::Reg(use_gpr(ctx, inst, 0)?), v)?; Ok(()) }
+            None => { asm.alu_rr(EncAluOp::Cmp, *size, use_gpr(ctx, inst, 0)?, use_gpr(ctx, inst, 1)?)?; Ok(()) }
         },
         MKind::CmpMemImm { size, addr, imm } => { let mem = resolve_vaddr(*addr, ctx.alloc, inst, ctx.frame)?; asm.alu_ri(EncAluOp::Cmp, *size, GprRm::Mem(mem), *imm)?; Ok(()) }
         MKind::CmpMemReg { size, addr, reg_lhs } => { let mem = resolve_vaddr(*addr, ctx.alloc, inst, ctx.frame)?; let r = use_gpr(ctx, inst, super::simd::addr_op_count(*addr))?; if *reg_lhs { asm.alu_rm(EncAluOp::Cmp, *size, r, mem)?; } else { asm.alu_mr(EncAluOp::Cmp, *size, mem, r)?; } Ok(()) }
@@ -140,15 +127,21 @@ pub(super) fn emit_scalar_inst(
             Some(b) => { asm.bt_ri(*size, GprRm::Reg(use_gpr(ctx, inst, 0)?), b)?; Ok(()) }
             None => { asm.bt_rr(*size, GprRm::Reg(use_gpr(ctx, inst, 0)?), use_gpr(ctx, inst, 1)?)?; Ok(()) }
         },
+        MKind::BitMod { op, size, imm } => {
+            use crate::vcode::BitModOp as B;
+            let dst = GprRm::Reg(def_gpr(ctx, inst, 0)?);
+            match (*op, *imm) {
+                (B::Bts, Some(b)) => asm.bts_ri(*size, dst, b)?, (B::Bts, None) => asm.bts_rr(*size, dst, use_gpr(ctx, inst, 1)?)?,
+                (B::Btr, Some(b)) => asm.btr_ri(*size, dst, b)?, (B::Btr, None) => asm.btr_rr(*size, dst, use_gpr(ctx, inst, 1)?)?,
+                (B::Btc, Some(b)) => asm.btc_ri_prefixed(*size, dst, b, false, None)?, (B::Btc, None) => asm.btc_rr_prefixed(*size, dst, use_gpr(ctx, inst, 1)?, false, None)?,
+            }
+            Ok(())
+        }
         MKind::Ucomi { double } => {
-            let (lhs, _) = use_vec(ctx, inst, 0)?;
-            let (rhs, _) = use_vec(ctx, inst, 1)?;
-            let rm = VecRm::Reg(rhs);
+            let (lhs, rhs) = (use_vec(ctx, inst, 0)?.0, VecRm::Reg(use_vec(ctx, inst, 1)?.0));
             match (ctx.cfg.features.supports_avx(), *double) {
-                (true, true) => asm.vucomisd(lhs, rm)?,
-                (true, false) => asm.vucomiss(lhs, rm)?,
-                (false, true) => asm.ucomisd(lhs, rm)?,
-                (false, false) => asm.ucomiss(lhs, rm)?,
+                (true, true) => asm.vucomisd(lhs, rhs)?, (true, false) => asm.vucomiss(lhs, rhs)?,
+                (false, true) => asm.ucomisd(lhs, rhs)?, (false, false) => asm.ucomiss(lhs, rhs)?,
             }
             Ok(())
         }
@@ -183,6 +176,8 @@ pub(super) fn emit_scalar_inst(
         }
         MKind::AluMem { op, size, addr, imm, lock } => {
             let mem = resolve_vaddr(*addr, ctx.alloc, inst, ctx.frame)?;
+            if *lock && matches!((*op, *imm), (AluOp::Add, Some(1)) | (AluOp::Sub, Some(-1))) { asm.inc_rm_prefixed(*size, GprRm::Mem(mem), true, None)?; return Ok(()); }
+            if *lock && matches!((*op, *imm), (AluOp::Sub, Some(1)) | (AluOp::Add, Some(-1))) { asm.dec_rm_prefixed(*size, GprRm::Mem(mem), true, None)?; return Ok(()); }
             let enc_op = map_enc_alu(*op).ok_or_else(|| CodegenError::new(format!("wz-x86_64: invalid AluMem op {op:?}")))?;
             if let Some(i) = *imm { asm.alu_ri_prefixed(enc_op, *size, GprRm::Mem(mem), i, *lock, None)?; } else {
                 let src_p = *non_addr_use_pregs(ctx, inst, *addr)?.first().ok_or_else(|| CodegenError::new("wz-x86_64: AluMem missing rhs".to_owned()))?;

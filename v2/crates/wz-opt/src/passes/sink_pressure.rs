@@ -588,3 +588,187 @@ pub(super) fn sink_loads_and_fold_disjoint_or(
 
     changed
 }
+
+/// Sinks pure single-variable (unary or const-RHS) ALU expressions (e.g. `next_sid = trans >> 43`
+/// in `onepass::DFA::search_imp`) from a multi-successor block `def_bb` down to their use-LCA
+/// `lca` whenever their non-const input `x` is ALREADY used in a block dominated by `lca` (so
+/// sinking strictly reduces live registers across intermediate branches/calls with zero
+/// live-range extension).
+pub(super) fn sink_shared_input_pure_defs(
+    func: &mut Function,
+    cfg: &CfgInfo,
+    dom: &DomTree,
+    loops: &LoopForest,
+) -> bool {
+    let mut candidates: Vec<(InstId, ValueId)> = Vec::new();
+    let mut use_blocks: FxHashMap<ValueId, Vec<BlockId>> = FxHashMap::default();
+    let mut input_use_blocks: FxHashMap<ValueId, Vec<(InstId, BlockId)>> = FxHashMap::default();
+
+    for &bb in cfg.rpo().iter().rev() {
+        if cfg.succs(bb).len() < 2 {
+            continue;
+        }
+        let mut iid = func.blocks[bb.index()].last_inst;
+        while iid.is_valid() {
+            let prev = func.inst_links[iid.index()].prev;
+            let inst = &func.insts[iid.index()];
+            if inst.result.is_valid()
+                && matches!(
+                    inst.op,
+                    Opcode::LShr
+                        | Opcode::AShr
+                        | Opcode::Shl
+                        | Opcode::And
+                        | Opcode::Or
+                        | Opcode::Xor
+                        | Opcode::Add
+                        | Opcode::Sub
+                        | Opcode::Trunc
+                        | Opcode::ZExt
+                        | Opcode::SExt
+                        | Opcode::Not
+                        | Opcode::Neg
+                )
+            {
+                let mut non_const: Option<ValueId> = None;
+                let mut multi = false;
+                for_each_safe_inst_use(func, inst, |v| {
+                    let is_c = func
+                        .value_meta(v)
+                        .is_some_and(|m| m.flags.contains(ValueFlags::CONST));
+                    if !is_c {
+                        match non_const {
+                            None => non_const = Some(v),
+                            Some(prev_v) if prev_v == v => {}
+                            Some(_) => multi = true,
+                        }
+                    }
+                });
+                if !multi && let Some(x) = non_const {
+                    candidates.push((iid, x));
+                    use_blocks.entry(inst.result).or_default();
+                    input_use_blocks.entry(x).or_default();
+                }
+            }
+            iid = prev;
+        }
+    }
+    if candidates.is_empty() {
+        return false;
+    }
+
+    for &bb in cfg.rpo() {
+        for iid in func.block_insts(bb) {
+            let inst = &func.insts[iid.index()];
+            if inst.op == Opcode::Phi {
+                let ops = func.inst_raw_operands(inst);
+                let mut i = 0;
+                while i + 1 < ops.len() {
+                    let pred = BlockId::new(ops[i]);
+                    let val = ValueId::new(ops[i + 1]);
+                    if cfg.is_reachable(pred) {
+                        if let Some(ubs) = use_blocks.get_mut(&val) {
+                            ubs.push(pred);
+                        }
+                        if let Some(ibs) = input_use_blocks.get_mut(&val) {
+                            ibs.push((iid, pred));
+                        }
+                    }
+                    i += 2;
+                }
+            } else if matches!(
+                inst.op,
+                Opcode::LandingPad | Opcode::CatchPad | Opcode::CleanupPad
+            ) {
+                let req_bb = dom.idom(bb).unwrap_or(bb);
+                for_each_safe_inst_use(func, inst, |v| {
+                    if let Some(ubs) = use_blocks.get_mut(&v) {
+                        ubs.push(req_bb);
+                    }
+                    if let Some(ibs) = input_use_blocks.get_mut(&v) {
+                        ibs.push((iid, req_bb));
+                    }
+                });
+            } else {
+                for_each_safe_inst_use(func, inst, |v| {
+                    if let Some(ubs) = use_blocks.get_mut(&v) {
+                        ubs.push(bb);
+                    }
+                    if let Some(ibs) = input_use_blocks.get_mut(&v) {
+                        ibs.push((iid, bb));
+                    }
+                });
+            }
+        }
+    }
+
+    let mut moved_any = false;
+    let mut op_buf: Vec<ValueId> = Vec::with_capacity(4);
+    for (iid, x) in candidates {
+        let def_bb = func.inst_links[iid.index()].block;
+        if def_bb.is_invalid() || !cfg.is_reachable(def_bb) {
+            continue;
+        }
+        let inst = func.insts[iid.index()];
+        let res = inst.result;
+        let Some(ublocks) = use_blocks.get(&res) else {
+            continue;
+        };
+        if ublocks.is_empty() {
+            continue;
+        }
+        let mut lca = ublocks[0];
+        for &ub in &ublocks[1..] {
+            lca = dom_lca(dom, lca, ub);
+            if lca.is_invalid() {
+                break;
+            }
+        }
+        if lca.is_invalid()
+            || lca == def_bb
+            || !dom.dominates(def_bb, lca)
+            || loops.loop_depth(lca) > loops.loop_depth(def_bb)
+            || !is_non_eh_block(func, lca)
+        {
+            continue;
+        }
+        let x_already_live_at_lca = input_use_blocks.get(&x).is_some_and(|ibs| {
+            ibs.iter()
+                .any(|&(u_iid, u_bb)| u_iid != iid && dom.dominates(lca, u_bb))
+        });
+        if !x_already_live_at_lca {
+            continue;
+        }
+        let Some(insert_before) = find_insert_point(func, lca, res) else {
+            continue;
+        };
+        if insert_before == iid {
+            continue;
+        }
+        op_buf.clear();
+        for_each_safe_inst_use(func, &inst, |v| op_buf.push(v));
+        if !inst_operands_dominate_block(func, dom, &op_buf, lca, Some(insert_before)) {
+            continue;
+        }
+        move_inst_before(func, iid, insert_before);
+        for &op in &op_buf {
+            if let Some(ubs) = use_blocks.get_mut(&op) {
+                for ub in ubs {
+                    if *ub == def_bb {
+                        *ub = lca;
+                        break;
+                    }
+                }
+            }
+            if let Some(ibs) = input_use_blocks.get_mut(&op) {
+                for (u_iid, u_bb) in ibs {
+                    if *u_iid == iid {
+                        *u_bb = lca;
+                    }
+                }
+            }
+        }
+        moved_any = true;
+    }
+    moved_any
+}

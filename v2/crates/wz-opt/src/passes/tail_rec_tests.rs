@@ -996,3 +996,84 @@ fn tail_rec_converts_2hop_phi_return_chain() {
         assert_eq!(calls, 0, "2-hop phi tail call should convert to a loop");
     }
 }
+
+#[test]
+fn tail_rec_marks_indirect_tail_call_preserving_interp_parity() {
+    let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+    let mut mb = ModuleBuilder::new(target);
+    let callee_sig = Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::Win64);
+    let helper = mb.declare_function("helper_inc", vec![TypeId::I64], vec![TypeId::I64], CallingConv::Win64);
+    {
+        let mut fb = mb.build_function(helper);
+        let x = fb.param(0);
+        let bb = fb.create_block();
+        fb.switch_to_block(bb);
+        let c7 = fb.const_int(TypeId::I64, 7);
+        let r = fb.add(x, c7);
+        fb.ret(&[r]);
+        fb.finish();
+    }
+    let caller = mb.declare_function(
+        "dispatch_tail",
+        vec![TypeId::PTR, TypeId::I64],
+        vec![TypeId::I64],
+        CallingConv::Win64,
+    );
+    {
+        let mut fb = mb.build_function(caller);
+        let (fn_ptr, x) = (fb.param(0), fb.param(1));
+        let bb = fb.create_block();
+        fb.switch_to_block(bb);
+        let res = fb.indirect_call(fn_ptr, callee_sig.clone(), &[x], None, None).unwrap();
+        fb.ret(&[res]);
+        fb.finish();
+    }
+    // Also verify Rust caller -> Win64 indirect callee (default platform ABI compatibility)
+    // converts to `TailCall` on x86_64-pc-windows-msvc.
+    let trampoline_rust = mb.declare_function(
+        "trampoline_rust_to_win64",
+        vec![TypeId::PTR, TypeId::I64],
+        vec![TypeId::I64],
+        CallingConv::Rust,
+    );
+    {
+        let mut fb = mb.build_function(trampoline_rust);
+        let (fn_ptr, x) = (fb.param(0), fb.param(1));
+        let bb = fb.create_block();
+        fb.switch_to_block(bb);
+        let res = fb.indirect_call(fn_ptr, callee_sig.clone(), &[x], None, None).unwrap();
+        fb.ret(&[res]);
+        fb.finish();
+    }
+
+    let driver = mb.declare_function("driver", vec![TypeId::I64], vec![TypeId::I64], CallingConv::Win64);
+    {
+        let mut fb = mb.build_function(driver);
+        let x = fb.param(0);
+        let bb = fb.create_block();
+        fb.switch_to_block(bb);
+        let p = fb.addr_of_func(helper);
+        let r = fb.call(caller, &[p, x], TypeId::I64, None, None).unwrap();
+        fb.ret(&[r]);
+        fb.finish();
+    }
+    let module = mb.finish();
+    verify_module(&module).unwrap();
+    let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+    let after = diff_check_pass(
+        &module,
+        &TailRecPass,
+        driver,
+        &[InterpValue::i64(35)],
+        cfg,
+        InterpConfig::default(),
+    )
+    .unwrap();
+    for fid in [caller, trampoline_rust] {
+        let f_after = after.defined_func(fid).unwrap();
+        let has_tail = (0..f_after.blocks.len())
+            .flat_map(|bi| f_after.block_insts(BlockId::from_usize(bi)))
+            .any(|iid| f_after.insts[iid.index()].op == Opcode::TailCall);
+        assert!(has_tail, "indirect tail call must be promoted to Opcode::TailCall in {}", f_after.name);
+    }
+}

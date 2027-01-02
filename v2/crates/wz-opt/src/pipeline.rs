@@ -1748,7 +1748,7 @@ impl OptPipeline {
             pipe.add_function_then_cleanup(FormatOptPass, vec![Box::new(SroaMem2RegPass), Box::new(InstCombinePass), Box::new(CfgSimplifyPass), Box::new(DseAdcePass)]);
             pipe.add_module_then_cleanup(
                 crate::passes::FramelessFastPathSplitPass,
-                vec![Box::new(GvnPass), Box::new(CfgSimplifyPass), Box::new(DseAdcePass)],
+                vec![Box::new(GvnPass), Box::new(CfgSimplifyPass), Box::new(DseAdcePass), Box::new(TailRecPass)],
             );
             pipe.add_function_then_cleanup(CoAllocatedArrayPackPass, vec![Box::new(InstCombinePass), Box::new(GvnPass), Box::new(CfgSimplifyPass), Box::new(DseAdcePass)]);
             pipe.add_function_then_cleanup(NarrowLoopArrayPass, vec![Box::new(InstCombinePass), Box::new(GvnPass), Box::new(CfgSimplifyPass), Box::new(DseAdcePass)]);

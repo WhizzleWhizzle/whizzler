@@ -544,8 +544,9 @@ fn lower_int_binop(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenErro
     let size = int_gpr_size(ty)?;
     let dst = ctx.val_reg(inst.result)?;
 
-    // BMI1 / BMI2 pattern matching on 32/64-bit ops (`07-wz-x86_64.md` §3.1).
+    // BMI1 / BMI2 and single-bit modify (`btr`/`bts`/`btc`) pattern matching on 32/64-bit ops.
     if matches!(size, GprSize::B32 | GprSize::B64) {
+        if scalar_peep::try_lower_bitmod(ctx, inst.op, lhs_v, rhs_v, size, dst)? { return Ok(()); }
         if inst.op == Opcode::And && ctx.features.bmi1 {
             if let Some(a) = match_not(ctx, lhs_v) {
                 let ar = ctx.val_reg(a)?;
@@ -677,7 +678,6 @@ fn lower_int_binop(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenErro
         }
         if inst.op == Opcode::And
             && (scalar_peep::try_lower_not_and_one(ctx, lhs_v, rhs_v, size, dst)?
-                || scalar_peep::try_lower_clear_lsb_ctz(ctx, lhs_v, rhs_v, size, dst)?
                 || fp_select::try_lower_and_zext_mask(ctx, lhs_v, rhs_v, size, dst)?)
         {
             return Ok(());

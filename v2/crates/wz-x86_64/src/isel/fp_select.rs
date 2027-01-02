@@ -1204,6 +1204,11 @@ pub(super) fn try_emit_icmp_zero_flags(
     pred: ICmpPred,
 ) -> Result<Option<Cc>, CodegenError> {
     if let Some(cc) =
+        super::scalar_peep::try_emit_fused_atomic_branch_flags(ctx, lhs_v, rhs_v, ty, size, pred)?
+    {
+        return Ok(Some(cc));
+    }
+    if let Some(cc) =
         super::super::simd::simd_ptest::try_emit_vec_test_zero_flags(ctx, lhs_v, rhs_v, ty, pred)?
     {
         return Ok(Some(cc));

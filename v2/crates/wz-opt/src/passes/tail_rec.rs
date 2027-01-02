@@ -136,7 +136,11 @@ impl FunctionPass for TailRecPass {
             while cur.is_valid() && func.insts[cur.index()].op == Opcode::LifetimeEnd {
                 cur = func.inst_links[cur.index()].prev;
             }
-            cur.is_valid() && func.insts[cur.index()].op == Opcode::Call
+            cur.is_valid()
+                && matches!(
+                    func.insts[cur.index()].op,
+                    Opcode::Call | Opcode::IndirectCall
+                )
         });
         if !has_self_call && !has_tail_call_candidate {
             return Ok(PreservedAnalyses::ALL);
@@ -148,7 +152,7 @@ impl FunctionPass for TailRecPass {
             && recursive_leaves::expand(func);
         let cfg_changed = (has_self_call && convert_self_recursion_to_loop(func)) || expanded;
         let (marked_tail, tail_cfg_changed) = if has_tail_call_candidate {
-            mark_tail_calls(func, module, analyses.func_sigs())
+            mark_tail_calls(func, module, analyses.func_sigs(), _cfg.target.target)
         } else {
             (false, false)
         };
@@ -1162,7 +1166,9 @@ fn mark_tail_calls(
     func: &mut Function,
     module: Option<&Module>,
     func_sigs: Option<&FxHashMap<FuncId, Signature>>,
+    target: wz_target::TargetSpec,
 ) -> (bool, bool) {
+    let allow_indirect = target.arch != wz_target::Arch::Wasm32;
     if func.sig.calling_conv == CallingConv::Naked || func.sig.variadic {
         return (false, false);
     }
@@ -1225,7 +1231,8 @@ fn mark_tail_calls(
             continue;
         }
         let call_inst = func.insts[call_id.index()];
-        if call_inst.op != Opcode::Call {
+        let is_indirect = call_inst.op == Opcode::IndirectCall;
+        if call_inst.op != Opcode::Call && !(allow_indirect && is_indirect) {
             continue;
         }
 
@@ -1235,37 +1242,33 @@ fn mark_tail_calls(
         if cd.funclet.is_some() {
             continue;
         }
-        let CallTarget::Direct(callee_id) = cd.target else {
-            continue;
-        };
-
         // Check calling convention, return signature, and ABI attributes compatibility.
-        let callee_sig = if callee_id == func.id {
-            Some(&func.sig)
-        } else if let Some(sigs) = func_sigs {
-            sigs.get(&callee_id).or_else(|| {
-                module
-                    .and_then(|m| m.extern_func(callee_id))
-                    .map(|ef| &ef.sig)
-            })
-        } else {
-            module.and_then(|m| m.func_signature(callee_id))
+        let callee_sig = match &cd.target {
+            CallTarget::Direct(callee_id) if !is_indirect => {
+                if *callee_id == func.id {
+                    Some(&func.sig)
+                } else if let Some(sigs) = func_sigs {
+                    sigs.get(callee_id).or_else(|| {
+                        module
+                            .and_then(|m| m.extern_func(*callee_id))
+                            .map(|ef| &ef.sig)
+                    })
+                } else {
+                    module.and_then(|m| m.func_signature(*callee_id))
+                }
+            }
+            CallTarget::Indirect(sig) if allow_indirect && is_indirect => Some(sig),
+            _ => continue,
         };
         let Some(csig) = callee_sig else {
             continue;
         };
-        if csig.calling_conv != func.sig.calling_conv
-            || csig.calling_conv == CallingConv::Naked
-            || csig.variadic
-            || csig.returns != func.sig.returns
-            || csig.ret_attrs != func.sig.ret_attrs
-            || csig
-                .param_attrs
-                .iter()
-                .any(|a| matches!(a.kind, ParamKind::ByVal { .. }))
-        {
-            continue;
-        }
+        let is_def_cc = |c| matches!(c, CallingConv::Rust | CallingConv::C | CallingConv::Fast) || c == target.default_c_call_conv();
+        let cc_ok = csig.calling_conv == func.sig.calling_conv || (is_def_cc(csig.calling_conv) && is_def_cc(func.sig.calling_conv));
+        if !cc_ok || csig.calling_conv == CallingConv::Naked || csig.variadic
+            || csig.returns != func.sig.returns || csig.ret_attrs != func.sig.ret_attrs
+            || csig.param_attrs.iter().any(|a| matches!(a.kind, ParamKind::ByVal { .. }))
+        { continue; }
         // On x86_64 SysV64/Win64, an `sret` caller must return its `sret` pointer in RAX.
         // Only allow a tail call if the callee also takes `ParamKind::SRet` and receives the
         // caller's exact `sret` parameter value.
@@ -1277,9 +1280,10 @@ fn mark_tail_calls(
             else {
                 continue;
             };
+            let arg_off = usize::from(is_indirect);
             if func
                 .inst_raw_operands(&call_inst)
-                .get(callee_sret_idx)
+                .get(arg_off + callee_sret_idx)
                 .copied()
                 != func.params.get(caller_sret_idx).map(|v| v.raw())
             {
@@ -1334,7 +1338,7 @@ fn mark_tail_calls(
         let merge_bb = cand.merge_bb;
         let merge_ret_inst = cand.merge_ret_inst;
         let call_inst = func.insts[call_id.index()];
-        if call_inst.op != Opcode::Call {
+        if !matches!(call_inst.op, Opcode::Call | Opcode::IndirectCall) {
             continue;
         }
         let term_inst = func.insts[term_id.index()];
