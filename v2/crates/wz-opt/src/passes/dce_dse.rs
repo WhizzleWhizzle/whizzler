@@ -37,6 +37,8 @@ use crate::pipeline::{FunctionAnalysisCache, FunctionPass, OptPipelineConfig, Pr
 
 #[path = "dce_dse/vec_fwd.rs"]
 mod vec_fwd;
+#[path = "dce_dse/sret_dse.rs"]
+mod sret_dse;
 
 /// Maximum number of active killing stores tracked during intra-block backward DSE.
 const MAX_KILLING_STORES: usize = 64;
@@ -283,12 +285,7 @@ fn run_dse(
     let (mut changed, _) = (false, origins.saw_memset);
     let mut extra_live_insts: Vec<InstId> = Vec::new();
     if has_noescape {
-        // `forward_noescape_slot_copies` rewrites `Memset`/`Memcpy`/`Memmove` chains through
-        // `NoEscape` stack slots and deletes `A -> B -> A` roundtrips without creating new
-        // instructions or invalidating slot-origin upper bounds.
-        if origins.saw_copy
-            && forward_noescape_slot_copies(func, module, effects, &origins, ptr_bytes)
-        {
+        if origins.saw_copy && forward_noescape_slot_copies(func, module, effects, &origins, ptr_bytes) {
             changed = true;
         }
         if fold_const_small_stack_byte_luts(func, &origins, &mut extra_live_insts) {
@@ -319,8 +316,9 @@ fn run_dse(
         }
     }
 
-    if eliminate_local_overwritten_stores(func, module, effects, &origins.escapes, ptr_bytes) {
-        changed = true;
+    changed |= eliminate_local_overwritten_stores(func, module, effects, &origins.escapes, ptr_bytes);
+    if matches!(cfg.level, crate::OptLevel::Default | crate::OptLevel::Aggressive) {
+        changed |= sret_dse::run(func, module, effects, &origins, ptr_bytes);
     }
 
     let mut live_insts = origins.live_insts;

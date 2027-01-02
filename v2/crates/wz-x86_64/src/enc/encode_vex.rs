@@ -886,6 +886,29 @@ impl Encoder {
             None,
         )
     }
+
+    /// SSE4.1 `ptest xmm, xmm/m128` (`66 0F 38 17 /r`): sets `ZF = 1` iff `(a & b) == 0`.
+    pub fn ptest(&mut self, a: VecReg, b: VecRm) -> Result<(), EncodeError> {
+        self.emit_sse_vec_rm(Some(0x66), false, &[0x0F, 0x38, 0x17], a, b, None)
+    }
+
+    /// AVX `vptest xmm/ymm, xmm/ymm/m` (`VEX.128/256.66.0F38.WIG 17 /r`): sets `ZF = 1` iff `(a & b) == 0`.
+    pub fn vptest(&mut self, width: VecWidth, a: VecReg, b: VecRm) -> Result<(), EncodeError> {
+        let l = vex_l(width)?;
+        self.emit_vex_vec_rm(
+            VexSpec {
+                map: 2,
+                pp: 1,
+                l,
+                w: false,
+                opcode: 0x17,
+            },
+            a,
+            VecReg(0),
+            b,
+            None,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -1020,5 +1043,25 @@ mod tests {
         let mut e = Encoder::new();
         e.vpmuldq(VecWidth::V256, VecReg(0), VecReg(1), VecRm::Reg(VecReg(2))).unwrap();
         assert_eq!(e.bytes(), &[0xC4, 0xE2, 0x75, 0x28, 0xC2]);
+
+        let mut e = Encoder::new();
+        e.ptest(VecReg(0), VecRm::Reg(VecReg(1))).unwrap();
+        assert_eq!(e.bytes(), &[0x66, 0x0F, 0x38, 0x17, 0xC1]);
+
+        let mut e = Encoder::new();
+        e.ptest(VecReg(8), VecRm::Reg(VecReg(9))).unwrap();
+        assert_eq!(e.bytes(), &[0x66, 0x45, 0x0F, 0x38, 0x17, 0xC1]);
+
+        let mut e = Encoder::new();
+        e.vptest(VecWidth::V128, VecReg(0), VecRm::Reg(VecReg(1))).unwrap();
+        assert_eq!(e.bytes(), &[0xC4, 0xE2, 0x79, 0x17, 0xC1]);
+
+        let mut e = Encoder::new();
+        e.vptest(VecWidth::V256, VecReg(3), VecRm::Reg(VecReg(4))).unwrap();
+        assert_eq!(e.bytes(), &[0xC4, 0xE2, 0x7D, 0x17, 0xDC]);
+
+        let mut e = Encoder::new();
+        e.vptest(VecWidth::V256, VecReg(10), VecRm::Reg(VecReg(12))).unwrap();
+        assert_eq!(e.bytes(), &[0xC4, 0x42, 0x7D, 0x17, 0xD4]);
     }
 }

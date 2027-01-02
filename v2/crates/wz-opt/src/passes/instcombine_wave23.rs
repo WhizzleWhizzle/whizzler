@@ -640,6 +640,188 @@ pub(super) fn try_fold_and_wave23(
     try_fold_swar_and_or(func, res_ty, bits, a, b, ca, cb)
 }
 
+fn vec_lane_max(ty: TypeId) -> Option<u64> {
+    let (_, lane, _) = ty.vec_info()?;
+    Some(if lane.bytes() == 8 { u64::MAX } else { (1u64 << (lane.bytes() * 8)) - 1 })
+}
+
+fn is_vec_uniform_val(func: &Function, v: ValueId, ty: TypeId, target: u64) -> bool {
+    if func.value_type(v) != Some(ty) {
+        return false;
+    }
+    if target == 0 && defining_inst(func, v).is_some_and(|d| d.op == Opcode::ConstZero) {
+        return true;
+    }
+    const_vec_lanes(func, v, ty).is_some_and(|ls| !ls.is_empty() && ls.iter().all(|&x| x == target))
+}
+
+fn is_all_bits_vec_mask(func: &Function, v: ValueId, expected_ty: TypeId, depth: u8) -> bool {
+    if depth > 6 || func.value_type(v) != Some(expected_ty) {
+        return false;
+    }
+    let Some(lane_max) = vec_lane_max(expected_ty) else {
+        return false;
+    };
+    let Some(def) = defining_inst(func, v) else {
+        return false;
+    };
+    let ops = func.inst_raw_operands(&def);
+    match def.op {
+        Opcode::ICmp | Opcode::FCmp | Opcode::ConstZero => true,
+        Opcode::ConstVec => {
+            const_vec_lanes(func, v, expected_ty)
+                .is_some_and(|ls| !ls.is_empty() && ls.iter().all(|&x| x == 0 || x == lane_max))
+        }
+        Opcode::VecSplat if !ops.is_empty() => const_int_of(func, ValueId::new(ops[0]))
+            .is_some_and(|(c, _)| {
+                let m = (c as u64) & lane_max;
+                m == 0 || m == lane_max
+            }),
+        Opcode::Not if !ops.is_empty() => {
+            is_all_bits_vec_mask(func, ValueId::new(ops[0]), expected_ty, depth + 1)
+        }
+        Opcode::And | Opcode::Or | Opcode::Xor if ops.len() >= 2 => {
+            is_all_bits_vec_mask(func, ValueId::new(ops[0]), expected_ty, depth + 1)
+                && is_all_bits_vec_mask(func, ValueId::new(ops[1]), expected_ty, depth + 1)
+        }
+        Opcode::VecSelect if ops.len() >= 3 => {
+            is_all_bits_vec_mask(func, ValueId::new(ops[1]), expected_ty, depth + 1)
+                && is_all_bits_vec_mask(func, ValueId::new(ops[2]), expected_ty, depth + 1)
+        }
+        Opcode::Bitcast if !ops.is_empty() => {
+            let src = ValueId::new(ops[0]);
+            let Some(src_ty) = func.value_type(src) else {
+                return false;
+            };
+            let (Some((_, el, _)), Some((_, sl, _))) = (expected_ty.vec_info(), src_ty.vec_info()) else {
+                return false;
+            };
+            src_ty.is_int_vec() && sl.bytes() >= el.bytes() && is_all_bits_vec_mask(func, src, src_ty, depth + 1)
+        }
+        _ => false,
+    }
+}
+
+/// Vector integer `And`/`Or` idempotence/absorption/identity folds and redundant
+/// `ICmp(Slt/Sgt/Ne/Eq)` folds on provably all-bits lane masks (`0x00..` / `0xFF..`).
+pub(super) fn try_fold_vec_wave23(
+    func: &Function,
+    op: Opcode,
+    aux: u16,
+    res_ty: TypeId,
+    a: ValueId,
+    b: ValueId,
+) -> Option<Action> {
+    let lane_max = vec_lane_max(res_ty)?;
+    match op {
+        Opcode::And => {
+            if a == b {
+                return Some(Action::ReplaceWithValue(a));
+            }
+            if is_vec_uniform_val(func, b, res_ty, 0) {
+                return Some(Action::ReplaceWithValue(b));
+            }
+            if is_vec_uniform_val(func, a, res_ty, 0) {
+                return Some(Action::ReplaceWithValue(a));
+            }
+            if is_vec_uniform_val(func, b, res_ty, lane_max) {
+                return Some(Action::ReplaceWithValue(a));
+            }
+            if is_vec_uniform_val(func, a, res_ty, lane_max) {
+                return Some(Action::ReplaceWithValue(b));
+            }
+            // Idempotence: `And(And(x, y), y) -> And(x, y)` (all 4 operand orders).
+            for (cand, other) in [(a, b), (b, a)] {
+                if let Some(def) = defining_inst(func, cand) {
+                    let dops = func.inst_raw_operands(&def);
+                    if def.op == Opcode::And
+                        && dops.len() >= 2
+                        && (ValueId::new(dops[0]) == other || ValueId::new(dops[1]) == other)
+                    {
+                        return Some(Action::ReplaceWithValue(cand));
+                    }
+                    // Absorption: `And(x, Or(x, y)) -> x`.
+                    if def.op == Opcode::Or
+                        && dops.len() >= 2
+                        && (ValueId::new(dops[0]) == other || ValueId::new(dops[1]) == other)
+                    {
+                        return Some(Action::ReplaceWithValue(other));
+                    }
+                }
+            }
+            if let Some(res) = try_fold_vec_and_lshr(func, res_ty, a, b)
+                .or_else(|| try_fold_vec_and_lshr(func, res_ty, b, a))
+            {
+                return Some(Action::ReplaceWithValue(res));
+            }
+            None
+        }
+        Opcode::Or => {
+            if a == b {
+                return Some(Action::ReplaceWithValue(a));
+            }
+            if is_vec_uniform_val(func, b, res_ty, 0) {
+                return Some(Action::ReplaceWithValue(a));
+            }
+            if is_vec_uniform_val(func, a, res_ty, 0) {
+                return Some(Action::ReplaceWithValue(b));
+            }
+            if is_vec_uniform_val(func, b, res_ty, lane_max) {
+                return Some(Action::ReplaceWithValue(b));
+            }
+            if is_vec_uniform_val(func, a, res_ty, lane_max) {
+                return Some(Action::ReplaceWithValue(a));
+            }
+            for (cand, other) in [(a, b), (b, a)] {
+                if let Some(def) = defining_inst(func, cand) {
+                    let dops = func.inst_raw_operands(&def);
+                    if def.op == Opcode::Or
+                        && dops.len() >= 2
+                        && (ValueId::new(dops[0]) == other || ValueId::new(dops[1]) == other)
+                    {
+                        return Some(Action::ReplaceWithValue(cand));
+                    }
+                    if def.op == Opcode::And
+                        && dops.len() >= 2
+                        && (ValueId::new(dops[0]) == other || ValueId::new(dops[1]) == other)
+                    {
+                        return Some(Action::ReplaceWithValue(other));
+                    }
+                }
+            }
+            None
+        }
+        Opcode::ICmp => {
+            let pred = ICmpPred::from_u16(aux)?;
+            if func.value_type(a) != Some(res_ty) || func.value_type(b) != Some(res_ty) {
+                return None;
+            }
+            match pred {
+                ICmpPred::Slt if is_vec_uniform_val(func, b, res_ty, 0) && is_all_bits_vec_mask(func, a, res_ty, 0) => {
+                    Some(Action::ReplaceWithValue(a))
+                }
+                ICmpPred::Sgt if is_vec_uniform_val(func, a, res_ty, 0) && is_all_bits_vec_mask(func, b, res_ty, 0) => {
+                    Some(Action::ReplaceWithValue(b))
+                }
+                ICmpPred::Ne if is_vec_uniform_val(func, b, res_ty, 0) && is_all_bits_vec_mask(func, a, res_ty, 0) => {
+                    Some(Action::ReplaceWithValue(a))
+                }
+                ICmpPred::Ne if is_vec_uniform_val(func, a, res_ty, 0) && is_all_bits_vec_mask(func, b, res_ty, 0) => {
+                    Some(Action::ReplaceWithValue(b))
+                }
+                ICmpPred::Eq if is_vec_uniform_val(func, b, res_ty, lane_max) && is_all_bits_vec_mask(func, a, res_ty, 0) => {
+                    Some(Action::ReplaceWithValue(a))
+                }
+                ICmpPred::Eq if is_vec_uniform_val(func, a, res_ty, lane_max) && is_all_bits_vec_mask(func, b, res_ty, 0) => {
+                    Some(Action::ReplaceWithValue(b))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod wave23_and_ashr_tests {
     use super::*;
@@ -669,6 +851,68 @@ mod wave23_and_ashr_tests {
             .collect();
         assert!(ops.contains(&Opcode::LShr), "expected LShr fold: {ops:?}");
         assert!(!ops.contains(&Opcode::And), "expected And eliminated: {ops:?}");
+    }
+
+    #[test]
+    fn folds_vec_and_or_idempotence_absorption_and_mask_icmp() {
+        let target = TargetSpec::host();
+        let vty = TypeId::V256_I8;
+        let sig = Signature::new(vec![vty, vty], vec![vty], wz_target::CallingConv::C);
+        let mut func = Function::new(FuncId::new(0), "vec_fold", sig, FunctionMeta::new(target.features));
+        let bb = func.create_block();
+        let x = func.params[0];
+        let y = func.params[1];
+        let mut b = FunctionBuilder::new(&mut func);
+        b.switch_to_block(bb);
+        // `and(and(x, y), y)` -> `and(x, y)`
+        let xy = b.binop(Opcode::And, InstFlags::NONE, x, y);
+        let dup_and = b.binop(Opcode::And, InstFlags::NONE, xy, y);
+        // `or(dup_and, and(dup_and, x))` -> `dup_and` (absorption)
+        let inner = b.binop(Opcode::And, InstFlags::NONE, dup_and, x);
+        let absorbed = b.binop(Opcode::Or, InstFlags::NONE, dup_and, inner);
+        // All-bits lane mask: `icmp(Eq, absorbed, y)` -> `icmp(Slt, mask, 0)` folds to `mask`
+        let mask = b.icmp(ICmpPred::Eq, absorbed, y);
+        let zero = b.const_zero(vty);
+        let red_slt = b.icmp(ICmpPred::Slt, mask, zero);
+        let red_ne = b.icmp(ICmpPred::Ne, red_slt, zero);
+        let ones = b.const_vec(vty, &[0xFF; 32]);
+        let red_eq = b.icmp(ICmpPred::Eq, red_ne, ones);
+        b.ret(&[red_eq]);
+
+        let cfg = OptPipelineConfig::for_level(wz_target::OptLevel::Aggressive, target);
+        let mut analyses = FunctionAnalysisCache::default();
+        InstCombinePass.run(&mut func, None, &cfg, &mut analyses).unwrap();
+        let ret = func.insts[func.blocks[bb.index()].last_inst.index()];
+        assert_eq!(ret.op, Opcode::Return);
+        let ret_val = ValueId::new(func.inst_raw_operands(&ret)[0]);
+        assert_eq!(ret_val, mask, "redundant Slt/Ne/Eq on all-bits mask must fold back to mask");
+        let mask_def = defining_inst(&func, mask).unwrap();
+        assert_eq!(
+            ValueId::new(func.inst_raw_operands(&mask_def)[0]),
+            xy,
+            "duplicate And and Or-absorption must collapse to xy"
+        );
+    }
+
+    #[test]
+    fn preserves_vec_icmp_slt_zero_on_non_mask_vector() {
+        let target = TargetSpec::host();
+        let vty = TypeId::V128_I8;
+        let sig = Signature::new(vec![vty], vec![vty], wz_target::CallingConv::C);
+        let mut func = Function::new(FuncId::new(0), "non_mask", sig, FunctionMeta::new(target.features));
+        let bb = func.create_block();
+        let x = func.params[0];
+        let mut b = FunctionBuilder::new(&mut func);
+        b.switch_to_block(bb);
+        let zero = b.const_zero(vty);
+        let slt = b.icmp(ICmpPred::Slt, x, zero);
+        b.ret(&[slt]);
+
+        let cfg = OptPipelineConfig::for_level(wz_target::OptLevel::Aggressive, target);
+        let mut analyses = FunctionAnalysisCache::default();
+        InstCombinePass.run(&mut func, None, &cfg, &mut analyses).unwrap();
+        let ret = func.insts[func.blocks[bb.index()].last_inst.index()];
+        assert_eq!(ValueId::new(func.inst_raw_operands(&ret)[0]), slt);
     }
 }
 

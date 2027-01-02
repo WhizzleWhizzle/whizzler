@@ -348,6 +348,7 @@ pub(super) fn mark_fused_simd_insts(ctx: &mut LowerCtx<'_>, inst_ids: &[InstId])
             }
         }
     }
+    super::simd::simd_ptest::mark_fused_movemask_and_ptest(ctx, inst_ids);
 }
 
 /// Lowers a previously marked fused zero-extending byte load to `MKind::VecLoadZext`.

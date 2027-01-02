@@ -997,6 +997,8 @@ pub(crate) fn vcode_may_touch_vec_scratch(
             | MKind::InlineFill { .. }
             | MKind::InlineFillDyn { .. }
             | MKind::InlineCopy { .. }
+            | MKind::InlineCopyDyn { .. }
+            | MKind::VecTestZero { .. }
             | MKind::Vzeroupper
             | MKind::FixedDefs
             | MKind::FixedUses
@@ -1063,6 +1065,37 @@ pub(crate) fn vcode_may_touch_vec_scratch(
                 *width != crate::enc::regs::VecWidth::V512 && *lane != wz_ir::LaneType::F16
             }
             MKind::VecShiftImm { width, .. } => *width != crate::enc::regs::VecWidth::V512,
+            MKind::VecExtractLane { width, lane, index } => {
+                *width != crate::enc::regs::VecWidth::V512
+                    && !(*width == crate::enc::regs::VecWidth::V256
+                        && *index >= 16 / (lane.bytes() as u8))
+                    && match lane {
+                        wz_ir::LaneType::I8
+                        | wz_ir::LaneType::I16
+                        | wz_ir::LaneType::F32
+                        | wz_ir::LaneType::F64 => true,
+                        wz_ir::LaneType::I32 | wz_ir::LaneType::I64 => {
+                            *index == 0 || features.sse41
+                        }
+                        wz_ir::LaneType::F16 => false,
+                    }
+            }
+            MKind::ScalarFpCmpMask { rhs_bits, .. } => {
+                use_vex128
+                    || rhs_bits.is_some()
+                    || {
+                        let regs = alloc.inst_allocs(inst_id);
+                        regs.len() >= 3 && (regs[2] == regs[0] || regs[2] != regs[1])
+                    }
+            }
+            MKind::ScalarFpBlend { zero_arm, .. } => {
+                use_vex128
+                    || *zero_arm == 1
+                    || (*zero_arm == 2 && {
+                        let regs = alloc.inst_allocs(inst_id);
+                        regs.len() >= 3 && (regs[2] == regs[0] || regs[2] != regs[1])
+                    })
+            }
             MKind::VecArith { op, width, lane } => {
                 use crate::enc::regs::VecWidth;
                 use crate::vcode::VecArithOp;
@@ -1072,7 +1105,14 @@ pub(crate) fn vcode_may_touch_vec_scratch(
                 } else {
                     match op {
                         VecArithOp::Sqrt => matches!(lane, LaneType::F32 | LaneType::F64),
-                        VecArithOp::SwizzleVpermd | VecArithOp::Fma => true,
+                        VecArithOp::SwizzleVpermd
+                        | VecArithOp::SwizzleInLane16
+                        | VecArithOp::ConcatHalves
+                        | VecArithOp::ExtractLo128
+                        | VecArithOp::ExtractHi128
+                        | VecArithOp::MulLow32To64
+                        | VecArithOp::MulLowS32To64
+                        | VecArithOp::Fma => true,
                         VecArithOp::Add
                         | VecArithOp::Sub
                         | VecArithOp::Mul
@@ -1445,5 +1485,80 @@ mod tests {
         vc_min.push_inst(MKind::ScalarFp { op: ScalarFpOp::Min, double: true }, &[]);
         vc_min.end_block(0, &[]);
         assert!(vcode_may_touch_vec_scratch(&vc_min, &alloc, feats));
+
+        let mut vc_s5 = VCode::new();
+        vc_s5.begin_block(0);
+        vc_s5.push_inst(MKind::InlineCopyDyn { sym: crate::SymRef(0) }, &[]);
+        vc_s5.push_inst(MKind::VecTestZero { width: VecWidth::V128 }, &[]);
+        vc_s5.push_inst(
+            MKind::VecArith {
+                op: VecArithOp::SwizzleInLane16,
+                width: VecWidth::V128,
+                lane: LaneType::I8,
+            },
+            &[],
+        );
+        vc_s5.push_inst(
+            MKind::VecExtractLane {
+                width: VecWidth::V128,
+                lane: LaneType::I8,
+                index: 3,
+            },
+            &[],
+        );
+        vc_s5.push_inst(
+            MKind::ScalarFpCmpMask {
+                imm: 0,
+                double: true,
+                rhs_bits: Some(0),
+            },
+            &[],
+        );
+        vc_s5.push_inst(
+            MKind::ScalarFpBlend {
+                double: true,
+                zero_arm: 1,
+            },
+            &[],
+        );
+        vc_s5.end_block(0, &[]);
+        assert!(!vcode_may_touch_vec_scratch(&vc_s5, &alloc, feats));
+
+        // High-128 extraction on V256 still needs VEC_SCRATCH (`vextracti128 xmm15, ...`).
+        let mut vc_hi = VCode::new();
+        vc_hi.begin_block(0);
+        vc_hi.push_inst(
+            MKind::VecExtractLane {
+                width: VecWidth::V256,
+                lane: LaneType::I8,
+                index: 16,
+            },
+            &[],
+        );
+        vc_hi.end_block(0, &[]);
+        assert!(vcode_may_touch_vec_scratch(
+            &vc_hi,
+            &alloc,
+            wz_target::X86_64Features::x86_64_v3()
+        ));
+
+        // Non-zero I32/I64 extract without SSE4.1 uses `pshufd xmm15, ...`.
+        let mut vc_i32_sse2 = VCode::new();
+        vc_i32_sse2.begin_block(0);
+        vc_i32_sse2.push_inst(
+            MKind::VecExtractLane {
+                width: VecWidth::V128,
+                lane: LaneType::I32,
+                index: 2,
+            },
+            &[],
+        );
+        vc_i32_sse2.end_block(0, &[]);
+        assert!(vcode_may_touch_vec_scratch(&vc_i32_sse2, &alloc, feats));
+        assert!(!vcode_may_touch_vec_scratch(
+            &vc_i32_sse2,
+            &alloc,
+            wz_target::X86_64Features::sse41_ssse3()
+        ));
     }
 }

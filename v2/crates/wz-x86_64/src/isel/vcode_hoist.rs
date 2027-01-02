@@ -154,6 +154,7 @@ pub(crate) fn hoist_loop_movabs(vcode: &mut VCode) {
                     MKind::FixedUses
                         | MKind::Cmp { .. }
                         | MKind::Test { .. }
+                        | MKind::VecTestZero { .. }
                         | MKind::Ucomi { .. }
                         | MKind::UcomiMem { .. }
                 )

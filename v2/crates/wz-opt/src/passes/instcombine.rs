@@ -2973,15 +2973,8 @@ fn try_combine_inst(
             }
             None
         }
-        Opcode::And if res_ty.is_int_vec() && ops.len() >= 2 => {
-            let a = ValueId::new(ops[0]);
-            let b = ValueId::new(ops[1]);
-            if let Some(res) = try_fold_vec_and_lshr(func, res_ty, a, b)
-                .or_else(|| try_fold_vec_and_lshr(func, res_ty, b, a))
-            {
-                return Some(Action::ReplaceWithValue(res));
-            }
-            None
+        Opcode::And | Opcode::Or | Opcode::ICmp if res_ty.is_int_vec() && ops.len() >= 2 => {
+            try_fold_vec_wave23(func, inst.op, inst.aux, res_ty, ValueId::new(ops[0]), ValueId::new(ops[1]))
         }
         Opcode::Or if res_ty.is_int() && ops.len() >= 2 => {
             let bits = res_ty.int_bits()?;
