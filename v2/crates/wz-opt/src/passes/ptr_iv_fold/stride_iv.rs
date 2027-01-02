@@ -8,7 +8,7 @@
 use rustc_hash::{FxHashMap, FxHashSet};
 use wz_ir::{BlockId, Function, Inst, InstFlags, InstId, Opcode, TypeId, ValueFlags, ValueId};
 
-use super::val_dominates_block;
+use super::{is_val_live, resolve_replaced, val_dominates_block};
 use crate::analysis::{CfgInfo, DomTree, LoopForest};
 use crate::passes::util::{
     const_int_of, for_each_inst_value_use, insert_const_int_before, replace_all_uses_with,
@@ -27,9 +27,6 @@ pub(super) fn run(
     let mut uses: Vec<Vec<InstId>> = vec![Vec::new(); func.values.len()];
     for bi in 0..func.blocks.len() {
         let bb = BlockId::from_usize(bi);
-        if !cfg.is_reachable(bb) {
-            continue;
-        }
         for iid in func.block_insts(bb) {
             let inst = func.insts[iid.index()];
             for_each_inst_value_use(func, &inst, |v| {
@@ -236,8 +233,27 @@ pub(super) fn run(
         return false;
     }
 
+    let mut replacements: FxHashMap<ValueId, ValueId> = FxHashMap::default();
+    let mut unlinked: FxHashSet<InstId> = FxHashSet::default();
+    let mut changed = false;
+
     for c in cands {
+        let base = resolve_replaced(&replacements, c.base);
+        if !is_val_live(func, base) {
+            continue;
+        }
+        let live_ptr_offs: Vec<InstId> = c
+            .ptr_offs
+            .into_iter()
+            .filter(|&iid| !unlinked.contains(&iid) && func.inst_links[iid.index()].block.is_valid())
+            .collect();
+        if live_ptr_offs.is_empty() {
+            continue;
+        }
         let latch_last = func.blocks[c.latch.index()].last_inst;
+        if !latch_last.is_valid() {
+            continue;
+        }
         let ptr_phi_val = func.alloc_value(0, TypeId::PTR, ValueFlags::NONE);
         let stride_c = insert_const_int_before(func, latch_last, TypeId::I64, u128::from(c.stride));
         let ptr_next_val = func.alloc_value(0, TypeId::PTR, ValueFlags::NONE);
@@ -257,7 +273,7 @@ pub(super) fn run(
 
         let (phi_start, phi_len) = func.push_operands(&[
             c.preheader.raw(),
-            c.base.raw(),
+            base.raw(),
             c.latch.raw(),
             ptr_next_val.raw(),
         ]);
@@ -275,16 +291,19 @@ pub(super) fn run(
         );
         func.values[ptr_phi_val.index()].def = ptr_phi_iid.raw();
 
-        let mut unlinked: FxHashSet<InstId> = FxHashSet::default();
-        for p_iid in c.ptr_offs {
+        for p_iid in live_ptr_offs {
             let old_res = func.insts[p_iid.index()].result;
             replace_all_uses_with(func, old_res, ptr_phi_val);
+            replacements.insert(old_res, ptr_phi_val);
             unlink_inst_clean(func, p_iid);
             unlinked.insert(p_iid);
         }
         // Also unlink now-dead `Mul`/`Shl` scaled-index instructions immediately so follow-up
         // loop transforms (like `unroll_count`) see `iv_val` with no dead uses.
         for s_iid in c.scaled_iids {
+            if unlinked.contains(&s_iid) || !func.inst_links[s_iid.index()].block.is_valid() {
+                continue;
+            }
             let s_res = func.insts[s_iid.index()].result;
             if s_res.is_valid()
                 && uses[s_res.index()].iter().all(|u| unlinked.contains(u))
@@ -293,7 +312,8 @@ pub(super) fn run(
                 unlinked.insert(s_iid);
             }
         }
+        changed = true;
     }
 
-    true
+    changed
 }

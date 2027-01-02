@@ -24,7 +24,7 @@
 //! the pre-loop 64-bit `udiv.exact` (magic `umulh` division on every call) AND the in-loop
 //! stride multiplication (e.g. `VecDeque::Iter<EncodedBuf>::fold` with `S = 80` in `hyper`).
 
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use wz_ir::{
     BlockId, Function, ICmpPred, Inst, InstFlags, InstId, Module, Opcode, TypeId, ValueFlags,
     ValueId,
@@ -102,13 +102,11 @@ impl FunctionPass for PtrIvFoldPass {
             return Ok(if changed { PreservedAnalyses::NONE } else { PreservedAnalyses::ALL });
         }
 
-        // Build value use counts/lists once per candidate function.
+        // Build value use counts/lists once per candidate function across all blocks
+        // (including unreachable blocks so unlinking never leaves stale verifier refs).
         let mut uses: Vec<Vec<InstId>> = vec![Vec::new(); func.values.len()];
         for bi in 0..func.blocks.len() {
             let bb = BlockId::from_usize(bi);
-            if !cfg_info.is_reachable(bb) {
-                continue;
-            }
             for iid in func.block_insts(bb) {
                 let inst = func.insts[iid.index()];
                 for_each_inst_value_use(func, &inst, |v| {
@@ -363,8 +361,31 @@ impl FunctionPass for PtrIvFoldPass {
             }
         }
 
-        let exact_changed = !cands.is_empty();
+        let mut replacements: FxHashMap<ValueId, ValueId> = FxHashMap::default();
+        let mut unlinked: FxHashSet<InstId> = FxHashSet::default();
+        let mut exact_changed = false;
         for c in cands {
+            let start_ptr = resolve_replaced(&replacements, c.start_ptr);
+            let end_ptr = resolve_replaced(&replacements, c.end_ptr);
+            if !is_val_live(func, start_ptr)
+                || !is_val_live(func, end_ptr)
+                || unlinked.contains(&c.cmp_iid)
+                || unlinked.contains(&c.iv_next_iid)
+                || unlinked.contains(&c.iv_phi_iid)
+                || !func.inst_links[c.cmp_iid.index()].block.is_valid()
+                || !func.inst_links[c.iv_next_iid.index()].block.is_valid()
+                || !func.inst_links[c.iv_phi_iid.index()].block.is_valid()
+            {
+                continue;
+            }
+            let live_ptr_offs: Vec<InstId> = c
+                .ptr_offs
+                .into_iter()
+                .filter(|&iid| !unlinked.contains(&iid) && func.inst_links[iid.index()].block.is_valid())
+                .collect();
+            if live_ptr_offs.is_empty() {
+                continue;
+            }
             // 1. Insert pointer induction `Phi` at top of `header`: `[preheader: start_ptr, latch: ptr_next]`.
             let ptr_phi_val = func.alloc_value(0, TypeId::PTR, ValueFlags::NONE);
             let stride_c = insert_const_int_before(
@@ -390,7 +411,7 @@ impl FunctionPass for PtrIvFoldPass {
 
             let (phi_os, phi_ol) = func.push_operands(&[
                 c.preheader.raw(),
-                c.start_ptr.raw(),
+                start_ptr.raw(),
                 c.latch.raw(),
                 ptr_next_val.raw(),
             ]);
@@ -409,28 +430,36 @@ impl FunctionPass for PtrIvFoldPass {
             func.values[ptr_phi_val.index()].def = ptr_phi_iid.raw();
 
             // 2. Rewrite exit comparison `cmp_iid` to `icmp.(eq|ne) ptr_next_val, end_ptr`.
-            let (cmp_os, cmp_ol) = func.push_operands(&[ptr_next_val.raw(), c.end_ptr.raw()]);
+            let (cmp_os, cmp_ol) = func.push_operands(&[ptr_next_val.raw(), end_ptr.raw()]);
             let cmp_slot = &mut func.insts[c.cmp_iid.index()];
             cmp_slot.ops_start = cmp_os;
             cmp_slot.ops_len = cmp_ol;
             cmp_slot.aux = c.cmp_pred as u16;
 
             // 3. Replace every `ptr_offset(start_ptr, mul(iv, stride))` with `ptr_phi_val`.
-            for p_iid in c.ptr_offs {
+            for p_iid in live_ptr_offs {
                 let p_val = func.insts[p_iid.index()].result;
                 if p_val.is_valid() {
                     replace_all_uses_with(func, p_val, ptr_phi_val);
+                    replacements.insert(p_val, ptr_phi_val);
                 }
                 unlink_inst_clean(func, p_iid);
+                unlinked.insert(p_iid);
             }
 
             // 4. Remove the now-dead stride multiplies, `iv_next`, and `iv_phi`.
             for m_iid in c.mul_iids {
-                unlink_inst_clean(func, m_iid);
+                if !unlinked.contains(&m_iid) && func.inst_links[m_iid.index()].block.is_valid() {
+                    unlink_inst_clean(func, m_iid);
+                    unlinked.insert(m_iid);
+                }
             }
             unlink_inst_clean(func, c.iv_next_iid);
+            unlinked.insert(c.iv_next_iid);
             unlink_inst_clean(func, c.iv_phi_iid);
+            unlinked.insert(c.iv_phi_iid);
             let _ = c.iv_val;
+            exact_changed = true;
         }
 
         let stride_changed = stride_iv::run(func, &cfg_info, &dom, &loops);
@@ -518,6 +547,34 @@ fn peel_ptrtoint(func: &Function, v: ValueId) -> Option<ValueId> {
     let ops = func.inst_raw_operands(inst);
     let src = ValueId::new(*ops.first()?);
     (func.value_type(src) == Some(TypeId::PTR)).then_some(src)
+}
+
+pub(super) fn resolve_replaced(
+    replacements: &FxHashMap<ValueId, ValueId>,
+    mut v: ValueId,
+) -> ValueId {
+    for _ in 0..replacements.len().min(32) {
+        let Some(&next) = replacements.get(&v) else {
+            break;
+        };
+        if next == v {
+            break;
+        }
+        v = next;
+    }
+    v
+}
+
+pub(super) fn is_val_live(func: &Function, v: ValueId) -> bool {
+    let Some(meta) = func.value_meta(v) else {
+        return false;
+    };
+    if meta.flags.contains(ValueFlags::IS_PARAM) {
+        return true;
+    }
+    func.inst_links
+        .get(meta.def as usize)
+        .is_some_and(|l| l.block.is_valid())
 }
 
 fn val_dominates_block(func: &Function, dom: &DomTree, v: ValueId, bb: BlockId) -> bool {
@@ -683,5 +740,95 @@ mod tests {
                 .any(|iid| f.insts[iid.index()].op == Opcode::UDiv);
             assert!(!has_udiv, "udiv.exact must be eliminated once loop uses pointer IV");
         }
+    }
+
+    #[test]
+    fn nested_stride_iv_resolves_outer_ptr_phi_replacement() {
+        // Outer loop indexes `arr[i]` with stride 48; inner loop indexes `arr[i][j]` with
+        // stride 24 using the outer loop's `ptr_offset` result as its base pointer.
+        // Replacing and unlinking the outer `ptr_offset` must update the inner candidate's
+        // base so the inner pointer Phi never references an unlinked instruction.
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "nested_stride_sum",
+            vec![],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(fid);
+            let arr = fb.create_slot(48 * 3, 8);
+            let bb0 = fb.create_block();
+            let bb_outer = fb.create_block();
+            let bb_inner = fb.create_block();
+            let bb_outer_latch = fb.create_block();
+            let bb_exit = fb.create_block();
+
+            fb.switch_to_block(bb0);
+            let base = fb.addr_of_slot(arr);
+            let c0 = fb.const_int(TypeId::I64, 0);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let c2 = fb.const_int(TypeId::I64, 2);
+            let c3 = fb.const_int(TypeId::I64, 3);
+            let c24 = fb.const_int(TypeId::I64, 24);
+            let c48 = fb.const_int(TypeId::I64, 48);
+            for i in 0u64..3 {
+                for j in 0u64..2 {
+                    let off = fb.const_int(TypeId::I64, u128::from(i * 48 + j * 24));
+                    let p = fb.ptr_offset(base, off);
+                    let v = fb.const_int(TypeId::I64, u128::from(i * 10 + j + 1));
+                    fb.store(p, v, 8);
+                }
+            }
+            fb.jump(bb_outer);
+
+            fb.switch_to_block(bb_outer);
+            let (i_phi, i) = fb.phi(TypeId::I64, &[(bb0, c0)]);
+            let (outer_acc_phi, outer_acc) = fb.phi(TypeId::I64, &[(bb0, c0)]);
+            let outer_off = fb.binop(Opcode::Mul, InstFlags::NONE, i, c48);
+            let outer_ptr = fb.ptr_offset(base, outer_off);
+            fb.jump(bb_inner);
+
+            fb.switch_to_block(bb_inner);
+            let (j_phi, j) = fb.phi(TypeId::I64, &[(bb_outer, c0)]);
+            let (inner_acc_phi, inner_acc) = fb.phi(TypeId::I64, &[(bb_outer, outer_acc)]);
+            let inner_off = fb.binop(Opcode::Mul, InstFlags::NONE, j, c24);
+            let elem_ptr = fb.ptr_offset(outer_ptr, inner_off);
+            let val = fb.load(elem_ptr, TypeId::I64, 8);
+            let inner_acc_next = fb.add(inner_acc, val);
+            let j_next = fb.binop(Opcode::Add, InstFlags::NUW, j, c1);
+            let inner_done = fb.icmp(ICmpPred::Eq, j_next, c2);
+            fb.branch(inner_done, bb_outer_latch, bb_inner);
+            fb.add_phi_incoming(j_phi, bb_inner, j_next);
+            fb.add_phi_incoming(inner_acc_phi, bb_inner, inner_acc_next);
+
+            fb.switch_to_block(bb_outer_latch);
+            let i_next = fb.binop(Opcode::Add, InstFlags::NUW, i, c1);
+            let outer_done = fb.icmp(ICmpPred::Eq, i_next, c3);
+            fb.branch(outer_done, bb_exit, bb_outer);
+            fb.add_phi_incoming(i_phi, bb_outer_latch, i_next);
+            fb.add_phi_incoming(outer_acc_phi, bb_outer_latch, inner_acc_next);
+
+            fb.switch_to_block(bb_exit);
+            fb.ret(&[inner_acc_next]);
+            fb.finish();
+        }
+        let m = mb.finish();
+        verify_module(&m).unwrap();
+        let mut cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        cfg.verify_each = true;
+        let mut pipe = OptPipeline::empty(cfg);
+        pipe.add_function_pass(PtrIvFoldPass);
+        pipe.add_function_pass(DseAdcePass);
+        let after = crate::fuzz::diff_check_pipeline(
+            &m,
+            &pipe,
+            fid,
+            &[],
+            wz_ir::InterpConfig::default(),
+        )
+        .expect("nested stride IV fold must verify cleanly and preserve sum");
+        verify_module(&after).unwrap();
     }
 }
