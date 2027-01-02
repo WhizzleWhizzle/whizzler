@@ -341,6 +341,9 @@ mod tests {
             "st1 { ${0:v}.8h }, [${4}]",
             "fcvtn ${0:v}.4h, ${1:v}.4s",
             "bfdot ${0:v}.4s, ${1:v}.8h, ${2:v}.8h",
+            "shll ${0:v}.4s, ${1:v}.4h, #16\nshll2 ${2:v}.4s, ${1:v}.8h, #16",
+            "fmlal ${0:v}.4s, ${1:v}.4h, ${2:v}.4h\nfmlal2 ${3:v}.4s, ${1:v}.4h, ${2:v}.4h",
+            "dup ${0:v}.4s, ${1:v}.s[0]\nldr ${2:q}, [${4}], #16\nldp ${0:q}, ${1:q}, [${4}]\nstp ${0:q}, ${1:q}, [${4}], #32",
         ] {
             parse_template(tmpl, &slots)
                 .unwrap_or_else(|e| panic!("failed to parse candle-core asm `{tmpl}`: {e:?}"));

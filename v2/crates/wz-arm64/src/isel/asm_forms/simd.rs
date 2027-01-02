@@ -177,7 +177,7 @@ fn shift(m: &str, sh: Shape, n: &str, r: &str, suffix: Option<&str>) -> Option<u
         "sri" => 0x2f004400,
         "sqshl" => 0x0f007400,
         "uqshl" => 0x2f007400,
-        "shrn2" => 0x0f008400,
+        "shrn" | "shrn2" => 0x0f008400,
         "sqshrun2" => 0x2f008400,
         "rshrn2" => 0x0f008c00,
         "sqrshrun2" => 0x2f008c00,
@@ -187,7 +187,15 @@ fn shift(m: &str, sh: Shape, n: &str, r: &str, suffix: Option<&str>) -> Option<u
         "uqrshrn2" => 0x2f009c00,
         _ => return None,
     };
-    let src = if m.ends_with('2') {
+    let src = if m == "shrn" {
+        if sh.kind != 0 || sh.size == 3 {
+            return None;
+        }
+        Shape {
+            size: sh.size + 1,
+            kind: Q,
+        }
+    } else if m.ends_with('2') {
         if sh.kind != Q || sh.size == 3 {
             return None;
         }
@@ -214,7 +222,7 @@ fn shift(m: &str, sh: Shape, n: &str, r: &str, suffix: Option<&str>) -> Option<u
     };
     Some(op | value << 16 | rn << 5)
 }
-fn extend(m: &str, sh: Shape, n: &str, suffix: Option<&str>) -> Option<u32> {
+fn extend(m: &str, sh: Shape, n: &str, r: Option<&str>, suffix: Option<&str>) -> Option<u32> {
     if sh.kind != Q {
         return None;
     }
@@ -225,7 +233,16 @@ fn extend(m: &str, sh: Shape, n: &str, suffix: Option<&str>) -> Option<u32> {
     } else {
         same(n, None, Shape { size, kind })?
     };
-    Some(0x0f00a400 | kind | u32::from(m.starts_with('u')) << 29 | (8 << size) << 16 | rn << 5)
+    let bits = 8 << size;
+    if matches!(m, "shll" | "shll2") {
+        let amt = uint(r?, bits)?;
+        return (amt == bits).then_some(0x2e213800 | kind | size << 22 | rn << 5);
+    }
+    let amount = match r {
+        Some(imm) => uint(imm, bits - 1)?,
+        None => 0,
+    };
+    Some(0x0f00a400 | kind | u32::from(m.starts_with('u')) << 29 | (bits + amount) << 16 | rn << 5)
 }
 
 pub(super) fn encode(m: &str, a: &[&str]) -> Option<u32> {
@@ -245,13 +262,18 @@ pub(super) fn encode(m: &str, a: &[&str]) -> Option<u32> {
     let [d, n, tail @ ..] = a else { return None };
     let (rd, sh) = operand(d, suffix)?;
     if matches!(m, "sxtl" | "uxtl" | "sxtl2" | "uxtl2") && tail.is_empty() {
-        return Some(extend(m, sh, n, suffix)? | rd);
+        return Some(extend(m, sh, n, None, suffix)? | rd);
+    }
+    if matches!(m, "shll" | "shll2" | "sshll" | "sshll2" | "ushll" | "ushll2")
+        && let [r] = tail
+    {
+        return Some(extend(m, sh, n, Some(r), suffix)? | rd);
     }
     let word = match (m, tail) {
         (
             "ssra" | "usra" | "srshr" | "urshr" | "srsra" | "ursra" | "sri" | "sqshl" | "uqshl"
-            | "shrn2" | "sqshrun2" | "rshrn2" | "sqrshrun2" | "sqshrn2" | "uqshrn2" | "sqrshrn2"
-            | "uqrshrn2",
+            | "shrn" | "shrn2" | "sqshrun2" | "rshrn2" | "sqrshrun2" | "sqshrn2" | "uqshrn2"
+            | "sqrshrn2" | "uqrshrn2",
             [r],
         ) => shift(m, sh, n, r, suffix)?,
         ("bit" | "bif" | "orn", [r]) if sh.kind != SCALAR && sh.size == 0 => {
@@ -321,5 +343,30 @@ mod tests {
         assert_eq!(encode("movi", &["v2.8h", "#256"]), None);
         assert_eq!(encode("movi", &["v2.8h", "#1", "lsl #16"]), None);
         assert_eq!(encode("movi", &["s0", "#0"]), None);
+    }
+
+    #[test]
+    fn widening_and_narrowing_shifts_match_apple_assembler() {
+        assert_eq!(encode("shll", &["v0.8h", "v1.8b", "#8"]), Some(0x2e213820));
+        assert_eq!(encode("shll2", &["v0.8h", "v1.16b", "#8"]), Some(0x6e213820));
+        assert_eq!(encode("shll", &["v8.4s", "v5.4h", "#16"]), Some(0x2e6138a8));
+        assert_eq!(encode("shll2", &["v9.4s", "v5.8h", "#16"]), Some(0x6e6138a9));
+        assert_eq!(encode("shll", &["v2.2d", "v3.2s", "#32"]), Some(0x2ea13862));
+        assert_eq!(encode("shll2", &["v2.2d", "v3.4s", "#32"]), Some(0x6ea13862));
+        assert_eq!(encode("shll", &["v8.4s", "v5.4h", "#8"]), None);
+        assert_eq!(encode("shll", &["v8.4s", "v5.8h", "#16"]), None);
+
+        assert_eq!(encode("sshll", &["v0.8h", "v1.8b", "#3"]), Some(0x0f0ba420));
+        assert_eq!(encode("sshll2", &["v0.8h", "v1.16b", "#7"]), Some(0x4f0fa420));
+        assert_eq!(encode("ushll", &["v8.4s", "v5.4h", "#15"]), Some(0x2f1fa4a8));
+        assert_eq!(encode("ushll2", &["v9.4s", "v5.8h", "#1"]), Some(0x6f11a4a9));
+        assert_eq!(encode("ushll", &["v2.2d", "v3.2s", "#31"]), Some(0x2f3fa462));
+        assert_eq!(encode("sshll2", &["v2.2d", "v3.4s", "#0"]), Some(0x4f20a462));
+        assert_eq!(encode("ushll", &["v8.4s", "v5.4h", "#16"]), None);
+
+        assert_eq!(encode("shrn", &["v0.8b", "v1.8h", "#4"]), Some(0x0f0c8420));
+        assert_eq!(encode("shrn", &["v0.4h", "v1.4s", "#16"]), Some(0x0f108420));
+        assert_eq!(encode("shrn", &["v0.2s", "v1.2d", "#32"]), Some(0x0f208420));
+        assert_eq!(encode("shrn", &["v0.16b", "v1.8h", "#4"]), None);
     }
 }
