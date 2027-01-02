@@ -21,6 +21,98 @@ fn is_movabs_imm64(size: GprSize, imm: u64) -> bool {
     size == GprSize::B64 && imm > u64::from(u32::MAX) && i32::try_from(imm as i64).is_err()
 }
 
+/// Propagates `RematKind` through single-def `MKind::Copy` instructions and identical-remat
+/// `Phi` nodes so copied constants/slot-addresses/global-addresses rematerialize instead of
+/// occupying stack spill slots under register pressure.
+pub(crate) fn propagate_copy_remat(vcode: &mut VCode) {
+    let n_vregs = vcode.classes.len();
+    if n_vregs == 0 || !vcode.remat.iter().any(Option::is_some) {
+        return;
+    }
+    let mut def_counts = vec![0u32; n_vregs];
+    for blk in &vcode.blocks {
+        for &p in &blk.phis {
+            if let Some(c) = def_counts.get_mut(p.index()) {
+                *c = c.saturating_add(1);
+            }
+        }
+        for idx in blk.start..blk.end {
+            let inst = &vcode.insts[idx as usize];
+            let s = inst.ops_start as usize;
+            let e = s + inst.ops_len as usize;
+            for op in &vcode.ops[s..e] {
+                if let Some(v) = op.vreg()
+                    && op.is_def()
+                    && let Some(c) = def_counts.get_mut(v.index())
+                {
+                    *c = c.saturating_add(1);
+                }
+            }
+        }
+    }
+    for _ in 0..2 {
+        let mut changed = false;
+        for inst in &vcode.insts {
+            if matches!(inst.kind, MKind::Copy)
+                && let Some((dst, src)) = inst.is_move
+                && def_counts.get(dst.index()).copied().unwrap_or(0) == 1
+                && vcode.remat[dst.index()].is_none()
+                && vcode.classes[dst.index()] == vcode.classes[src.index()]
+                && let Some(rk) = vcode.remat[src.index()]
+            {
+                vcode.remat[dst.index()] = Some(rk);
+                changed = true;
+            }
+        }
+        for blk in &vcode.blocks {
+            if blk.phi_inputs.is_empty() {
+                continue;
+            }
+            for (pi, &phi_v) in blk.phis.iter().enumerate() {
+                if def_counts.get(phi_v.index()).copied().unwrap_or(0) != 1
+                    || vcode.remat[phi_v.index()].is_some()
+                {
+                    continue;
+                }
+                let mut common: Option<RematKind> = None;
+                let mut all_match = true;
+                for pred_ins in &blk.phi_inputs {
+                    let Some(&in_v) = pred_ins.get(pi) else {
+                        all_match = false;
+                        break;
+                    };
+                    if in_v == phi_v {
+                        continue;
+                    }
+                    let Some(rk) = vcode.remat.get(in_v.index()).copied().flatten() else {
+                        all_match = false;
+                        break;
+                    };
+                    if vcode.classes[in_v.index()] != vcode.classes[phi_v.index()] {
+                        all_match = false;
+                        break;
+                    }
+                    match common {
+                        None => common = Some(rk),
+                        Some(prev) if prev == rk => {}
+                        Some(_) => {
+                            all_match = false;
+                            break;
+                        }
+                    }
+                }
+                if all_match && let Some(rk) = common {
+                    vcode.remat[phi_v.index()] = Some(rk);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+}
+
 /// Hoists and deduplicates rematerializable 64-bit `MKind::MovImm` instructions from hot
 /// loop blocks (`loop_depth > 0 && !cold`) into entry `Block(0)` right before its terminator.
 pub(crate) fn hoist_loop_movabs(vcode: &mut VCode) {

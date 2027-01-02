@@ -1661,9 +1661,9 @@ fn overwrites_eflags_without_reading(kind: &MKind) -> bool {
         | MKind::UnaryR { op: UnaryOp::Neg, .. } => true,
         MKind::AddCarry { carry_in, .. } => carry_in.is_none(),
         MKind::SubBorrow { borrow_in, .. } => borrow_in.is_none(),
-        MKind::AluRR { op, .. } | MKind::AluRI { op, .. } => {
-            matches!(op, AluOp::Add | AluOp::Sub | AluOp::And | AluOp::Or | AluOp::Xor)
-        }
+        MKind::AluRR { op, .. } => matches!(op, AluOp::Add | AluOp::Sub | AluOp::And | AluOp::Or | AluOp::Xor),
+        MKind::AluRI { op, size, imm } => matches!(op, AluOp::Add | AluOp::Sub | AluOp::And | AluOp::Or | AluOp::Xor)
+            || (matches!(op, AluOp::Shl | AluOp::Shr | AluOp::Sar) && ((*imm as u32) & if *size == GprSize::B64 { 63 } else { 31 }) != 0),
         _ => false,
     }
 }
