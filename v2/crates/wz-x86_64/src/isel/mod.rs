@@ -969,7 +969,7 @@ impl<'a> LowerCtx<'a> {
                     let next_inst = self.func.insts[inst_ids[next_pos].index()];
                     if inst.op == Opcode::Load && !inst.flags.contains(wz_ir::InstFlags::VOLATILE) {
                         let ty = self.result_ty(inst);
-                        if rmw_mem::try_fold_rmw_mem(self, inst, &inst_ids, next_pos, term_idx) {
+                        if rmw_mem::try_fold_rmw_mem(self, inst, &inst_ids, pos, term_idx) {
                             // Folded into IncMem / BitMem / AluMem at the matching Store.
                         } else if next_inst.op == Opcode::ICmp {
                             scalar::fp_select::try_mark_folded_cmp_load(
@@ -1769,6 +1769,9 @@ impl<'a> LowerCtx<'a> {
         if let Some((slot, disp)) = scalar::scalar_peep::resolve_slot_offset(self, ptr) {
             return Ok((VAddr::FrameSlot { slot, disp }, Vec::new()));
         }
+        if let Some((sym, reloc, addend)) = scalar::scalar_peep::resolve_rip_sym_offset(self, ptr) {
+            return Ok((VAddr::RipSym { sym, reloc, addend }, Vec::new()));
+        }
         let same_block = self.same_block_def(ptr);
         let ptr_def_and_bb = if let Some(def) = same_block {
             if def.op == Opcode::PtrOffset {
@@ -1826,75 +1829,10 @@ impl<'a> LowerCtx<'a> {
                                 vec![use_any(base_r)],
                             ));
                         }
-                        if self.val_ty(inner_off) == TypeId::I64 {
-                            if let Some((raw_idx, scale)) =
-                                self.match_scaled_index_in_block(inner_off, def_bb)
-                            {
-                                let (idx_v, extra) = scalar::scalar_w3a::peel_scaled_index_disp(
-                                    self, raw_idx, scale, def_bb,
-                                );
-                                let (idx_v, total_disp) = match disp.checked_add(extra) {
-                                    Some(td) => (idx_v, td),
-                                    None => (raw_idx, disp),
-                                };
-                                let base_r = self.val_reg(inner_base)?;
-                                let idx_r = self.val_reg(idx_v)?;
-                                return Ok((
-                                    VAddr::BaseIndexDisp {
-                                        base_op: 0,
-                                        index_op: 1,
-                                        scale,
-                                        disp: total_disp,
-                                        seg: None,
-                                    },
-                                    vec![use_any(base_r), use_any(idx_r)],
-                                ));
-                            }
-                            if let Some(mdef) = self.same_block_def(inner_off)
-                                && mdef.op == Opcode::Mul
-                            {
-                                let mops = self.func.inst_raw_operands(&mdef);
-                                let mlhs = ValueId::new(mops[0]);
-                                let mrhs = ValueId::new(mops[1]);
-                                let pair = self
-                                    .const_int_val(mrhs)
-                                    .map(|c| (mlhs, c))
-                                    .or_else(|| self.const_int_val(mlhs).map(|c| (mrhs, c)));
-                                if let Some((idx_v, k)) = pair
-                                    && k > 0
-                                {
-                                    let tz = k.trailing_zeros();
-                                    let factor = k >> tz;
-                                    if matches!(tz, 1..=3)
-                                        && let Some((f_u8, f_scale)) = match factor {
-                                            3 => Some((3u8, Scale::S2)),
-                                            5 => Some((5u8, Scale::S4)),
-                                            9 => Some((9u8, Scale::S8)),
-                                            _ => None,
-                                        }
-                                    {
-                                        let sib_scale = match tz {
-                                            1 => Scale::S2,
-                                            2 => Scale::S4,
-                                            _ => Scale::S8,
-                                        };
-                                        let scaled_r = scalar::scalar_peep::get_or_emit_scaled_mul(
-                                            self, idx_v, f_u8, f_scale,
-                                        )?;
-                                        let base_r = self.val_reg(inner_base)?;
-                                        return Ok((
-                                            VAddr::BaseIndexDisp {
-                                                base_op: 0,
-                                                index_op: 1,
-                                                scale: sib_scale,
-                                                disp,
-                                                seg: None,
-                                            },
-                                            vec![use_any(base_r), use_any(scaled_r)],
-                                        ));
-                                    }
-                                }
-                            }
+                        if let Some(folded) = scalar::scalar_peep::try_fold_inner_ptr_offset_addr(
+                            self, base, inner_base, inner_off, disp, def_bb,
+                        )? {
+                            return Ok(folded);
                         }
                 }
                 let base_r = self.val_reg(base)?;

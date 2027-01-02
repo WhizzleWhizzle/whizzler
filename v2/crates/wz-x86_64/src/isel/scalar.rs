@@ -681,7 +681,8 @@ fn lower_int_binop(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenErro
         if inst.op == Opcode::And && fp_select::try_lower_and_zext_mask(ctx, lhs_v, rhs_v, size, dst)? {
             return Ok(());
         }
-    } else if inst.op == Opcode::And && scalar_peep::try_lower_subword_and_imm(ctx, lhs_v, rhs_v, ty, dst)? {
+    } else if matches!(inst.op, Opcode::And | Opcode::Or | Opcode::Xor)
+        && scalar_peep::try_lower_subword_bitwise_imm(ctx, inst.op, lhs_v, rhs_v, ty, dst)? {
         return Ok(());
     }
 
@@ -2826,16 +2827,10 @@ fn lower_icmp(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> {
             ICmpPred::Eq | ICmpPred::Ne => {
                 let x0 = emit_alu_rr(ctx, AluOp::Xor, GprSize::B64, alo, blo);
                 let x1 = emit_alu_rr(ctx, AluOp::Xor, GprSize::B64, ahi, bhi);
-                let combined = emit_alu_rr(ctx, AluOp::Or, GprSize::B64, x0, x1);
-                ctx.vcode.push_inst(
-                    MKind::Test {
-                        size: GprSize::B64,
-                        imm: None,
-                    },
-                    &[use_any(combined), use_any(combined)],
-                );
+                let _ = emit_alu_rr(ctx, AluOp::Or, GprSize::B64, x0, x1);
                 let cc = if pred == ICmpPred::Eq { Cc::E } else { Cc::Ne };
                 ctx.vcode.push_inst(MKind::SetCc { cc }, &[def_any(dst)]);
+                ctx.live_select_flags = Some((inst.result, cc));
             }
             _ => {
                 let (l_lo, l_hi, r_lo, r_hi, cc) = match pred {
@@ -2869,6 +2864,7 @@ fn lower_icmp(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> {
                     &[use_any(l_hi), use_any(r_hi), def_tied(d1, 0)],
                 );
                 ctx.vcode.push_inst(MKind::SetCc { cc }, &[def_any(dst)]);
+                ctx.live_select_flags = Some((inst.result, cc));
             }
         }
         return Ok(());

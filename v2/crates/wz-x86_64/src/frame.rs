@@ -1080,6 +1080,31 @@ pub(crate) fn vcode_may_touch_vec_scratch(
                         wz_ir::LaneType::F16 => false,
                     }
             }
+            MKind::VecInsertLane { width, lane, index } => {
+                use crate::enc::regs::VecWidth;
+                use wz_ir::LaneType;
+                if *width != VecWidth::V128 {
+                    false
+                } else {
+                    let regs = alloc.inst_allocs(inst_id);
+                    let all_low = regs.iter().all(|&p| vec_reg_of(p).is_none_or(|(v, _)| v.enc() < 16));
+                    all_low
+                        && match lane {
+                            LaneType::I8 | LaneType::I16 | LaneType::I32 => true,
+                            LaneType::I64 => features.sse41,
+                            LaneType::F32 => {
+                                *index != 0
+                                    || features.supports_avx()
+                                    || (regs.len() >= 3 && (regs[2] != regs[1] || regs[2] == regs[0]))
+                            }
+                            LaneType::F64 => {
+                                features.supports_avx()
+                                    || (regs.len() >= 3 && (regs[2] != regs[1] || regs[2] == regs[0]))
+                            }
+                            LaneType::F16 => false,
+                        }
+                }
+            }
             MKind::ScalarFpCmpMask { rhs_bits, .. } => {
                 use_vex128
                     || rhs_bits.is_some()

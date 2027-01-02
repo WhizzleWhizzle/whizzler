@@ -1594,6 +1594,7 @@ fn is_flag_preserving_pure_x86(kind: &MKind, slots: &[wz_ir::StackSlot]) -> bool
     if matches!(
         kind,
         MKind::MovImm { .. } | MKind::MovExtend { .. } | MKind::Copy | MKind::SetCc { .. } | MKind::SetCc8 { .. }
+            | MKind::Load { addr: VAddr::InArg { .. }, .. } | MKind::VecLoad { addr: VAddr::InArg { .. }, .. }
     ) {
         return true;
     }
