@@ -1317,13 +1317,20 @@ pub(super) fn try_emit_icmp_zero_flags(
         }
     }
     // 2. Reuse flags from an immediately preceding `And`/`Or`/`Xor` (ZF/SF/OF=0 exact for
-    //    Eq/Ne/Slt/Sge/Sle/Sgt) or `Add`/`Sub` (ZF exact for Eq/Ne) defining `lhs`.
+    //    Eq/Ne/Slt/Sge/Sle/Sgt), `Add`/`Sub`, or non-zero-count immediate `Shl`/`Shr`/`Sar`
+    //    (ZF/SF exact for Eq/Ne/Slt/Sge) defining `lhs`.
     let blk_start = ctx.vcode.blocks[ctx.cur_mblock as usize].start as usize;
     if ctx.vcode.insts.len() > blk_start {
         let last_idx = ctx.vcode.insts.len() - 1;
         let last_op = match ctx.vcode.insts[last_idx].kind {
-            MKind::AluRR { op, size: s } | MKind::AluRI { op, size: s, .. } if s == size => {
-                Some(op)
+            MKind::AluRR { op, size: s } if s == size => Some(op),
+            MKind::AluRI { op, size: s, imm } if s == size => {
+                if matches!(op, AluOp::Shl | AluOp::Shr | AluOp::Sar) {
+                    let mask = if s == GprSize::B64 { 63u32 } else { 31u32 };
+                    ((imm as u32) & mask != 0).then_some(op)
+                } else {
+                    Some(op)
+                }
             }
             _ => None,
         };
@@ -1337,11 +1344,11 @@ pub(super) fn try_emit_icmp_zero_flags(
                     | ICmpPred::Sle
                     | ICmpPred::Sgt
             ) => Some(icmp_to_cc(pred)),
-            Some(AluOp::Add | AluOp::Sub) => match pred {
+            Some(AluOp::Add | AluOp::Sub | AluOp::Shl | AluOp::Shr | AluOp::Sar) => match pred {
                 ICmpPred::Eq => Some(Cc::E),
                 ICmpPred::Ne => Some(Cc::Ne),
-                // `Add`/`Sub` set `SF = sign_bit(res)` independently of `OF`, so `res < 0`
-                // and `res >= 0` map exactly to `Cc::S` and `Cc::Ns` without a `test`.
+                // `Add`/`Sub` and non-zero immediate shifts set `SF = sign_bit(res)` independently
+                // of `OF`, so `res < 0` and `res >= 0` map to `Cc::S` and `Cc::Ns` without `test`.
                 ICmpPred::Slt => Some(Cc::S),
                 ICmpPred::Sge => Some(Cc::Ns),
                 _ => None,

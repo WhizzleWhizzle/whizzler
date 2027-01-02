@@ -694,26 +694,27 @@ pub(crate) fn emit_function_detailed(
             } else {
                 None
             };
-            let eff_use_edits = if fused_use_lea.is_some() { &use_edits[..use_edits.len() - 1] } else { use_edits };
-            let use_eflags_dead = !eff_use_edits.is_empty() && remat::eflags_dead_from(vcode, inst_idx, blk.end);
+            let skip_edit = fused_use_lea.map(|(idx, _, _, _)| idx);
+            let use_eflags_dead = use_edits.len() > usize::from(skip_edit.is_some())
+                && remat::eflags_dead_from(vcode, inst_idx, blk.end);
             if inst_idx == blk.start {
                 if let Some(tr) = lea_tracker.as_mut() {
                     let mut split_at = 0usize;
-                    while split_at < eff_use_edits.len()
-                        && eff_use_edits[split_at].phase() == wz_regalloc::EditPhase::EdgeIn
+                    while split_at < use_edits.len()
+                        && use_edits[split_at].phase() == wz_regalloc::EditPhase::EdgeIn
                     {
                         split_at += 1;
                     }
                     if split_at > 0 {
-                        emit_edits(&mut asm, vcode, &eff_use_edits[..split_at], frame, cfg, None, use_eflags_dead)?;
+                        emit_edits(&mut asm, vcode, &use_edits[..split_at], frame, cfg, None, use_eflags_dead)?;
                     }
                     tr.reset_from_entry(alloc, wz_regalloc::Block(bi as u32));
-                    emit_edits(&mut asm, vcode, &eff_use_edits[split_at..], frame, cfg, Some(tr), use_eflags_dead)?;
+                    remat::emit_edits_skip(&mut asm, vcode, &use_edits[split_at..], skip_edit.map(|k| k - split_at), frame, cfg, Some(tr), use_eflags_dead)?;
                 } else {
-                    emit_edits(&mut asm, vcode, eff_use_edits, frame, cfg, None, use_eflags_dead)?;
+                    remat::emit_edits_skip(&mut asm, vcode, use_edits, skip_edit, frame, cfg, None, use_eflags_dead)?;
                 }
             } else {
-                emit_edits(&mut asm, vcode, eff_use_edits, frame, cfg, lea_tracker.as_mut(), use_eflags_dead)?;
+                remat::emit_edits_skip(&mut asm, vcode, use_edits, skip_edit, frame, cfg, lea_tracker.as_mut(), use_eflags_dead)?;
             }
 
             let minst = &vcode.insts[inst_idx as usize];
@@ -1017,7 +1018,7 @@ pub(crate) fn emit_function_detailed(
             {
                 let dst = gpr_from_preg(reg_of(alloc, inst_id, 0)?)?;
                 asm.alu_rr(EncAluOp::Xor, GprSize::B32, dst, dst)?;
-            } else if let Some((lea_sz, lea_dst, lea_mem)) = fused_use_lea {
+            } else if let Some((_, lea_sz, lea_dst, lea_mem)) = fused_use_lea {
                 asm.lea(lea_sz, lea_dst, lea_mem)?;
             } else if remat::try_emit_alu_ri_as_lea(&mut asm, vcode, alloc, inst_idx, blk.end, kind_ref)? {
                 // Emitted non-destructive 3-operand `lea` instead of `mov + sub/add/shl`.

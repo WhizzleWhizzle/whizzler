@@ -510,15 +510,10 @@ fn multiversion_simd_loops_supports_two_return_scalar_pairs_with_few_and_many_pa
             inst.op == Opcode::VecSDot
                 && f.value_type(inst.result) == Some(TypeId::vec(VecWidth::V128, LaneType::I32))
         }));
-        if extra_params {
-            assert!(func_has_inst(&m, fn_name, |_f, inst| {
-                inst.op == Opcode::ExtractResult
-            }));
-        } else {
-            assert!(func_has_inst(&m, fn_name, |_f, inst| {
-                inst.op == Opcode::TailCall
-            }));
-        }
+        // Both 4-param and 7-param scalar-pair signatures now use passthrough `TailCall` dispatch.
+        assert!(func_has_inst(&m, fn_name, |_f, inst| {
+            inst.op == Opcode::TailCall
+        }));
 
         // SSE2 fallback path (`probe -> 1`) matches bit-exact `(r0, r1)`.
         let got_sse2 = wz_ir::Interpreter::new(&m, InterpConfig::default())

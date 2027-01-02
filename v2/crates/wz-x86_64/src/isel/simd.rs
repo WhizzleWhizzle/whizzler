@@ -1382,7 +1382,7 @@ fn lower_vec_load(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError
     mops.push(def_any(dst));
     // Stack frames are guaranteed 16-byte aligned (never 32B/64B aligned without dynamic
     // stack realignment), so never emit aligned 32B/64B or `FrameSlot` vector loads/stores.
-    let aligned = !matches!(addr, crate::vcode::VAddr::FrameSlot { .. })
+    let aligned = !matches!(addr, crate::vcode::VAddr::FrameSlot { .. } | crate::vcode::VAddr::RipSym { .. })
         && width.bytes() <= 16
         && align >= width.bytes();
     ctx.vcode.push_inst(
@@ -1406,7 +1406,7 @@ fn lower_vec_store(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenErro
     let (addr, mut mops) = ctx.lower_addr(ptr)?;
     let val = ctx.val_reg(val_v)?;
     mops.push(use_any(val));
-    let aligned = !matches!(addr, crate::vcode::VAddr::FrameSlot { .. })
+    let aligned = !matches!(addr, crate::vcode::VAddr::FrameSlot { .. } | crate::vcode::VAddr::RipSym { .. })
         && width.bytes() <= 16
         && align >= width.bytes();
     ctx.vcode.push_inst(
