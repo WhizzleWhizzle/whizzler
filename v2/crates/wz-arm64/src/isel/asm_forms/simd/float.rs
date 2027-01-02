@@ -65,6 +65,51 @@ fn movi_mask(s: &str) -> Option<u32> {
     Some(mask)
 }
 
+fn movi(rd: u32, Shape { size, kind }: Shape, n: &str, tail: &[&str]) -> Option<u32> {
+    if size == 3 {
+        if !tail.is_empty() {
+            return None;
+        }
+        let imm = movi_mask(n)?;
+        let q = if kind == Q { Q } else { 0 };
+        return Some(0x2f00e400 | q | (imm >> 5) << 16 | (imm & 31) << 5 | rd);
+    }
+    if kind == SCALAR {
+        return None;
+    }
+    let imm = uint(n, 255)?;
+    let cmode = match tail {
+        [] => match size {
+            0 => 0xe,
+            1 => 0x8,
+            2 => 0x0,
+            _ => return None,
+        },
+        [sh] => {
+            let mut parts = sh.split_whitespace();
+            let op = parts.next()?;
+            let amt = uint(parts.next()?, 24)?;
+            if parts.next().is_some() {
+                return None;
+            }
+            match (size, op, amt) {
+                (0, "lsl", 0) => 0xe,
+                (1, "lsl", 0) => 0x8,
+                (1, "lsl", 8) => 0xa,
+                (2, "lsl", 0) => 0x0,
+                (2, "lsl", 8) => 0x2,
+                (2, "lsl", 16) => 0x4,
+                (2, "lsl", 24) => 0x6,
+                (2, "msl", 8) => 0xc,
+                (2, "msl", 16) => 0xd,
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    Some(0x0f000400 | kind | cmode << 12 | (imm >> 5) << 16 | (imm & 31) << 5 | rd)
+}
+
 pub(super) fn encode(m: &str, a: &[&str]) -> Option<u32> {
     let [d, n, tail @ ..] = a else { return None };
     if m == "fmov"
@@ -73,27 +118,21 @@ pub(super) fn encode(m: &str, a: &[&str]) -> Option<u32> {
     {
         return Some(word);
     }
-    let (rd, Shape { size, kind }) = operand(d, None)?;
-    if matches!(m, "fmov" | "movi") && tail.is_empty() {
-        let (base, imm) = if m == "movi" {
-            if size != 3 || kind != Q {
-                return None;
-            }
-            (0x2f00e400, movi_mask(n)?)
-        } else {
-            let imm = fp_const(n)?;
-            if kind == SCALAR {
-                return Some(0x1e201000 | ty(size)? | imm << 13 | rd);
-            }
-            (
-                match size {
-                    1 => 0x0f00fc00,
-                    2 => 0x0f00f400,
-                    3 => 0x2f00f400,
-                    _ => return None,
-                },
-                imm,
-            )
+    let (rd, sh) = operand(d, None)?;
+    if m == "movi" {
+        return movi(rd, sh, n, tail);
+    }
+    let Shape { size, kind } = sh;
+    if m == "fmov" && tail.is_empty() {
+        let imm = fp_const(n)?;
+        if kind == SCALAR {
+            return Some(0x1e201000 | ty(size)? | imm << 13 | rd);
+        }
+        let base = match size {
+            1 => 0x0f00fc00,
+            2 => 0x0f00f400,
+            3 => 0x2f00f400,
+            _ => return None,
         };
         return Some(base | kind | (imm >> 5) << 16 | (imm & 31) << 5 | rd);
     }
