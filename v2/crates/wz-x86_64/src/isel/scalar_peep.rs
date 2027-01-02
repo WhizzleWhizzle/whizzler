@@ -1168,6 +1168,31 @@ pub(in super::super) fn try_fold_cross_block_ptr_offset_disp(
     let Some(total_disp) = d1.checked_add(disp) else {
         return Ok(None);
     };
+    // Never fold across blocks past a `Phi` induction-variable update (`base = PtrOffset(phi, step)`)
+    // or reach into a deeper loop from an outer/exit block: doing so extends `inner_base`'s live range
+    // past `base`, destroying backedge Phi coalescing and injecting extra copies inside the hot loop.
+    if let Some(bm) = ctx.func.value_meta(base)
+        && !bm.flags.contains(ValueFlags::IS_PARAM)
+        && let Some(link) = ctx.func.inst_links.get(bm.def as usize)
+        && link.block != ctx.cur_ir_bb
+    {
+        if def_inst_of(ctx.func, inner_base).is_some_and(|d| d.op == Opcode::Phi) {
+            return Ok(None);
+        }
+        let b_depth = ctx
+            .cfg
+            .map_block(link.block)
+            .and_then(|mb| ctx.cfg.blocks.get(mb as usize))
+            .map_or(0, |b| b.loop_depth);
+        let cur_depth = ctx
+            .cfg
+            .blocks
+            .get(ctx.cur_mblock as usize)
+            .map_or(0, |b| b.loop_depth);
+        if b_depth > cur_depth {
+            return Ok(None);
+        }
+    }
     // Avoid widening multiple compact `disp8` accesses off a shared base into `disp32` encodings.
     if !(-128..=127).contains(&total_disp)
         && (-128..=127).contains(&disp)

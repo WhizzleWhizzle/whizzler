@@ -509,3 +509,62 @@ fn phi_zext_not_and1_cross_block_offset_and_spill_elim_parity() {
         assert_eq!(f(buf.as_ptr() as u64, 7, 3, 10), 10 + (2 + 3 + 1) + 3 * 100);
     }
 }
+
+#[test]
+fn cross_block_ptr_offset_does_not_break_loop_iv_phi_coalescing() {
+    for v3 in active_tiers() {
+        let (code, jit) = build_and_compile(
+            v3,
+            vec![TypeId::PTR, TypeId::I64],
+            |fb| {
+                let entry = fb.create_block();
+                let loop_bb = fb.create_block();
+                let exit_bb = fb.create_block();
+
+                fb.switch_to_block(entry);
+                let base = fb.param(0);
+                let n = fb.param(1);
+                let c0 = fb.const_int(TypeId::I64, 0);
+                fb.jump(loop_bb);
+
+                fb.switch_to_block(loop_bb);
+                let (p_inst, p) = fb.phi(TypeId::PTR, &[(entry, base)]);
+                let (rem_inst, rem) = fb.phi(TypeId::I64, &[(entry, n)]);
+                let (acc_inst, acc) = fb.phi(TypeId::I64, &[(entry, c0)]);
+                let v0 = fb.load(p, TypeId::I64, 8);
+                let acc1 = fb.binop(Opcode::Add, InstFlags::NONE, acc, v0);
+                let c16 = fb.const_int(TypeId::I64, 16);
+                let p_next = fb.ptr_offset(p, c16);
+                let c1 = fb.const_int(TypeId::I64, 1);
+                let rem_next = fb.binop(Opcode::Sub, InstFlags::NONE, rem, c1);
+                let cont = fb.icmp(ICmpPred::Ne, rem_next, c0);
+                fb.add_phi_incoming(p_inst, loop_bb, p_next);
+                fb.add_phi_incoming(rem_inst, loop_bb, rem_next);
+                fb.add_phi_incoming(acc_inst, loop_bb, acc1);
+                fb.branch(cont, loop_bb, exit_bb);
+
+                // Post-loop tail loads `[p_next + 0]` and `[p_next + 8]`: must NOT fold
+                // `[p_next + 8]` back through `p_next = PtrOffset(p, 16)` to `[p + 24]`,
+                // which would keep `p` live across the loop exit and break `p`/`p_next` coalescing.
+                fb.switch_to_block(exit_bb);
+                let t0 = fb.load(p_next, TypeId::I64, 8);
+                let c8 = fb.const_int(TypeId::I64, 8);
+                let p_tail = fb.ptr_offset(p_next, c8);
+                let t1 = fb.load(p_tail, TypeId::I64, 8);
+                let s0 = fb.binop(Opcode::Add, InstFlags::NONE, acc1, t0);
+                let s1 = fb.binop(Opcode::Add, InstFlags::NONE, s0, t1);
+                fb.ret(&[s1]);
+            },
+        );
+        let f = unsafe { jit.as_fn2() };
+        let data = [10u64, 20, 30, 40, 50, 60, 70, 80];
+        // n = 2 -> loads data[0]=10, data[2]=30; p_next -> &data[4], tail loads data[4]=50 + data[5]=60
+        assert_eq!(f(data.as_ptr() as u64, 2), 10 + 30 + 50 + 60);
+        // Should keep compact loop with no extra backedge copies/trampoline.
+        assert!(
+            code.len() <= 96,
+            "expected compact loop without broken IV coalescing, got {} bytes",
+            code.len()
+        );
+    }
+}
