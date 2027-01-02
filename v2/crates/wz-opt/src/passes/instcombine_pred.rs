@@ -42,6 +42,7 @@ pub(super) const PM_SREM_SDIV: u16 = 1 << 10;
 pub(super) const PM_BRANCH: u16 = 1 << 11;
 pub(super) const PM_MEMCPY: u16 = 1 << 12;
 pub(super) const PM_SUB: u16 = 1 << 13;
+pub(super) const PM_CTZ: u16 = 1 << 14;
 pub(super) const PM_SUB_AND: u16 = PM_SUB | PM_OR_AND;
 
 fn scan_pred_op_mask(func: &Function, not_phis: &mut Vec<(InstId, InstId)>) -> u16 {
@@ -76,6 +77,7 @@ fn scan_pred_op_mask(func: &Function, not_phis: &mut Vec<(InstId, InstId)>) -> u
                 Opcode::Branch => mask |= PM_BRANCH,
                 Opcode::Memcpy => mask |= PM_MEMCPY,
                 Opcode::Sub => mask |= PM_SUB,
+                Opcode::Ctz => mask |= PM_CTZ,
                 _ => {}
             }
         }

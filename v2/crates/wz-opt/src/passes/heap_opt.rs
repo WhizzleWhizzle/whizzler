@@ -3960,7 +3960,7 @@ fn promote_cold_call_slots(
             changed = true;
         }
     }
-    changed || super::cold_slot_promote_mixed::promote_mixed_cold_call_slots(func, module, summary, defer_inlinable_vecdeque)
+    changed | super::cold_slot_promote_mixed::promote_mixed_cold_call_slots(func, module, summary, defer_inlinable_vecdeque)
 }
 
 fn try_promote_cold_call_slot(

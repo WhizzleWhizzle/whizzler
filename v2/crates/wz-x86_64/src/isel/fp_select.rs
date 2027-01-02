@@ -1452,10 +1452,120 @@ pub(super) fn try_emit_icmp_zero_flags(
     //    (ZF/SF exact for Eq/Ne/Slt/Sge) defining `lhs`.
     let blk_start = ctx.vcode.blocks[ctx.cur_mblock as usize].start as usize;
     if ctx.vcode.insts.len() > blk_start {
-        let last_idx = ctx.vcode.insts.len() - 1;
+        // Scan backward past up to 8 EFLAGS-preserving instructions (e.g. a `MovImm(0)` for
+        // the `ICmp`'s own zero operand, `LeaMem`, `Copy`, `Load`/`Store`, `MovExtend`) to find
+        // the most recent flag-defining instruction in this block, following coalescible `Copy`s
+        // back through bit-preserving casts (`ZExt` / `Bitcast` / `PtrToInt` / `IntToPtr`) or
+        // `Trunc` (sound for `Eq`/`Ne` against `0` when the defining `And` mask fits in `size`).
+        let mut target_vreg = ctx.val_reg(lhs_v)?;
+        let mut eff_val = lhs_v;
+        let mut truncated_from_wider = false;
+        let mut scan_idx = ctx.vcode.insts.len() - 1;
+        let mut steps = 0usize;
+        while scan_idx > blk_start && steps < 8 {
+            let kind = &ctx.vcode.insts[scan_idx].kind;
+            if matches!(kind, MKind::Copy) {
+                let mops = ctx.vcode.inst_ops(wz_regalloc::Inst(scan_idx as u32));
+                if mops.len() >= 2 && mops[1].is_def() && mops[1].vreg() == Some(target_vreg) {
+                    let Some(src_vreg) = mops[0].vreg() else { break };
+                    let Some(def) = ctx.same_block_def(eff_val) else { break };
+                    let dops = ctx.func.inst_raw_operands(&def);
+                    if dops.is_empty() {
+                        break;
+                    }
+                    match def.op {
+                        Opcode::ZExt | Opcode::Bitcast | Opcode::PtrToInt | Opcode::IntToPtr => {
+                            target_vreg = src_vreg;
+                            eff_val = ValueId::new(dops[0]);
+                        }
+                        Opcode::Trunc if matches!(pred, ICmpPred::Eq | ICmpPred::Ne) => {
+                            truncated_from_wider = true;
+                            target_vreg = src_vreg;
+                            eff_val = ValueId::new(dops[0]);
+                        }
+                        _ => break,
+                    }
+                }
+                scan_idx -= 1;
+                steps += 1;
+                continue;
+            }
+            let preserves_eflags = matches!(
+                kind,
+                MKind::MovImm { .. }
+                    | MKind::LeaMem { .. }
+                    | MKind::Load { .. }
+                    | MKind::Store { .. }
+                    | MKind::StoreImm { .. }
+                    | MKind::MovExtend { .. }
+                    | MKind::VecLoad { .. }
+                    | MKind::VecStore { .. }
+                    | MKind::VecConst { .. }
+            );
+            if !preserves_eflags {
+                break;
+            }
+            scan_idx -= 1;
+            steps += 1;
+        }
+        let last_idx = scan_idx;
+        let max_u_for_size: Option<u64> = match size {
+            GprSize::B8 => Some(0xFF),
+            GprSize::B16 => Some(0xFFFF),
+            GprSize::B32 => Some(0xFFFF_FFFF),
+            GprSize::B64 => None,
+        };
+        // Also reuse `ZF` from a wider promoted `And`/`Or`/`Xor` immediate when the upper bits
+        // above `size` are guaranteed zero (e.g. `vpmovmskb` + `xor r10d, 0xFFFF`, or
+        // `and rbx, 0x3FF` + `trunc -> i32`).
+        let narrow_zext_flag_ok = |op: AluOp, s: GprSize, imm: i32| -> bool {
+            if !matches!(pred, ICmpPred::Eq | ICmpPred::Ne) {
+                return false;
+            }
+            let Some(max_u) = max_u_for_size else {
+                return false;
+            };
+            if truncated_from_wider {
+                return op == AluOp::And
+                    && matches!(s, GprSize::B32 | GprSize::B64)
+                    && imm >= 0
+                    && (imm as u64) <= max_u;
+            }
+            if s != GprSize::B32 || !matches!(size, GprSize::B8 | GprSize::B16) {
+                return false;
+            }
+            if (imm as u32) as u64 > max_u {
+                return false;
+            }
+            if op == AluOp::And {
+                return true;
+            }
+            if !matches!(op, AluOp::Or | AluOp::Xor) {
+                return false;
+            }
+            let Some(def) = ctx.same_block_def(eff_val) else { return false };
+            if def.op == Opcode::VecMovemask {
+                return op == AluOp::Xor;
+            }
+            let ops = ctx.func.inst_raw_operands(&def);
+            if ops.len() < 2 { return false; }
+            let (a, b) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+            let src = if ctx.const_int_val(b).is_some() { a } else if ctx.const_int_val(a).is_some() { b } else { return false };
+            ctx.same_block_def(src).is_some_and(|sdef| match sdef.op {
+                Opcode::VecMovemask => size == GprSize::B16,
+                Opcode::Load | Opcode::AtomicLoad | Opcode::ZExt => true,
+                Opcode::And => {
+                    let sops = ctx.func.inst_raw_operands(&sdef);
+                    sops.len() >= 2
+                        && (ctx.const_int_val(ValueId::new(sops[0])).is_some_and(|c| c <= u128::from(max_u))
+                            || ctx.const_int_val(ValueId::new(sops[1])).is_some_and(|c| c <= u128::from(max_u)))
+                }
+                _ => false,
+            })
+        };
         let last_op = match ctx.vcode.insts[last_idx].kind {
-            MKind::AluRR { op, size: s } if s == size => Some(op),
-            MKind::AluRI { op, size: s, imm } if s == size => {
+            MKind::AluRR { op, size: s } if !truncated_from_wider && s == size => Some(op),
+            MKind::AluRI { op, size: s, imm } if !truncated_from_wider && s == size => {
                 if matches!(op, AluOp::Shl | AluOp::Shr | AluOp::Sar) {
                     let mask = if s == GprSize::B64 { 63u32 } else { 31u32 };
                     ((imm as u32) & mask != 0).then_some(op)
@@ -1463,6 +1573,7 @@ pub(super) fn try_emit_icmp_zero_flags(
                     Some(op)
                 }
             }
+            MKind::AluRI { op, size: s, imm } if narrow_zext_flag_ok(op, s, imm) => Some(op),
             _ => None,
         };
         let reused_cc = match last_op {
@@ -1487,12 +1598,11 @@ pub(super) fn try_emit_icmp_zero_flags(
             _ => None,
         };
         if let Some(cc) = reused_cc {
-            let lhs = ctx.val_reg(lhs_v)?;
             let defines_lhs = ctx
                 .vcode
                 .inst_ops(wz_regalloc::Inst(last_idx as u32))
                 .iter()
-                .any(|o| o.is_def() && o.vreg() == Some(lhs));
+                .any(|o| o.is_def() && o.vreg() == Some(target_vreg));
             if defines_lhs {
                 return Ok(Some(cc));
             }

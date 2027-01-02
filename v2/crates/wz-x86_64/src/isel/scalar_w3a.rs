@@ -329,17 +329,54 @@ pub(super) fn lower_atomic_rmw(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(),
         .atomic_order()
         .unwrap_or(AtomicOrder::SeqCst);
     let size = int_gpr_size(ty)?;
-    let base = ctx.val_reg(ptr)?;
+    let (addr, mut addr_ops) = ctx.lower_addr(ptr)?;
+    let result_dead = ctx.total_uses.get(inst.result.index()).copied().unwrap_or(1) == 0;
+    if result_dead
+        && let Some(alu_op) = match rmw_op {
+            AtomicRmwOp::Add => Some(AluOp::Add),
+            AtomicRmwOp::Sub => Some(AluOp::Sub),
+            AtomicRmwOp::And => Some(AluOp::And),
+            AtomicRmwOp::Or => Some(AluOp::Or),
+            AtomicRmwOp::Xor => Some(AluOp::Xor),
+            _ => None,
+        }
+    {
+        if let Some(imm) = ctx.const_imm32(val_v, ty) {
+            ctx.vcode.push_inst(
+                MKind::AluMem {
+                    op: alu_op,
+                    size,
+                    addr,
+                    imm: Some(imm),
+                    lock: true,
+                },
+                &addr_ops,
+            );
+        } else {
+            let val = ctx.val_reg(val_v)?;
+            addr_ops.push(use_any(val));
+            ctx.vcode.push_inst(
+                MKind::AluMem {
+                    op: alu_op,
+                    size,
+                    addr,
+                    imm: None,
+                    lock: true,
+                },
+                &addr_ops,
+            );
+        }
+        return Ok(());
+    }
+
     let val = ctx.val_reg(val_v)?;
     let dst = ctx.val_reg(inst.result)?;
-    let addr = VAddr::BaseDisp {
-        base_op: 0,
-        disp: 0,
-        seg: None,
-    };
 
     match rmw_op {
         AtomicRmwOp::Xchg | AtomicRmwOp::Add => {
+            let val_idx = addr_ops.len();
+            addr_ops.push(use_any(val));
+            addr_ops.push(def_tied(dst, val_idx));
             ctx.vcode.push_inst(
                 MKind::LockRmw {
                     op: rmw_op,
@@ -347,7 +384,7 @@ pub(super) fn lower_atomic_rmw(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(),
                     order,
                     addr,
                 },
-                &[use_any(base), use_any(val), def_tied(dst, 1)],
+                &addr_ops,
             );
         }
         AtomicRmwOp::Sub => {
@@ -359,6 +396,9 @@ pub(super) fn lower_atomic_rmw(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(),
                 },
                 &[use_any(val), def_tied(neg_val, 0)],
             );
+            let val_idx = addr_ops.len();
+            addr_ops.push(use_any(neg_val));
+            addr_ops.push(def_tied(dst, val_idx));
             ctx.vcode.push_inst(
                 MKind::LockRmw {
                     op: AtomicRmwOp::Add,
@@ -366,11 +406,13 @@ pub(super) fn lower_atomic_rmw(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(),
                     order,
                     addr,
                 },
-                &[use_any(base), use_any(neg_val), def_tied(dst, 1)],
+                &addr_ops,
             );
         }
         _ => {
             // `lock cmpxchg` CAS loop clobbers `rax` and returns old value in `rax`.
+            addr_ops.push(use_any(val));
+            addr_ops.push(Operand::EarlyClobber(dst, Constraint::Fixed(preg_gpr(Gpr::Rax))));
             ctx.vcode.push_inst(
                 MKind::LockRmw {
                     op: rmw_op,
@@ -378,11 +420,7 @@ pub(super) fn lower_atomic_rmw(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(),
                     order,
                     addr,
                 },
-                &[
-                    use_any(base),
-                    use_any(val),
-                    Operand::EarlyClobber(dst, Constraint::Fixed(preg_gpr(Gpr::Rax))),
-                ],
+                &addr_ops,
             );
         }
     }

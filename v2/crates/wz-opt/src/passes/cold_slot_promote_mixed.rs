@@ -8,6 +8,9 @@
 //! val: I8@1, err: PTR@8 }` after `HotFastPathSplitPass` outlines cold error blocks
 //! taking `&mut slot` pointers.
 
+#[path = "cold_slot_promote_words.rs"]
+mod words;
+
 use std::collections::VecDeque;
 
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -447,7 +450,7 @@ pub(crate) fn promote_mixed_cold_call_slots(
             )
         });
     if !has_cold_or_drop_callee {
-        return false;
+        return words::promote_word_split_call_slots(func, module, summary, defer_inlinable_vecdeque);
     }
 
     let is_eligible_slot = |s_idx: usize| -> bool {
@@ -686,7 +689,7 @@ pub(crate) fn promote_mixed_cold_call_slots(
         candidate_slots.push(s_idx);
     }
     if candidate_slots.is_empty() {
-        return false;
+        return words::promote_word_split_call_slots(func, module, summary, defer_inlinable_vecdeque);
     }
 
     let mut changed = false;
@@ -707,6 +710,9 @@ pub(crate) fn promote_mixed_cold_call_slots(
             live_insts = None;
             changed = true;
         }
+    }
+    if words::promote_word_split_call_slots(func, module, summary, defer_inlinable_vecdeque) {
+        changed = true;
     }
     changed
 }

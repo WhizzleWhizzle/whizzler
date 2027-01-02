@@ -181,13 +181,13 @@ pub(super) fn emit_scalar_inst(
             }
             Ok(())
         }
-        MKind::AluMem { op, size, addr, imm } => {
+        MKind::AluMem { op, size, addr, imm, lock } => {
             let mem = resolve_vaddr(*addr, ctx.alloc, inst, ctx.frame)?;
             let enc_op = map_enc_alu(*op).ok_or_else(|| CodegenError::new(format!("wz-x86_64: invalid AluMem op {op:?}")))?;
-            if let Some(i) = *imm { asm.alu_ri(enc_op, *size, GprRm::Mem(mem), i)?; } else {
+            if let Some(i) = *imm { asm.alu_ri_prefixed(enc_op, *size, GprRm::Mem(mem), i, *lock, None)?; } else {
                 let src_p = *non_addr_use_pregs(ctx, inst, *addr)?.first().ok_or_else(|| CodegenError::new("wz-x86_64: AluMem missing rhs".to_owned()))?;
                 let src = gpr_of(src_p).ok_or_else(|| CodegenError::new(format!("wz-x86_64: AluMem rhs not GPR: {src_p}")))?;
-                asm.alu_mr(enc_op, *size, mem, src)?;
+                asm.alu_mr_prefixed(enc_op, *size, mem, src, *lock, None)?;
             }
             Ok(())
         }
@@ -3287,16 +3287,10 @@ fn emit_switch_jump_table(
         return Ok(());
     }
 
-    // 1b. Peel 0..=3 distant sparse outlier cases as upfront `cmp; je` branches.
+    // 1b. Peel 0..=3 distant sparse outlier cases as upfront `cmp/test; je` branches.
     //    Never mutate `key` so it remains live-intact in all target blocks and `default`.
-    let imm_scratch = Gpr::R11;
     for &(val, target) in &data.outliers {
-        if let Ok(imm32) = i32::try_from(val) {
-            asm.alu_ri(EncAluOp::Cmp, GprSize::B64, GprRm::Reg(key), imm32)?;
-        } else {
-            emit_mov_imm_gpr(asm, GprSize::B64, imm_scratch, val as u64);
-            asm.alu_rr(EncAluOp::Cmp, GprSize::B64, key, imm_scratch)?;
-        }
+        emit_cmp_gpr_u64(asm, key, val as u64)?;
         asm.jcc_label(Cc::E, block_label(ctx.block_labels, target)?);
     }
 
@@ -3363,12 +3357,7 @@ fn emit_switch_bst(
 ) -> Result<(), CodegenError> {
     if cases.len() <= 3 {
         for &(val, target) in cases {
-            if let Ok(imm32) = i32::try_from(val) {
-                asm.alu_ri(EncAluOp::Cmp, GprSize::B64, GprRm::Reg(key), imm32)?;
-            } else {
-                emit_mov_imm_gpr(asm, GprSize::B64, Gpr::R11, val as u64);
-                asm.alu_rr(EncAluOp::Cmp, GprSize::B64, key, Gpr::R11)?;
-            }
+            emit_cmp_gpr_u64(asm, key, val as u64)?;
             asm.jcc_label(Cc::E, block_label(block_labels, target)?);
         }
         asm.jmp_label(default_lbl);
@@ -3377,12 +3366,7 @@ fn emit_switch_bst(
     let mid = cases.len() / 2;
     let (mid_val, mid_target) = cases[mid];
     let right_lbl = asm.create_label();
-    if let Ok(imm32) = i32::try_from(mid_val) {
-        asm.alu_ri(EncAluOp::Cmp, GprSize::B64, GprRm::Reg(key), imm32)?;
-    } else {
-        emit_mov_imm_gpr(asm, GprSize::B64, Gpr::R11, mid_val as u64);
-        asm.alu_rr(EncAluOp::Cmp, GprSize::B64, key, Gpr::R11)?;
-    }
+    emit_cmp_gpr_u64(asm, key, mid_val as u64)?;
     asm.jcc_label(Cc::E, block_label(block_labels, mid_target)?);
     asm.jcc_label(Cc::G, right_lbl);
     emit_switch_bst(asm, block_labels, key, &cases[..mid], default_lbl)?;
@@ -3392,7 +3376,9 @@ fn emit_switch_bst(
 }
 
 fn emit_cmp_gpr_u64(asm: &mut Assembler, reg: Gpr, val: u64) -> Result<(), CodegenError> {
-    if let Ok(imm32) = i32::try_from(val as i64) {
+    if val == 0 {
+        asm.test_rr(GprSize::B64, reg, reg)?;
+    } else if let Ok(imm32) = i32::try_from(val as i64) {
         asm.alu_ri(EncAluOp::Cmp, GprSize::B64, GprRm::Reg(reg), imm32)?;
     } else {
         emit_mov_imm_gpr(asm, GprSize::B64, SCRATCH_GPR_EMIT, val);

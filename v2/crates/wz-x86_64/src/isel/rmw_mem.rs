@@ -348,6 +348,7 @@ pub(super) fn try_lower_folded_rmw_store(
                     size,
                     addr,
                     imm: Some(imm),
+                    lock: false,
                 },
                 addr_ops,
             );
@@ -363,6 +364,7 @@ pub(super) fn try_lower_folded_rmw_store(
                     size,
                     addr,
                     imm: None,
+                    lock: false,
                 },
                 &ops,
             );

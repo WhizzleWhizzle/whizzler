@@ -1314,16 +1314,126 @@ pub(super) fn fold_float_load_int_bitcasts(func: &mut Function) -> bool {
     changed || store_changed
 }
 
-/// Folds `x - (x & -x)` (and `x - (-x & x)`, with either `Neg(x)` or `Sub(0, x)`) into
+/// Folds `ICmp` against `Popcnt(x)`, `Ctz(x)`, or `Clz(x)` (peeling value-preserving `ZExt`)
+/// into direct comparisons on `x` (e.g. `Popcnt(x) == 0 -> x == 0`, `Ctz(x) <u W -> x != 0`,
+/// `Clz(x) == 0 -> x <s 0`). Eliminates expensive SWAR popcnt and `bsf; cmove` chains on
+/// baseline x86-64 (such as `regex_automata::onepass::DFA::search_imp`).
+pub(super) fn try_fold_icmp_bitcount(
+    func: &Function,
+    pred: ICmpPred,
+    a: ValueId,
+    b: ValueId,
+    bits: u8,
+    mask: u128,
+) -> Option<Action> {
+    let swap_pred = |p: ICmpPred| match p {
+        ICmpPred::Eq => ICmpPred::Eq,
+        ICmpPred::Ne => ICmpPred::Ne,
+        ICmpPred::Slt => ICmpPred::Sgt,
+        ICmpPred::Sle => ICmpPred::Sge,
+        ICmpPred::Sgt => ICmpPred::Slt,
+        ICmpPred::Sge => ICmpPred::Sle,
+        ICmpPred::Ult => ICmpPred::Ugt,
+        ICmpPred::Ule => ICmpPred::Uge,
+        ICmpPred::Ugt => ICmpPred::Ult,
+        ICmpPred::Uge => ICmpPred::Ule,
+    };
+    let (lhs_raw, c, norm_pred) = if let Some((cv, _)) = const_int_of(func, b) {
+        (a, cv & mask, pred)
+    } else if let Some((cv, _)) = const_int_of(func, a) {
+        (b, cv & mask, swap_pred(pred))
+    } else {
+        return None;
+    };
+
+    // Peel value-preserving `ZExt` (e.g. `ZExt(Popcnt(x: I32), I64) == 0`).
+    let mut cur = lhs_raw;
+    for _ in 0..2 {
+        let def = defining_inst(func, cur)?;
+        if def.op == Opcode::ZExt
+            && let Some(&inner) = func.inst_raw_operands(&def).first()
+        {
+            cur = ValueId::new(inner);
+        } else {
+            break;
+        }
+    }
+    let def = defining_inst(func, cur)?;
+    if !matches!(def.op, Opcode::Popcnt | Opcode::Ctz | Opcode::Clz) {
+        return None;
+    }
+    let &x_raw = func.inst_raw_operands(&def).first()?;
+    let x = ValueId::new(x_raw);
+    let x_ty = func.value_type(x)?;
+    let w = x_ty.int_bits()?;
+    if w < 8 || u128::from(w) > mask {
+        return None;
+    }
+    let x_mask = mask_bits(u128::MAX, w);
+    let w_u128 = u128::from(w);
+    // Signed predicates require the entire result range `0..=w` to be non-negative in `bits`.
+    let signed_safe = bits >= 2 && w_u128 < (1u128 << (bits - 1));
+    let is_zero_eq = matches!(norm_pred, ICmpPred::Eq | ICmpPred::Ule) && c == 0
+        || (norm_pred == ICmpPred::Ult && c == 1)
+        || (signed_safe && ((norm_pred == ICmpPred::Sle && c == 0) || (norm_pred == ICmpPred::Slt && c == 1)));
+    let is_zero_ne = matches!(norm_pred, ICmpPred::Ne | ICmpPred::Ugt) && c == 0
+        || (norm_pred == ICmpPred::Uge && c == 1)
+        || (signed_safe && ((norm_pred == ICmpPred::Sgt && c == 0) || (norm_pred == ICmpPred::Sge && c == 1)));
+    let is_w_eq = matches!(norm_pred, ICmpPred::Eq | ICmpPred::Uge) && c == w_u128
+        || (signed_safe && norm_pred == ICmpPred::Sge && c == w_u128);
+    let is_w_ne = matches!(norm_pred, ICmpPred::Ne | ICmpPred::Ult) && c == w_u128
+        || (signed_safe && norm_pred == ICmpPred::Slt && c == w_u128);
+
+    match def.op {
+        Opcode::Popcnt => {
+            if is_zero_eq {
+                Some(Action::RewriteICmpConst { pred: ICmpPred::Eq, lhs: x, rhs_const: 0, op_ty: x_ty })
+            } else if is_zero_ne {
+                Some(Action::RewriteICmpConst { pred: ICmpPred::Ne, lhs: x, rhs_const: 0, op_ty: x_ty })
+            } else if is_w_eq {
+                Some(Action::RewriteICmpConst { pred: ICmpPred::Eq, lhs: x, rhs_const: x_mask, op_ty: x_ty })
+            } else if is_w_ne {
+                Some(Action::RewriteICmpConst { pred: ICmpPred::Ne, lhs: x, rhs_const: x_mask, op_ty: x_ty })
+            } else {
+                None
+            }
+        }
+        Opcode::Ctz => {
+            if is_w_eq {
+                Some(Action::RewriteICmpConst { pred: ICmpPred::Eq, lhs: x, rhs_const: 0, op_ty: x_ty })
+            } else if is_w_ne {
+                Some(Action::RewriteICmpConst { pred: ICmpPred::Ne, lhs: x, rhs_const: 0, op_ty: x_ty })
+            } else {
+                None
+            }
+        }
+        Opcode::Clz => {
+            if is_w_eq {
+                Some(Action::RewriteICmpConst { pred: ICmpPred::Eq, lhs: x, rhs_const: 0, op_ty: x_ty })
+            } else if is_w_ne {
+                Some(Action::RewriteICmpConst { pred: ICmpPred::Ne, lhs: x, rhs_const: 0, op_ty: x_ty })
+            } else if is_zero_eq {
+                Some(Action::RewriteICmpConst { pred: ICmpPred::Slt, lhs: x, rhs_const: 0, op_ty: x_ty })
+            } else if is_zero_ne {
+                Some(Action::RewriteICmpConst { pred: ICmpPred::Sge, lhs: x, rhs_const: 0, op_ty: x_ty })
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Folds `x - (x & -x)` (and `x - (-x & x)`) as well as `x & !(1 << ctz(x))` into
 /// `x & (x - 1)` for 32/64-bit integers. Bit-exact for all two's-complement values including
 /// `0` and `INT_MIN`; enables single-instruction BMI1 `blsr` on x86-64-v3 and 2-cycle
-/// `lea -1 + and` on baseline SSE2 / AArch64 while letting `Neg(x)` and `And(x, -x)` DCE.
+/// `lea -1 + and` on baseline SSE2 / AArch64 while letting `Neg`/`Shl`/`Not`/`Ctz` DCE.
 pub(super) fn fold_sub_lowbit_to_blsr(func: &mut Function) -> bool {
     let mut hits: Vec<(InstId, ValueId, TypeId, u8)> = Vec::new();
     for bi in 0..func.blocks.len() {
         for iid in func.block_insts(BlockId::from_usize(bi)) {
             let inst = func.insts[iid.index()];
-            if inst.op != Opcode::Sub || inst.result.is_invalid() {
+            if !matches!(inst.op, Opcode::Sub | Opcode::And) || inst.result.is_invalid() {
                 continue;
             }
             let Some(ty) = func.value_type(inst.result) else {
@@ -1332,8 +1442,53 @@ pub(super) fn fold_sub_lowbit_to_blsr(func: &mut Function) -> bool {
             if !matches!(ty, TypeId::I32 | TypeId::I64) {
                 continue;
             }
+            let bits = ty.int_bits().unwrap_or(64);
             let ops = func.inst_raw_operands(&inst);
             if ops.len() < 2 {
+                continue;
+            }
+            if inst.op == Opcode::And {
+                let (a, b) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+                let mask = mask_bits(u128::MAX, bits);
+                let match_not_shl_ctz = |x: ValueId, other: ValueId| -> bool {
+                    let Some(ni) = defining_inst(func, other) else { return false };
+                    let nops = func.inst_raw_operands(&ni);
+                    let shl_v = match ni.op {
+                        Opcode::Not if !nops.is_empty() => ValueId::new(nops[0]),
+                        Opcode::Xor if nops.len() >= 2 => {
+                            let (u0, u1) = (ValueId::new(nops[0]), ValueId::new(nops[1]));
+                            if const_int_of(func, u1).is_some_and(|(c, _)| (c & mask) == mask) {
+                                u0
+                            } else if const_int_of(func, u0).is_some_and(|(c, _)| (c & mask) == mask) {
+                                u1
+                            } else {
+                                return false;
+                            }
+                        }
+                        _ => return false,
+                    };
+                    let Some(si) = defining_inst(func, shl_v) else { return false };
+                    if si.op != Opcode::Shl { return false; }
+                    let sops = func.inst_raw_operands(&si);
+                    if sops.len() < 2 || const_int_of(func, ValueId::new(sops[0])).map(|(c, _)| c & mask) != Some(1) {
+                        return false;
+                    }
+                    let mut sh = ValueId::new(sops[1]);
+                    if let Some(ci) = defining_inst(func, sh)
+                        && matches!(ci.op, Opcode::ZExt | Opcode::Trunc)
+                        && let Some(&inner) = func.inst_raw_operands(&ci).first()
+                    {
+                        sh = ValueId::new(inner);
+                    }
+                    defining_inst(func, sh).is_some_and(|ci| {
+                        ci.op == Opcode::Ctz && func.inst_raw_operands(&ci).first().copied() == Some(x.raw())
+                    })
+                };
+                if match_not_shl_ctz(a, b) {
+                    hits.push((iid, a, ty, bits));
+                } else if match_not_shl_ctz(b, a) {
+                    hits.push((iid, b, ty, bits));
+                }
                 continue;
             }
             let x = ValueId::new(ops[0]);
@@ -1368,7 +1523,7 @@ pub(super) fn fold_sub_lowbit_to_blsr(func: &mut Function) -> bool {
                     && const_int_of(func, ValueId::new(nops[0])).is_some_and(|(c, _)| c == 0)
                     && ValueId::new(nops[1]) == x);
             if is_neg_x {
-                hits.push((iid, x, ty, ty.int_bits().unwrap_or(64)));
+                hits.push((iid, x, ty, bits));
             }
         }
     }

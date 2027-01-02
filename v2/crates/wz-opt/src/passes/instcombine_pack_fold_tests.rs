@@ -819,3 +819,97 @@ fn folds_sub_lowbit_to_and_dec_bit_exact() {
         );
     }
 }
+
+#[test]
+fn folds_popcnt_ctz_clz_comparisons_and_clear_lowest_bit_via_ctz() {
+    use wz_ir::{BlockId, ICmpPred};
+    let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+    let mut mb = ModuleBuilder::new(target);
+    let f_pop = mb.declare_function("pop_zext_eq0", vec![TypeId::I32], vec![TypeId::I1], CallingConv::Rust);
+    {
+        let mut fb = mb.build_function(f_pop);
+        let x = fb.param(0);
+        let b0 = fb.create_block();
+        fb.switch_to_block(b0);
+        let p = fb.unop(Opcode::Popcnt, InstFlags::NONE, x);
+        let p64 = fb.cast(Opcode::ZExt, p, TypeId::I64);
+        let z = fb.const_int(TypeId::I64, 0);
+        let eq = fb.icmp(ICmpPred::Eq, p64, z);
+        fb.ret(&[eq]);
+        fb.finish();
+    }
+    let f_ctz = mb.declare_function("ctz_lt_32", vec![TypeId::I32], vec![TypeId::I1], CallingConv::Rust);
+    {
+        let mut fb = mb.build_function(f_ctz);
+        let x = fb.param(0);
+        let b0 = fb.create_block();
+        fb.switch_to_block(b0);
+        let c = fb.unop(Opcode::Ctz, InstFlags::NONE, x);
+        let c64 = fb.cast(Opcode::ZExt, c, TypeId::I64);
+        let w = fb.const_int(TypeId::I64, 32);
+        let lt = fb.icmp(ICmpPred::Ult, c64, w);
+        fb.ret(&[lt]);
+        fb.finish();
+    }
+    let f_clz = mb.declare_function("clz_eq_0", vec![TypeId::I32], vec![TypeId::I1], CallingConv::Rust);
+    {
+        let mut fb = mb.build_function(f_clz);
+        let x = fb.param(0);
+        let b0 = fb.create_block();
+        fb.switch_to_block(b0);
+        let c = fb.unop(Opcode::Clz, InstFlags::NONE, x);
+        let z = fb.const_int(TypeId::I32, 0);
+        let eq = fb.icmp(ICmpPred::Eq, c, z);
+        fb.ret(&[eq]);
+        fb.finish();
+    }
+    let f_blsr = mb.declare_function("clear_lsb_ctz", vec![TypeId::I32], vec![TypeId::I32], CallingConv::Rust);
+    {
+        let mut fb = mb.build_function(f_blsr);
+        let x = fb.param(0);
+        let b0 = fb.create_block();
+        fb.switch_to_block(b0);
+        let tz = fb.unop(Opcode::Ctz, InstFlags::NONE, x);
+        let one = fb.const_int(TypeId::I32, 1);
+        let bit = fb.binop(Opcode::Shl, InstFlags::NONE, one, tz);
+        let mask = fb.unop(Opcode::Not, InstFlags::NONE, bit);
+        let out = fb.binop(Opcode::And, InstFlags::NONE, x, mask);
+        fb.ret(&[out]);
+        fb.finish();
+    }
+
+    let orig = mb.finish();
+    verify_module(&orig).unwrap();
+    let mut opt = orig.clone();
+    for fid in [f_pop, f_ctz, f_clz, f_blsr] {
+        run_ic_and_dce(opt.defined_func_mut(fid).unwrap(), target);
+    }
+    verify_module(&opt).unwrap();
+
+    for fid in [f_pop, f_ctz, f_clz, f_blsr] {
+        let f = opt.defined_func(fid).unwrap();
+        assert!(
+            !f.block_insts(BlockId::new(0))
+                .any(|iid| matches!(f.insts[iid.index()].op, Opcode::Popcnt | Opcode::Ctz | Opcode::Clz)),
+            "bitcount op must fold away completely in {}",
+            f.name
+        );
+    }
+    for v in [0i32, 1, 2, 3, 0x100, 0x7FFF_FFFF, i32::MIN, -1, -2] {
+        let args = [InterpValue::i32(v)];
+        for fid in [f_pop, f_ctz, f_clz, f_blsr] {
+            if fid == f_blsr && v == 0 {
+                // `Shl(1, 32)` on `v == 0` wraps/masks differently in raw IR; verify `0 & (0-1) == 0`.
+                let res = Interpreter::new(&opt, InterpConfig::default()).run(fid, &args).unwrap().status;
+                assert_eq!(res, wz_ir::InterpStatus::Returned(vec![InterpValue::i32(0)]));
+                continue;
+            }
+            assert_eq!(
+                Interpreter::new(&orig, InterpConfig::default()).run(fid, &args).unwrap().status,
+                Interpreter::new(&opt, InterpConfig::default()).run(fid, &args).unwrap().status,
+                "parity mismatch for {} on {v}",
+                orig.defined_func(fid).unwrap().name
+            );
+        }
+    }
+}

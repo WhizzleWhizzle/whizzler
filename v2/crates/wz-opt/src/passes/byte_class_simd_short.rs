@@ -212,67 +212,72 @@ pub(super) fn emit_bad_mask_vec(
             .1
         }
         SetupConsts::AsciiLut { lo_tbl, hi_tbl, v_0f, v_4, v_zero, accept_mode } => {
+            // Compute `lm` before `hi_idx` so `lo_idx` dies immediately, keeping peak XMM
+            // register pressure <= 5 (within Win64's 6 volatile XMM0..XMM5 without saving XMM6).
             let lo_idx = append_val(
-                func,
-                bb,
-                Opcode::And,
-                TypeId::V128_I8,
-                &[vec_v.raw(), v_0f.raw()],
-                0,
-                ValueFlags::NONE,
-            )
-            .1;
-            let hi_idx = append_val(
-                func,
-                bb,
-                Opcode::LShr,
-                TypeId::V128_I8,
-                &[vec_v.raw(), v_4.raw()],
-                0,
-                ValueFlags::NONE,
-            )
-            .1;
+                func, bb, Opcode::And, TypeId::V128_I8, &[vec_v.raw(), v_0f.raw()], 0, ValueFlags::NONE,
+            ).1;
             let lm = append_val(
-                func,
-                bb,
-                Opcode::VecSwizzle,
-                TypeId::V128_I8,
-                &[lo_tbl.raw(), lo_idx.raw()],
-                0,
-                ValueFlags::NONE,
-            )
-            .1;
+                func, bb, Opcode::VecSwizzle, TypeId::V128_I8, &[lo_tbl.raw(), lo_idx.raw()], 0, ValueFlags::NONE,
+            ).1;
+            let hi_idx = append_val(
+                func, bb, Opcode::LShr, TypeId::V128_I8, &[vec_v.raw(), v_4.raw()], 0, ValueFlags::NONE,
+            ).1;
             let hm = append_val(
-                func,
-                bb,
-                Opcode::VecSwizzle,
-                TypeId::V128_I8,
-                &[hi_tbl.raw(), hi_idx.raw()],
-                0,
-                ValueFlags::NONE,
-            )
-            .1;
+                func, bb, Opcode::VecSwizzle, TypeId::V128_I8, &[hi_tbl.raw(), hi_idx.raw()], 0, ValueFlags::NONE,
+            ).1;
             let hit = append_val(
-                func,
-                bb,
-                Opcode::And,
-                TypeId::V128_I8,
-                &[lm.raw(), hm.raw()],
-                0,
-                ValueFlags::NONE,
-            )
-            .1;
+                func, bb, Opcode::And, TypeId::V128_I8, &[lm.raw(), hm.raw()], 0, ValueFlags::NONE,
+            ).1;
             let pred = if accept_mode { ICmpPred::Eq } else { ICmpPred::Ne };
             append_val(
-                func,
-                bb,
-                Opcode::ICmp,
-                TypeId::V128_I8,
-                &[hit.raw(), v_zero.raw()],
-                pred as u16,
-                ValueFlags::NONE,
-            )
-            .1
+                func, bb, Opcode::ICmp, TypeId::V128_I8, &[hit.raw(), v_zero.raw()], pred as u16, ValueFlags::NONE,
+            ).1
+        }
+    }
+}
+
+/// Emits `bad_mask_vec` in a non-loop short block (`4..=7B` or `8..=15B`), materializing
+/// `AsciiLut` vector tables right before their single use so peak XMM pressure stays `<= 4`
+/// (avoiding Win64 callee-saved `xmm6` prologue/epilogue saves in `append_encoded` et al.).
+fn emit_bad_mask_vec_short(
+    func: &mut Function,
+    bb: BlockId,
+    vec_v: ValueId,
+    plan: SimdPredPlan,
+) -> ValueId {
+    match plan {
+        SimdPredPlan::AsciiAcceptLut { lo_tbl, hi_tbl }
+        | SimdPredPlan::AsciiRejectLut { lo_tbl, hi_tbl } => {
+            let accept_mode = matches!(plan, SimdPredPlan::AsciiAcceptLut { .. });
+            let v_0f = append_const_vec16(func, bb, [0x0f; 16]);
+            let lo_idx = append_val(
+                func, bb, Opcode::And, TypeId::V128_I8, &[vec_v.raw(), v_0f.raw()], 0, ValueFlags::NONE,
+            ).1;
+            let v_lo_tbl = append_const_vec16(func, bb, lo_tbl);
+            let lm = append_val(
+                func, bb, Opcode::VecSwizzle, TypeId::V128_I8, &[v_lo_tbl.raw(), lo_idx.raw()], 0, ValueFlags::NONE,
+            ).1;
+            let v_4 = append_const_vec16(func, bb, [4; 16]);
+            let hi_idx = append_val(
+                func, bb, Opcode::LShr, TypeId::V128_I8, &[vec_v.raw(), v_4.raw()], 0, ValueFlags::NONE,
+            ).1;
+            let v_hi_tbl = append_const_vec16(func, bb, hi_tbl);
+            let hm = append_val(
+                func, bb, Opcode::VecSwizzle, TypeId::V128_I8, &[v_hi_tbl.raw(), hi_idx.raw()], 0, ValueFlags::NONE,
+            ).1;
+            let hit = append_val(
+                func, bb, Opcode::And, TypeId::V128_I8, &[lm.raw(), hm.raw()], 0, ValueFlags::NONE,
+            ).1;
+            let v_zero = append_const_vec16(func, bb, [0; 16]);
+            let pred = if accept_mode { ICmpPred::Eq } else { ICmpPred::Ne };
+            append_val(
+                func, bb, Opcode::ICmp, TypeId::V128_I8, &[hit.raw(), v_zero.raw()], pred as u16, ValueFlags::NONE,
+            ).1
+        }
+        _ => {
+            let consts = emit_plan_consts(func, bb, plan);
+            emit_bad_mask_vec(func, bb, vec_v, &consts)
         }
     }
 }
@@ -1219,8 +1224,7 @@ pub(super) fn emit_short_neon_paths(
         ValueFlags::NONE,
     )
     .1;
-    let consts8 = emit_plan_consts(func, short8_bb, m.plan);
-    let bad8 = emit_bad_mask_vec(func, short8_bb, v8_i8, &consts8);
+    let bad8 = emit_bad_mask_vec_short(func, short8_bb, v8_i8, m.plan);
     let mask8 = append_val(
         func,
         short8_bb,
@@ -1384,8 +1388,7 @@ pub(super) fn emit_short_neon_paths(
         ValueFlags::NONE,
     )
     .1;
-    let consts4 = emit_plan_consts(func, short4_bb, m.plan);
-    let bad4 = emit_bad_mask_vec(func, short4_bb, v4_i8, &consts4);
+    let bad4 = emit_bad_mask_vec_short(func, short4_bb, v4_i8, m.plan);
     let raw_mask4 = append_val(
         func,
         short4_bb,
